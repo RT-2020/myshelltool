@@ -1,0 +1,179 @@
+// Shared telemetry card typography and layout primitives for resource-monitor charts.
+@use '@/styles/_tokens' as *;
+
+.metric-card {
+  // 遥测图 Y 轴列宽与列间距：TelemetryPlot 网格与 .metric-foot 左缩进共用这一处定义
+  --tp-axis-w: 38px;
+  --tp-gap: 4px;
+  --plot-bg: color-mix(in oklab, var(--app-bg), var(--app-panel) 45%);
+  --track-bg: color-mix(in oklab, var(--app-text), transparent 90%);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+  padding: 8px 9px;
+  border: 1px solid var(--app-border);
+  border-radius: var(--radius-sm);
+  background: var(--app-panel-2);
+}
+
+.metric-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 4px var(--space-2);
+  min-width: 0;
+}
+
+.metric-title-wrap {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.metric-swatch {
+  width: 7px;
+  height: 7px;
+  border-radius: 2px;
+  flex-shrink: 0;
+}
+
+.metric-name {
+  color: var(--app-text);
+  font: 600 var(--text-xs)/1.2 var(--font-display);
+  letter-spacing: 0.01em;
+  white-space: nowrap;
+}
+
+.metric-pill {
+  min-width: 0;
+  max-width: 100%;
+  flex-shrink: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  padding: 1px 6px;
+  border: 1px solid var(--app-border);
+  border-radius: var(--radius-pill);
+  background: var(--app-panel);
+  color: var(--app-muted);
+  font: 500 10.5px/1.3 var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+// 头部右侧徽章放不下时换到第二行并保持右对齐（窄栏下不再截断峰值）
+.metric-head > .metric-pill {
+  margin-left: auto;
+}
+
+.metric-readout {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 2px;
+  min-width: 0;
+  color: var(--app-strong);
+  font: 600 18px/1 var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+
+  &.is-warn { color: var(--warn); }
+  &.is-danger { color: var(--danger); }
+
+  .unit {
+    color: var(--app-muted);
+    font-size: 11px;
+    font-weight: 500;
+  }
+}
+
+.dual-readouts {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 6px;
+}
+
+.dual-item {
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 2px;
+  min-width: 0;
+  padding: 4px 7px;
+  border: 1px solid var(--app-border-soft);
+  border-radius: 6px;
+  background: var(--app-panel);
+}
+
+.dual-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  color: var(--app-muted);
+  font: 500 10.5px/1.2 var(--font-display);
+  white-space: nowrap;
+}
+
+.dual-key {
+  width: 10px;
+  height: 0;
+  border-top: 2px solid var(--info);
+  flex-shrink: 0;
+
+  &.is-dashed {
+    border-top-style: dashed;
+  }
+}
+
+.dual-val {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--app-strong);
+  font: 600 12.5px/1.2 var(--font-mono);
+  font-variant-numeric: tabular-nums;
+}
+
+.metric-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+  padding-left: calc(var(--tp-axis-w) + var(--tp-gap));
+  color: var(--app-muted);
+  font: 500 10.5px/1.2 var(--font-mono);
+  font-variant-numeric: tabular-nums;
+
+  > span {
+    white-space: nowrap;
+    flex-shrink: 0;
+  }
+
+  // 中间容量文本允许收缩省略（窄栏 + memTotal=0 降级分支），避免把「现在」顶出卡片
+  > .metric-foot-stats {
+    flex: 0 1 auto;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    text-align: center;
+  }
+}
+
+.metric-stats-row {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: var(--space-2);
+  padding-top: 2px;
+  border-top: 1px solid var(--app-border-soft);
+  color: var(--app-muted);
+  font: 500 11px/1.25 var(--font-mono);
+  font-variant-numeric: tabular-nums;
+
+  strong {
+    color: var(--app-text);
+    font-weight: 600;
+  }
+}

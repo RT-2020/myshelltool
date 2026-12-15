@@ -1,130 +1,103 @@
 <script setup lang="ts">
 import { computed } from 'vue';
-import { CHART_H, CHART_W, SAMPLE_WINDOW_LABEL, buildAreaPath, buildLinePath } from './chart-utils';
+import TelemetryPlot, { type PlotSeries } from './TelemetryPlot.vue';
+import {
+  SAMPLE_WINDOW_LABEL,
+  formatRelativeTime,
+  peakOf,
+  thresholdTone
+} from './chart-utils';
 
 const props = withDefaults(defineProps<{
   points?: number[];
   current?: number;
+  cores?: number;
   hasData?: boolean;
 }>(), {
   points: () => [],
   current: 0,
+  cores: 0,
   hasData: true
 });
 
-const GRAD_ID = 'rm-cpu-grad';
-const path = computed(() => buildLinePath(props.points, 100));
-const areaPath = computed(() => buildAreaPath(path.value));
+const tone = computed(() => (props.hasData ? thresholdTone(props.current) : 'normal'));
+const strokeColor = computed(() => {
+  if (tone.value === 'danger') return 'var(--danger)';
+  if (tone.value === 'warn') return 'var(--warn)';
+  return 'var(--accent)';
+});
+
 const valueText = computed(() => (props.hasData ? props.current.toFixed(1) : '—'));
-const peakText = computed(() => (props.hasData && props.points.length ? `${Math.max(...props.points).toFixed(1)}%` : '暂无'));
+const avgValue = computed(() => {
+  if (!props.hasData || !props.points.length) return 0;
+  return props.points.reduce((sum, v) => sum + (Number.isFinite(v) ? v : 0), 0) / props.points.length;
+});
+const peakValue = computed(() => (props.hasData ? peakOf(props.points) : 0));
+const avgText = computed(() => (props.hasData && props.points.length ? `${avgValue.value.toFixed(1)}%` : '—'));
+const peakText = computed(() => (props.hasData && props.points.length ? `${peakValue.value.toFixed(1)}%` : '—'));
+const spanLabel = computed(() =>
+  props.hasData && props.points.length > 1 ? formatRelativeTime(props.points.length - 1) : '-2m'
+);
 const readoutLabel = computed(() => (props.hasData ? `CPU 使用率 ${valueText.value}%` : '暂无采样数据'));
 const cardTitle = computed(() =>
   props.hasData && props.points.length
-    ? `${SAMPLE_WINDOW_LABEL} · 窗口峰值 ${peakText.value}`
+    ? `${SAMPLE_WINDOW_LABEL} · 均值 ${avgText.value} · 峰值 ${peakText.value}`
     : SAMPLE_WINDOW_LABEL
 );
+
+const series = computed<PlotSeries[]>(() => [
+  {
+    id: 'cpu',
+    label: 'CPU',
+    points: props.points,
+    color: strokeColor.value,
+    fillArea: true,
+    formatValue: v => `${v.toFixed(1)}%`
+  }
+]);
 </script>
 
 <template>
   <article class="metric-card" :title="cardTitle">
     <div class="metric-head">
-      <span class="metric-name">CPU</span>
-      <span class="metric-readout" :title="readoutLabel" :aria-label="readoutLabel">
+      <div class="metric-title-wrap">
+        <span class="metric-swatch" :style="{ background: strokeColor }" aria-hidden="true"></span>
+        <span class="metric-name">CPU</span>
+        <span v-if="hasData && cores > 0" class="metric-pill">{{ cores }} 核</span>
+      </div>
+      <span
+        class="metric-readout"
+        :class="{ 'is-warn': tone === 'warn', 'is-danger': tone === 'danger' }"
+        :title="readoutLabel"
+        :aria-label="readoutLabel"
+      >
         <span class="num">{{ valueText }}</span>
         <span v-if="hasData" class="unit">%</span>
       </span>
     </div>
 
-    <svg class="spark" :viewBox="`0 0 ${CHART_W} ${CHART_H}`" preserveAspectRatio="none" aria-hidden="true">
-      <defs>
-        <linearGradient :id="GRAD_ID" x1="0" y1="0" x2="0" y2="1">
-          <stop offset="0%" stop-color="var(--accent)" stop-opacity="0.35" />
-          <stop offset="100%" stop-color="var(--accent)" stop-opacity="0" />
-        </linearGradient>
-      </defs>
-      <line class="grid-line" x1="0" :y1="CHART_H * 0.25" :x2="CHART_W" :y2="CHART_H * 0.25" />
-      <line class="grid-line" x1="0" :y1="CHART_H * 0.5" :x2="CHART_W" :y2="CHART_H * 0.5" />
-      <line class="grid-line" x1="0" :y1="CHART_H * 0.75" :x2="CHART_W" :y2="CHART_H * 0.75" />
-      <path v-if="hasData && areaPath" :d="areaPath" :fill="`url(#${GRAD_ID})`" stroke="none" />
-      <path v-if="hasData && path" :d="path" class="line-data" />
-      <path v-else class="line-empty" :d="`M0,${CHART_H - 4} L${CHART_W},${CHART_H - 4}`" />
-      <line class="baseline" x1="0" :y1="CHART_H - 1" :x2="CHART_W" :y2="CHART_H - 1" />
-    </svg>
+    <TelemetryPlot
+      :series="series"
+      :y-max="100"
+      y-top-label="100%"
+      y-mid-label="50%"
+      y-bottom-label="0%"
+      :height="54"
+      :has-data="hasData"
+    />
+
+    <div v-if="hasData && points.length" class="metric-foot">
+      <span>{{ spanLabel }}</span>
+      <span>现在</span>
+    </div>
+
+    <div v-if="hasData && points.length" class="metric-stats-row">
+      <span>均值 <strong>{{ avgText }}</strong></span>
+      <span>峰值 <strong>{{ peakText }}</strong></span>
+    </div>
   </article>
 </template>
 
 <style scoped lang="scss">
-@use '@/styles/_tokens' as *;
-
-.metric-head {
-  display: flex;
-  align-items: baseline;
-  justify-content: space-between;
-  gap: 8px;
-  min-width: 0;
-  margin-bottom: 6px;
-}
-
-.metric-name {
-  flex: 0 0 auto;
-  color: var(--app-muted);
-  font: 500 9.5px var(--font-mono);
-  letter-spacing: 0.06em;
-}
-
-// 大读数是区块的视觉主角（FinalShell 式信息层级）；数字用近白强色，
-// 颜色只留给曲线/面积做数据编码，不在数字上再上色
-.metric-readout {
-  display: inline-flex;
-  align-items: baseline;
-  gap: 2px;
-  min-width: 0;
-  color: var(--app-strong);
-  font: 500 16px/1 var(--font-mono);
-  font-variant-numeric: tabular-nums;
-  white-space: nowrap;
-}
-
-.metric-readout .unit {
-  color: var(--app-muted);
-  font-size: 10.5px;
-}
-
-.spark {
-  display: block;
-  width: 100%;
-  height: 44px;
-}
-
-.grid-line {
-  stroke: var(--app-border-soft);
-  stroke-dasharray: 2 3;
-  stroke-width: 1;
-}
-
-.baseline {
-  stroke: var(--app-border);
-  stroke-width: 1;
-}
-
-.line-empty {
-  fill: none;
-  stroke: var(--app-border-strong);
-  stroke-linecap: round;
-  stroke-width: 1.2;
-}
-
-.line-data {
-  fill: none;
-  stroke: var(--accent);
-  stroke-linecap: round;
-  stroke-linejoin: round;
-  stroke-width: 1.2;
-}
-.grid-line,
-.baseline,
-.line-empty,
-.line-data {
-  vector-effect: non-scaling-stroke;
-}
+@use './_chart-shared' as *;
 </style>

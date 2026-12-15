@@ -1,6 +1,13 @@
 <script setup lang="ts">
 import { computed } from 'vue';
-import { CHART_H, CHART_W, SAMPLE_WINDOW_LABEL, buildAreaPath, buildLinePath, formatBytes } from './chart-utils';
+import TelemetryPlot, { type PlotSeries } from './TelemetryPlot.vue';
+import {
+  SAMPLE_WINDOW_LABEL,
+  formatBytes,
+  formatRelativeTime,
+  peakOf,
+  thresholdTone
+} from './chart-utils';
 
 const props = withDefaults(defineProps<{
   points?: number[];
@@ -14,131 +21,144 @@ const props = withDefaults(defineProps<{
   hasData: true
 });
 
-const GRAD_ID = 'rm-mem-grad';
 const usedPct = computed(() => {
   if (!props.memTotal) return 0;
   return Math.min(100, Math.max(0, (props.memUsed / props.memTotal) * 100));
 });
-const path = computed(() => buildLinePath(props.points, 100));
-const areaPath = computed(() => buildAreaPath(path.value));
+const tone = computed(() => (props.hasData && props.memTotal > 0 ? thresholdTone(usedPct.value) : 'normal'));
+const strokeColor = computed(() => {
+  if (tone.value === 'danger') return 'var(--danger)';
+  if (tone.value === 'warn') return 'var(--warn)';
+  return 'var(--success)';
+});
+
 const valueText = computed(() => {
   if (!props.hasData) return '—';
   if (!props.memTotal) return formatBytes(props.memUsed);
   return usedPct.value.toFixed(1);
 });
-const capacityText = computed(() => (props.hasData ? `${formatBytes(props.memUsed)} / ${formatBytes(props.memTotal)}` : '暂无数据'));
+
+const memAvail = computed(() => Math.max(0, props.memTotal - props.memUsed));
+const capacityText = computed(() => {
+  if (!props.hasData) return '暂无数据';
+  if (!props.memTotal) return `已用 ${formatBytes(props.memUsed)}`;
+  return `${formatBytes(props.memUsed)} / ${formatBytes(props.memTotal)}`;
+});
+const peakText = computed(() =>
+  props.hasData && props.points.length ? `${peakOf(props.points).toFixed(1)}%` : '暂无'
+);
+const spanLabel = computed(() =>
+  props.hasData && props.points.length > 1 ? formatRelativeTime(props.points.length - 1) : '-2m'
+);
 const cardTitle = computed(() =>
   props.hasData && props.points.length
-    ? `${SAMPLE_WINDOW_LABEL} · 窗口峰值 ${Math.max(...props.points).toFixed(1)}%`
+    ? `${SAMPLE_WINDOW_LABEL} · 窗口峰值 ${peakText.value} · ${capacityText.value}`
     : SAMPLE_WINDOW_LABEL
 );
+
+const series = computed<PlotSeries[]>(() => [
+  {
+    id: 'mem',
+    label: '内存',
+    points: props.points,
+    color: strokeColor.value,
+    fillArea: true,
+    formatValue: v => `${v.toFixed(1)}%`
+  }
+]);
 </script>
 
 <template>
   <article class="metric-card" :title="cardTitle">
     <div class="metric-head">
-      <span class="metric-name">内存</span>
-      <span class="metric-readout" :title="capacityText" :aria-label="capacityText">
+      <div class="metric-title-wrap">
+        <span class="metric-swatch" :style="{ background: strokeColor }" aria-hidden="true"></span>
+        <span class="metric-name">内存</span>
+      </div>
+      <span
+        class="metric-readout"
+        :class="{ 'is-warn': tone === 'warn', 'is-danger': tone === 'danger' }"
+        :title="capacityText"
+        :aria-label="capacityText"
+      >
         <span class="num">{{ valueText }}</span>
         <span v-if="hasData && memTotal" class="unit">%</span>
       </span>
     </div>
 
-    <svg class="spark" :viewBox="`0 0 ${CHART_W} ${CHART_H}`" preserveAspectRatio="none" aria-hidden="true">
-      <defs>
-        <linearGradient :id="GRAD_ID" x1="0" y1="0" x2="0" y2="1">
-          <stop offset="0%" stop-color="var(--success)" stop-opacity="0.3" />
-          <stop offset="100%" stop-color="var(--success)" stop-opacity="0" />
-        </linearGradient>
-      </defs>
-      <line class="grid-line" x1="0" :y1="CHART_H * 0.25" :x2="CHART_W" :y2="CHART_H * 0.25" />
-      <line class="grid-line" x1="0" :y1="CHART_H * 0.5" :x2="CHART_W" :y2="CHART_H * 0.5" />
-      <line class="grid-line" x1="0" :y1="CHART_H * 0.75" :x2="CHART_W" :y2="CHART_H * 0.75" />
-      <path v-if="hasData && areaPath" :d="areaPath" :fill="`url(#${GRAD_ID})`" stroke="none" />
-      <path v-if="hasData && path" :d="path" class="line-data" />
-      <path v-else class="line-empty" :d="`M0,${CHART_H - 4} L${CHART_W},${CHART_H - 4}`" />
-      <line class="baseline" x1="0" :y1="CHART_H - 1" :x2="CHART_W" :y2="CHART_H - 1" />
-    </svg>
+    <TelemetryPlot
+      :series="series"
+      :y-max="100"
+      y-top-label="100%"
+      y-mid-label="50%"
+      y-bottom-label="0%"
+      :height="48"
+      :has-data="hasData"
+    />
 
-    <!-- 容量读数（已用/总量）：取代旧 mem-bar——面积图画的正是同一百分比序列，进度条成了冗余 -->
-    <div class="metric-foot">{{ capacityText }}</div>
+    <div v-if="hasData && memTotal > 0" class="mem-summary">
+      <div class="mem-track" aria-hidden="true">
+        <div
+          class="mem-fill"
+          :class="{ 'is-warn': tone === 'warn', 'is-danger': tone === 'danger' }"
+          :style="{ width: `${usedPct.toFixed(1)}%` }"
+        ></div>
+      </div>
+      <div class="mem-meta">
+        <span class="mem-used">{{ capacityText }}</span>
+        <span class="mem-avail">可用 {{ formatBytes(memAvail) }}</span>
+      </div>
+    </div>
+    <div v-else-if="hasData" class="metric-foot">
+      <span>{{ spanLabel }}</span>
+      <span class="metric-foot-stats" :title="capacityText">{{ capacityText }}</span>
+      <span>现在</span>
+    </div>
   </article>
 </template>
 
 <style scoped lang="scss">
-@use '@/styles/_tokens' as *;
+@use './_chart-shared' as *;
 
-.metric-head {
+.mem-summary {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  padding-top: 2px;
+}
+
+.mem-track {
+  width: 100%;
+  height: 5px;
+  overflow: hidden;
+  border-radius: var(--radius-pill);
+  background: var(--track-bg);
+}
+
+.mem-fill {
+  height: 100%;
+  border-radius: inherit;
+  background: var(--success);
+  transition: width var(--motion-base);
+
+  &.is-warn { background: var(--warn); }
+  &.is-danger { background: var(--danger); }
+}
+
+.mem-meta {
   display: flex;
   align-items: baseline;
   justify-content: space-between;
-  gap: 8px;
-  min-width: 0;
-  margin-bottom: 6px;
-}
-
-.metric-name {
-  flex: 0 0 auto;
-  color: var(--app-muted);
-  font: 500 9.5px var(--font-mono);
-  letter-spacing: 0.06em;
-}
-
-.metric-readout {
-  display: inline-flex;
-  align-items: baseline;
-  gap: 2px;
-  min-width: 0;
-  color: var(--app-strong);
-  font: 500 16px/1 var(--font-mono);
+  gap: var(--space-2);
+  font: 500 11px/1.2 var(--font-mono);
   font-variant-numeric: tabular-nums;
-  white-space: nowrap;
 }
 
-.metric-readout .unit {
+.mem-used {
+  color: var(--app-text);
+}
+
+.mem-avail {
   color: var(--app-muted);
-  font-size: 10.5px;
-}
-
-.spark {
-  display: block;
-  width: 100%;
-  height: 44px;
-}
-
-.grid-line {
-  stroke: var(--app-border-soft);
-  stroke-dasharray: 2 3;
-  stroke-width: 1;
-}
-
-.baseline {
-  stroke: var(--app-border);
-  stroke-width: 1;
-}
-
-.line-empty,
-.line-data {
-  fill: none;
-  stroke-linecap: round;
-  stroke-linejoin: round;
-  stroke-width: 1.2;
-}
-
-.line-empty { stroke: var(--app-border-strong); }
-.line-data { stroke: var(--success); }
-
-.metric-foot {
-  margin-top: 4px;
-  color: var(--app-muted);
-  font: 10px var(--font-mono);
-  font-variant-numeric: tabular-nums;
-  text-align: right;
-}
-.grid-line,
-.baseline,
-.line-empty,
-.line-data {
-  vector-effect: non-scaling-stroke;
 }
 </style>

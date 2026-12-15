@@ -101,6 +101,7 @@ async function onRetry() {
       <CpuChart
         :points="rm.cpuHistoryPoints"
         :current="snapshot?.cpuUsage || 0"
+        :cores="snapshot?.cpuCores || 0"
         :has-data="hasData"
       />
       <MemoryChart
@@ -134,7 +135,7 @@ async function onRetry() {
 @use '@/styles/_tokens' as *;
 
 .rs-section {
-  padding: var(--space-4) var(--space-3) var(--space-3);
+  padding: 10px var(--space-3) var(--space-3);
   border-bottom: 1px solid var(--app-border-soft);
 }
 
@@ -231,27 +232,10 @@ async function onRetry() {
   font: 10.5px var(--font-display);
 }
 
-// 纵排单列仪表带（参考 FinalShell 信息层级 × 本项目 token 纪律）：
-// 右栏窄（~280px），2×2 网格把曲线压到 ~120px 宽；单列让每张图全宽。
-// 区块不再各自带卡框——直接坐在右栏 panel 底上，hairline 分隔（见下方 :deep(.metric-card)）。
-// head/读数/图高的样式回归各 Chart 组件自治，这里只管布局与分隔。
+// 纵排单列遥测卡片带：在窄右栏（默认 280px）保持每张图全宽可读，卡片样式由 _chart-shared.scss 统一定义。
 .metric-grid {
   display: flex;
   flex-direction: column;
-  gap: 0;
-}
-
-:deep(.metric-card) {
-  min-width: 0;
-  padding: 10px 2px 12px;
-  border: none;
-  border-bottom: 1px solid var(--app-border-soft);
-  border-radius: 0;
-  background: transparent;
-}
-
-:deep(.metric-card:last-child) {
-  border-bottom: none;
-  padding-bottom: 2px;
+  gap: 7px;
 }
 </style>
