@@ -12,6 +12,7 @@
 // 注意：CI 只跑 npm run build（编译门禁），不跑本测试——UI 测试仅本地手动跑
 // （先 npm run dev 起服务，再 npm run test:ui）。
 
+import { strict as assert } from 'node:assert';
 import { chromium } from 'playwright';
 
 const baseUrl = process.env.MYSHELLTOOL_BASE_URL ?? 'http://127.0.0.1:41234/';
@@ -145,6 +146,23 @@ try {
   await importPage.locator('button', { hasText: '打开导入向导' }).click();
   await importPage.waitForSelector('.app-modal[role="dialog"]', { timeout: 5000 });
   const importDlg = importPage.locator('.app-modal');
+  const legacyDlg = importPage.locator('.modal--settings');
+  const radius = locator => locator.evaluate(el => parseFloat(getComputedStyle(el).borderTopLeftRadius));
+  const modalRadius = await radius(legacyDlg);
+  assert(modalRadius > 0);
+  assert.equal(await radius(importDlg), modalRadius, '两类弹窗使用相同外角');
+  assert.equal(await legacyDlg.evaluate(el => getComputedStyle(el).overflow), 'hidden');
+  const switcher = importPage.locator('.view-pills');
+  const inset = await switcher.evaluate(el => {
+    const style = getComputedStyle(el);
+    return parseFloat(style.borderLeftWidth) + parseFloat(style.paddingLeft);
+  });
+  assert.equal(await radius(switcher.locator('.view-pill.active')), await radius(switcher) - inset);
+  await importPage.evaluate(() => { document.documentElement.dataset.osRound = 'false'; });
+  await importPage.waitForFunction(selectors => selectors.every(selector => {
+    const el = document.querySelector(selector);
+    return el && getComputedStyle(el).borderTopLeftRadius === '0px';
+  }), ['.app-modal', '.modal--settings', '.view-pills', '.view-pill.active']);
   const cancelBtn = importDlg.locator('.app-modal-footer button', { hasText: '取消' });
   const doImportBtn = importDlg.locator('.app-modal-footer button', { hasText: '导入' });
   if (!await cancelBtn.isVisible() || !await doImportBtn.isVisible()) {

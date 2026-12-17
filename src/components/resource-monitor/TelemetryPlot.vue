@@ -369,7 +369,7 @@ const hasAnyPoints = computed(() => props.hasData && primaryCoords.value.length 
   position: relative;
   min-width: 0;
   overflow: hidden;
-  border-radius: 6px;
+  border-radius: var(--radius-sm);
   background: var(--plot-bg, var(--app-panel));
   box-shadow: inset 0 0 0 1px var(--app-border);
   cursor: crosshair;
@@ -437,7 +437,7 @@ const hasAnyPoints = computed(() => props.hasData && primaryCoords.value.length 
   max-width: calc(100% - 10px);
   padding: 2px 5px;
   border: 1px solid var(--app-border);
-  border-radius: 5px;
+  border-radius: var(--radius-xs);
   background: var(--app-panel);
   box-shadow: var(--shadow-xs);
   color: var(--app-strong);

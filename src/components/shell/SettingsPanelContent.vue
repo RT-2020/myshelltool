@@ -303,7 +303,7 @@ async function copyDiagnostics() {
   top: 6px;
   bottom: 6px;
   width: 3px;
-  border-radius: 2px;
+  border-radius: var(--radius-2xs);
   background: var(--accent);
 }
 .nav-item.active :deep(svg) { opacity: 1; }

@@ -487,7 +487,7 @@ onMounted(() => {
   font-size: var(--text-xs);
   background: var(--app-hover);
   padding: 0 4px;
-  border-radius: 4px;
+  border-radius: var(--radius-xs);
 }
 .datadir-row {
   display: flex;

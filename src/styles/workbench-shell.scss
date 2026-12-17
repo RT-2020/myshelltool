@@ -161,7 +161,7 @@
   font-size: 11px;
   padding: 2px 6px;
   border: 1px solid var(--app-border);
-  border-radius: 5px; // 微型按键徽标专用 5px 圆角（与 30px 搜索框同心，radius token 8px 起步）
+  border-radius: var(--radius-xs);
   background: var(--app-panel-2);
   color: var(--app-muted);
   transition: opacity 0.15s var(--ease-standard);
@@ -194,7 +194,7 @@
   display: grid;
   gap: 2px;
   padding: 7px 9px;
-  border-radius: var(--radius-sm);
+  border-radius: var(--radius-xs);
   cursor: pointer;
 }
 
@@ -263,7 +263,7 @@
   display: inline-grid;
   place-items: center;
   border: 0;
-  border-radius: 6px; // 与 .icon-btn 同款 6px 专用圆角（radius token 从 8px 起步）
+  border-radius: var(--radius-sm);
   background: transparent;
   color: var(--app-muted);
   cursor: pointer;
@@ -366,7 +366,7 @@
   gap: 12px;
   min-height: 34px;
   padding: 0 8px;
-  border-radius: 8px;
+  border-radius: var(--radius-sm);
   cursor: pointer;
   list-style: none;
 }
@@ -410,10 +410,6 @@
 }
 
 .sb-asset:hover { background: var(--app-hover); }
-.sb-asset.active {
-  background: var(--app-selected);
-  box-shadow: inset 2px 0 0 var(--accent);
-}
 
 .sb-asset-indicator {
   width: 7px;
@@ -434,7 +430,7 @@
   padding: 24px 16px;
   text-align: center;
   border: 1px dashed var(--app-border);
-  border-radius: 8px;
+  border-radius: var(--radius-md);
   background: var(--app-panel);
 }
 

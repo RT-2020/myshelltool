@@ -36,7 +36,7 @@
 .metric-swatch {
   width: 7px;
   height: 7px;
-  border-radius: 2px;
+  border-radius: var(--radius-2xs);
   flex-shrink: 0;
 }
 
@@ -102,7 +102,7 @@
   min-width: 0;
   padding: 4px 7px;
   border: 1px solid var(--app-border-soft);
-  border-radius: 6px;
+  border-radius: var(--radius-sm);
   background: var(--app-panel);
 }
 

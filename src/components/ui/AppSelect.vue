@@ -289,7 +289,7 @@ onBeforeUnmount(() => {
   z-index: var(--z-dropdown);
   list-style: none;
   margin: 0;
-  padding: 4px;
+  padding: var(--space-1);
   background: var(--app-panel);
   border: 1px solid var(--app-border);
   border-radius: var(--radius-md);
@@ -304,7 +304,7 @@ onBeforeUnmount(() => {
   justify-content: space-between;
   gap: var(--space-2);
   padding: 6px 10px;
-  border-radius: var(--radius-sm);
+  border-radius: var(--radius-xs);
   font-size: var(--text-sm);
   color: var(--app-text);
   cursor: pointer;

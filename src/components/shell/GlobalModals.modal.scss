@@ -25,13 +25,14 @@
 .modal {
   background: var(--app-panel);
   border: 1px solid var(--app-border);
-  border-radius: var(--radius-md);
+  border-radius: var(--radius-lg);
   box-shadow: var(--shadow-pop);
   width: 100%;
   max-width: 580px;
   max-height: calc(100vh - var(--space-20));
   display: flex;
   flex-direction: column;
+  overflow: hidden;
   animation: modal-pop var(--dur-slow) var(--ease-emphasized);
 }
 @keyframes modal-pop {

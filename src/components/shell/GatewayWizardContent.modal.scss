@@ -59,7 +59,7 @@
   top: 6px;
   bottom: 6px;
   width: 3px;
-  border-radius: 2px;
+  border-radius: var(--radius-2xs);
   background: var(--accent);
 }
 .nav-item.active :deep(svg) { opacity: 1; }
@@ -100,7 +100,7 @@
   gap: var(--space-2);
   padding: var(--space-3);
   border: 1px solid var(--app-border);
-  border-radius: var(--radius-md, 8px);
+  border-radius: var(--radius-md);
   background: var(--app-panel-2);
 }
 .flow-step {

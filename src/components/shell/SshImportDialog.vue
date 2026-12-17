@@ -267,7 +267,7 @@ onMounted(() => {
   max-height: 320px;
   overflow: auto;
   border: 1px solid var(--app-border);
-  border-radius: var(--radius-sm);
+  border-radius: var(--radius-md);
 }
 .cand-list li + li { border-top: 1px solid var(--app-border-soft); }
 .cand-row {

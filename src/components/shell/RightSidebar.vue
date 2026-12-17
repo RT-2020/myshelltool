@@ -188,7 +188,7 @@ async function onExport() {
 .rs-body::-webkit-scrollbar-thumb {
   background: var(--app-border);
   border: 2px solid var(--app-panel);
-  border-radius: 4px;
+  border-radius: var(--radius-xs);
 }
 .rs-body::-webkit-scrollbar-thumb:hover { background: var(--app-border-strong); }
 </style>

@@ -233,7 +233,7 @@ function rowSummary(asset: NormalizedConnectionAsset): string {
   letter-spacing: 0;
   font-size: 12.5px;
   font-weight: 600;
-  border-radius: 8px;
+  border-radius: var(--radius-sm);
   transition: color var(--dur-fast) var(--ease-standard),
     background var(--dur-fast) var(--ease-standard);
 }
@@ -352,7 +352,7 @@ function rowSummary(asset: NormalizedConnectionAsset): string {
     transform: translateY(-50%) scaleY(0);
     width: 3px;
     height: 16px;
-    border-radius: 2px;
+    border-radius: var(--radius-2xs);
     background: var(--accent);
     transition: transform var(--dur-fast) var(--ease-standard),
       opacity var(--dur-fast) var(--ease-standard);
@@ -393,7 +393,7 @@ function rowSummary(asset: NormalizedConnectionAsset): string {
   white-space: nowrap;
 }
 
-// v0.22 网关资产徽标：消费既有 token（02 #2，不再使用未定义的 --radius-xs / --app-faint）
+// 网关资产徽标采用胶囊形状，与其他资产徽标一致。
 .asset-gateway-badge {
   display: inline-block;
   margin-left: var(--space-1);

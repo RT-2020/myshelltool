@@ -72,7 +72,7 @@
 ### 几何
 
 - 间距 4px 基线：4 / 8 / 12 / 16 / 24 / 32（组件内 8–12，区块间 12–16，分区 24+）。
-- 圆角：控件 8px（`--radius-sm`），卡片/弹窗 12px（`--radius-md`），16 以上仅空态插画容器。
+- 圆角使用统一档位。菜单内嵌高亮 4px（`--radius-xs`），按钮与输入框 6px（`--radius-sm`），卡片与菜单外框 9px（`--radius-md`），弹窗 12px（`--radius-lg`）。
 - 图标：lucide 线条图标，20px（工具栏）/ 16px（行内），1.5px stroke。
 - 列表行高 28–32px；表格行 28px。
 
@@ -151,7 +151,7 @@ surface is the darkest inset #07090F.
 Typography: Inter for UI (12/14/16px, body 14px); JetBrains Mono for terminal,
 paths, IPs and numbers, tabular numerals in tables.
 
-Geometry: 4px spacing grid, 8px control radius / 12px card-modal radius,
+Geometry: 4px spacing grid, 6px controls, 9px cards and menus, 12px dialogs,
 28-32px list rows, lucide-style 20px line icons at 1.5px stroke.
 
 Layout frame: 52px title bar, 260px collapsible left sidebar, center column

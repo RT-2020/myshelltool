@@ -200,7 +200,7 @@ function toggleRight() {
 
 .desktop-only-banner code {
   padding: 2px 6px;
-  border-radius: 4px; /* 内联代码芯片专用 4px（radius token 从 8px 起步） */
+  border-radius: var(--radius-xs);
   background: var(--app-hover);
   font-family: var(--font-mono);
 }

@@ -9,9 +9,9 @@
   z-index: var(--z-dropdown);
   background: var(--app-panel);
   border: 1px solid var(--app-border);
-  border-radius: var(--radius-sm);
+  border-radius: var(--radius-md);
   box-shadow: var(--elev-raised);
-  padding: 4px;
+  padding: var(--space-1);
   min-width: 180px;
   display: flex;
   flex-direction: column;
@@ -47,7 +47,7 @@
   border: none;
   color: var(--app-text);
   cursor: pointer;
-  border-radius: var(--radius-sm);
+  border-radius: var(--radius-xs);
   font-size: var(--text-sm);
   text-align: left;
 }
@@ -84,7 +84,7 @@
   background: transparent;
   color: var(--app-muted);
   cursor: pointer;
-  border-radius: var(--radius-sm);
+  border-radius: var(--radius-xs);
   flex: 0 0 auto;
   transition: background var(--dur-fast) var(--ease-standard),
     color var(--dur-fast) var(--ease-standard);

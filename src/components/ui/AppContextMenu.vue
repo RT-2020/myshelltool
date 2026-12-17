@@ -58,6 +58,11 @@ function moveHighlight(dir: number) {
   activeIndex.value = next;
 }
 
+function focusActiveItem() {
+  if (!props.open) return;
+  menuRef.value?.querySelector<HTMLElement>('.app-context-menu-item.is-active')?.focus({ preventScroll: true });
+}
+
 function onDocClick() {
   if (props.open) close();
 }
@@ -129,8 +134,7 @@ watch(
           top = Math.max(margin, window.innerHeight - rect.height - margin);
         }
         pos.value = { left, top };
-        const first = menuRef.value.querySelector<HTMLElement>('.app-context-menu-item:not(.disabled)');
-        if (first) first.focus();
+        focusActiveItem();
       });
     }
   }
@@ -142,6 +146,8 @@ watch(
     if (props.open) activeIndex.value = 0;
   }
 );
+
+watch(() => selectable.value[activeIndex.value], focusActiveItem, { flush: 'post' });
 
 onMounted(() => {
   document.addEventListener('click', onDocClick);
@@ -204,7 +210,7 @@ onBeforeUnmount(() => {
   z-index: var(--z-popover);
   list-style: none;
   margin: 0;
-  padding: 4px;
+  padding: var(--space-1);
   min-width: 160px;
   background: var(--app-panel);
   border: 1px solid var(--app-border);
@@ -236,7 +242,7 @@ onBeforeUnmount(() => {
   font-size: var(--text-sm);
   color: var(--app-text);
   cursor: pointer;
-  border-radius: var(--radius-sm);
+  border-radius: var(--radius-xs);
   user-select: none;
   transition: background var(--motion-fast);
 }

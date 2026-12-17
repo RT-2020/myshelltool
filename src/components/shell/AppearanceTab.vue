@@ -179,7 +179,7 @@ function setTerminalFontSizeTo(value: string | number) {
     &:focus-visible {
       outline: none;
       box-shadow: var(--focus-ring);
-      border-radius: 2px;
+      border-radius: var(--radius-2xs);
     }
   }
 }

@@ -145,7 +145,7 @@
   display: inline-grid;
   place-items: center;
   border: 1px solid transparent;
-  border-radius: 6px; // 无对应 radius token（sm=8px），icon-btn 专用 6px
+  border-radius: var(--radius-sm);
   background: transparent;
   color: var(--app-muted);
   cursor: pointer;

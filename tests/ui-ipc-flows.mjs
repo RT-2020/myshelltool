@@ -25,6 +25,7 @@
 //   5. 资产编辑器直输新分组（AppCombobox）：菜单「新建」提示行 + blur 提交 +
 //      save_connection_asset 收到完整多级路径（后端 upsert 收口分组声明）
 
+import { strict as assert } from 'node:assert';
 import { chromium } from 'playwright';
 
 const baseUrl = process.env.MYSHELLTOOL_BASE_URL ?? 'http://127.0.0.1:41234/';
@@ -182,6 +183,24 @@ try {
   await page.waitForFunction(() => window.__tauriMock.calls.some(c => c.command === 'list_connection_assets'), null, { timeout: 10000 });
   const assetCount = await page.evaluate(() => window.__myshelltool.workbench.assets.length);
   if (assetCount !== 1) throw new Error(`fixture assets not loaded: ${assetCount}`);
+
+  const assetRow = page.locator('.asset-node').first();
+  await assetRow.click();
+  assert.equal(await assetRow.evaluate(el => getComputedStyle(el).boxShadow), 'none');
+  await assetRow.click({ button: 'right' });
+  const contextMenu = page.locator('.app-context-menu');
+  await contextMenu.waitFor({ state: 'visible' });
+  assert(await contextMenu.evaluate(el => {
+    const menu = getComputedStyle(el);
+    const item = el.querySelector('[role="menuitem"]');
+    return item && parseFloat(menu.borderTopLeftRadius) - parseFloat(menu.borderLeftWidth) -
+      parseFloat(menu.paddingLeft) === parseFloat(getComputedStyle(item).borderTopLeftRadius);
+  }));
+  await page.keyboard.press('ArrowDown');
+  await page.waitForFunction(() => document.activeElement?.matches('.app-context-menu-item.is-active'));
+  assert.equal(await contextMenu.getByRole('menuitem').nth(1).evaluate(el => el === document.activeElement), true);
+  await page.keyboard.press('Escape');
+  await contextMenu.waitFor({ state: 'hidden' });
 
 console.error('[step] scenario-1');
   // ════ 场景 1：连接 + 输出流 + 断开自动重连 ════

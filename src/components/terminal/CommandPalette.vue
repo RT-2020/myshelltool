@@ -294,7 +294,7 @@ function pick(item?: PaletteItem) {
   align-items: center;
   gap: var(--space-2);
   padding: 8px var(--space-2);
-  border-radius: var(--radius-sm);
+  border-radius: var(--radius-xs);
   cursor: pointer;
   font-size: var(--text-sm);
 }

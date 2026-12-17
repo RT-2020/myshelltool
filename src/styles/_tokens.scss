@@ -38,7 +38,7 @@ $spacing: (
   6: 24px, 8: 32px, 10: 40px, 12: 48px, 16: 64px, 20: 80px,
 );
 
-$radius: (sm: 8px, md: 12px, lg: 16px, pill: 9999px);
+$radius: ('2xs': 2px, xs: 4px, sm: 6px, md: 9px, lg: 12px, pill: 9999px);
 
 $typography: (
   font-display: ('Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', system-ui, sans-serif),
@@ -142,8 +142,10 @@ $z-indexes: (base: 1, dropdown: 100, sticky: 200, popover: 250, drawer: 300, mod
   --space-5: 20px; --space-6: 24px; --space-8: 32px; --space-10: 40px;
   --space-12: 48px; --space-16: 64px; --space-20: 80px;
 
-  // 圆角
-  --radius-sm: 8px; --radius-md: 12px; --radius-lg: 16px; --radius-pill: 9999px;
+  // 小标记、内嵌高亮、控件、卡片/菜单、弹窗依次增大。
+  @each $name, $value in $radius {
+    --radius-#{$name}: #{$value};
+  }
 
   // 尺寸 token（驱动 grid，app.css L63-69）
   --titlebar-h:         52px;
@@ -306,12 +308,13 @@ $z-indexes: (base: 1, dropdown: 100, sticky: 200, popover: 250, drawer: 300, mod
 
 // ── Win10 视觉降级（探测见 lib/platformCaps.ts，挂载点 main.ts）──
 // Win10 DWM 无窗口圆角能力（Win11 独有），无边框窗口（decorations:false）亦无
-// 系统投影：内部全圆角风格与直角无影外壳形成「内圆外直」反差。降级 = radius
-// 三档清零（pill 保留：胶囊按钮/状态点直角化更怪）+ 经 --window-edge 给窗口
-// 自绘 1px 描边，补偿无投影下的边界辨识度（App.vue 的 .window 消费该变量）。
+// 系统投影。直角模式清除矩形表面的圆角，保留药丸和状态点，并通过
+// --window-edge 自绘窗口描边（由 App.vue 的 .window 使用）。
 :root[data-os-round='false'] {
-  --radius-sm: 0;
-  --radius-md: 0;
-  --radius-lg: 0;
+  @each $name, $value in $radius {
+    @if $name != pill {
+      --radius-#{$name}: 0;
+    }
+  }
   --window-edge: inset 0 0 0 1px var(--app-border);
 }
