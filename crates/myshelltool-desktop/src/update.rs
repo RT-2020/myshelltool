@@ -29,7 +29,7 @@ pub fn build_notes() -> Option<&'static str> {
         .map(str::trim)
         .filter(|notes| !notes.is_empty() && protocol::valid_notes(notes))
         .or_else(|| {
-            (APP_VERSION == "1.0.0").then(|| EMBEDDED_NOTES.trim_start_matches("## ").trim_end())
+            (APP_VERSION == "1.0.1").then(|| EMBEDDED_NOTES.trim_start_matches("## ").trim_end())
         })
 }
 

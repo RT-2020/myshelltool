@@ -1,6 +1,8 @@
 Unicode true
 Name "myshelltool Native Preview"
 OutFile "${SETUP_OUTPUT}"
+Icon "${APP_ICON}"
+UninstallIcon "${APP_ICON}"
 InstallDir "$LOCALAPPDATA\Programs\myshelltool-native-managed"
 RequestExecutionLevel user
 SetCompressor /SOLID lzma
@@ -193,7 +195,7 @@ FunctionEnd
 
 !macro WriteManagedShortcut DIRECTORY
     CreateDirectory "${APP_MENU}"
-    CreateShortCut "${APP_MENU}\myshelltool Native Preview.lnk" "${DIRECTORY}\${APPLICATION}"
+    CreateShortCut "${APP_MENU}\myshelltool Native Preview.lnk" "${DIRECTORY}\${APPLICATION}" "" "${DIRECTORY}\${APPLICATION}" 0
 !macroend
 
 !macro ConfirmShortcutAbsent SHORTCUT

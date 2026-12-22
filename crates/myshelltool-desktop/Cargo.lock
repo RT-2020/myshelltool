@@ -4775,7 +4775,7 @@ dependencies = [
 
 [[package]]
 name = "myshelltool-desktop"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "alacritty_terminal",
  "async-trait",
@@ -4783,6 +4783,7 @@ dependencies = [
  "base64 0.22.1",
  "chrono",
  "ed25519-dalek",
+ "embed-resource",
  "git2",
  "gpui-kit",
  "hyper-util",
