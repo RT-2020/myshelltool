@@ -31,9 +31,11 @@ pub mod mcp_auth;
 // v0.20（B1）MCP 授权范围判定内核：McpScope + 组件级分组匹配 + 优先级 +
 // fail-closed deny_all。安全判据放 core 真跑；config.rs 只做 IO 与收口
 pub mod mcp_scope;
+pub mod mcp_file_policy;
 // v0.20（SSH P0-1）OpenSSH client config 解析：~/.ssh/config → 导入候选
 // （first-match-wins / 通配参数组 / 逐块容错，见模块注释的诚实边界）
 pub mod ssh_config;
+pub mod asset_import;
 // v0.21（B3）ProxyJump 链解析内核：跳板标识解析 + 链展开 + 环/深度上限判据。
 // 原单跳版在 src-tauri/src/ssh/jump.rs，迁入 core 使判据真正被 cargo test 执行
 pub mod jump_chain;
@@ -54,6 +56,7 @@ pub mod sync;
 // v2.8 第四轮按域拆出（lib 根仅保留模块编排与再导出，1084→40 行）：
 // 资产域（ConnectionAsset/存储/校验/分组/原子写盘 write_atomic）
 pub mod asset_store;
+pub mod asset_edit;
 // 凭据域（SecretStore/编解码器/凭据状态与引用结构）
 pub mod secret_store;
 // glob 再导出保持既有调用路径（myshelltool_core::ConnectionAsset / ::write_atomic 等不变）

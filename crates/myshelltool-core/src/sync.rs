@@ -16,6 +16,10 @@
 //!   - 本地是否变过由调用方判断（比较本地资产 mtime 或内容 hash）
 
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+
+mod restore;
+pub use restore::{local_fingerprint, restore_vault, validate_vault};
 
 use crate::crypto::{self, EncryptedBlob};
 use crate::asset_store::ConnectionAssetStore;
@@ -77,6 +81,13 @@ pub struct SyncState {
     /// 上次同步时记录的远端 remote_rev（用于冲突检测）。None = 从未同步过。
     #[serde(default)]
     pub local_rev: Option<u64>,
+    /// 老状态无指纹，首次同步先核对内容，禁止用时间戳推断未变。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_synced_local_hash: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_synced_payload_hash: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_synced_revision: Option<String>,
     /// 上次同步时间（ISO8601，用于 UI 显示）。
     #[serde(default)]
     pub last_synced_at: Option<String>,
@@ -100,11 +111,86 @@ impl Default for SyncState {
     fn default() -> Self {
         Self {
             local_rev: None,
+            last_synced_local_hash: None,
+            last_synced_payload_hash: None,
+            last_synced_revision: None,
             last_synced_at: None,
             gist_id: None,
             auto_sync_enabled: false,
             sync_credentials: true,
         }
+    }
+}
+
+/// 只比较修订和内容。只有解密成功才能进一步判断备份是否可恢复。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RemoteRelation {
+    Unknown,
+    Equal,
+    Newer,
+    Rewound,
+    Diverged,
+}
+
+pub fn fingerprint(data: &[u8]) -> String {
+    format!("{:x}", Sha256::digest(data))
+}
+
+impl SyncPayload {
+    pub fn validate_envelope(&self) -> Result<(), String> {
+        if self.version != PAYLOAD_VERSION || self.remote_rev == 0 {
+            return Err("备份格式或版本无效".into());
+        }
+        crypto::validate_blob(&self.blob)
+    }
+
+    pub fn content_hash(&self) -> String {
+        let mut digest = Sha256::new();
+        for part in [&self.blob.salt, &self.blob.nonce, &self.blob.ciphertext] {
+            digest.update((part.len() as u64).to_be_bytes());
+            digest.update(part.as_bytes());
+        }
+        format!("{:x}", digest.finalize())
+    }
+}
+
+impl SyncState {
+    pub fn relation(&self, payload: &SyncPayload) -> RemoteRelation {
+        match self.local_rev {
+            None => RemoteRelation::Unknown,
+            Some(rev) if payload.remote_rev < rev => RemoteRelation::Rewound,
+            Some(rev) if payload.remote_rev > rev => RemoteRelation::Newer,
+            _ => match &self.last_synced_payload_hash {
+                None => RemoteRelation::Unknown,
+                Some(saved) if *saved == payload.content_hash() => RemoteRelation::Equal,
+                Some(_) => RemoteRelation::Diverged,
+            },
+        }
+    }
+
+    /// 冲突确认绑定当时可见的全部输入，包含同版本重写和账号授权变化。
+    pub fn review_id(&self, local: &str, revision: &str, remote: &SyncPayload, authorization: &str) -> Result<String, String> {
+        let data = serde_json::to_vec(&(self, local, revision, remote.remote_rev, remote.content_hash(),
+            fingerprint(authorization.as_bytes()))).map_err(|_| "无法核对备份")?;
+        Ok(fingerprint(&data))
+    }
+
+    pub fn record(&mut self, payload: &SyncPayload, revision: String, local_hash: String, now: String) {
+        self.local_rev = Some(payload.remote_rev);
+        self.last_synced_payload_hash = Some(payload.content_hash());
+        self.last_synced_revision = Some(revision);
+        self.last_synced_local_hash = Some(local_hash);
+        self.last_synced_at = Some(now);
+    }
+
+    pub fn check_write_base(&self, payload: &SyncPayload, revision: &str) -> Result<(), String> {
+        payload.validate_envelope()?;
+        if self.relation(payload) != RemoteRelation::Equal
+            || self.last_synced_revision.as_deref() != Some(revision) {
+            return Err("备份已变化或缺少核对记录，请先拉取并确认改动".into());
+        }
+        Ok(())
     }
 }
 
@@ -226,7 +312,7 @@ pub fn session_key_for_payload(
     Ok((key, salt))
 }
 
-/// 冲突检测：根据本地状态 + 远端载荷判定同步决策。
+/// Tauri 客户端按修订号判定同步决策。原生客户端用 SyncState::relation 核对内容。
 ///
 /// - `local_has_changes`：本地资产自上次同步后是否改过（调用方判断，如比较 mtime/hash）
 /// - `remote`：远端拉到的载荷（None = 远端为空/不存在）
@@ -369,6 +455,46 @@ mod tests {
         let remote = pack_vault(&sample_vault(), TEST_PW, 1).expect("pack_vault");
         let decision = decide(false, Some(&remote), &state);
         assert_eq!(decision, SyncDecision::PullRemote);
+    }
+
+    #[test]
+    fn same_rev_replacement_rollback_and_legacy_require_review() {
+        let mut payload = pack_vault(&sample_vault(), TEST_PW, 5).unwrap();
+        let mut state: SyncState = serde_json::from_str(r#"{"local_rev":5}"#).unwrap();
+        assert_eq!(state.relation(&payload), RemoteRelation::Unknown);
+        assert!(state.check_write_base(&payload, "a").is_err());
+        state.record(&payload, "a".into(), "local".into(), "now".into());
+        assert!(state.check_write_base(&payload, "a").is_ok());
+        assert!(state.check_write_base(&payload, "b").is_err());
+        payload = pack_vault(&sample_vault(), TEST_PW, 5).unwrap();
+        assert_eq!(state.relation(&payload), RemoteRelation::Diverged);
+        assert!(state.check_write_base(&payload, "a").is_err());
+        payload.remote_rev = 4;
+        assert_eq!(state.relation(&payload), RemoteRelation::Rewound);
+        assert!(state.check_write_base(&payload, "a").is_err());
+        payload.remote_rev = 6;
+        assert_eq!(state.relation(&payload), RemoteRelation::Newer);
+        assert!(state.check_write_base(&payload, "a").is_err());
+        payload.blob.nonce.clear();
+        assert!(payload.validate_envelope().is_err());
+    }
+
+    #[test]
+    fn conflict_confirmation_expires_on_any_input_change() {
+        let mut state=SyncState {gist_id:Some("first".into()),..Default::default()};
+        let mut remote=pack_vault(&sample_vault(), TEST_PW, 2).unwrap();
+        let id=state.review_id("assets","revision",&remote,"account").unwrap();
+        for (local,rev,account) in [("edit","revision","account"),("assets","changed","account"),("assets","revision","other")] {
+            assert_ne!(state.review_id(local,rev,&remote,account).unwrap(),id);
+        }
+        remote.remote_rev=3;
+        assert_ne!(state.review_id("assets","revision",&remote,"account").unwrap(),id);
+        remote.remote_rev=2;
+        state.gist_id=Some("second".into());
+        assert_ne!(state.review_id("assets","revision",&remote,"account").unwrap(),id);
+        state.gist_id=Some("first".into());
+        let other=pack_vault(&sample_vault(), TEST_PW, 2).unwrap();
+        assert_ne!(state.review_id("assets","revision",&other,"account").unwrap(),id);
     }
 
     #[test]

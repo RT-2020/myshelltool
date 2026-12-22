@@ -95,6 +95,51 @@ impl SecretStore {
         }
     }
 
+    pub(crate) fn path_for(&self, id: &str) -> Result<std::path::PathBuf, String> {
+        Ok(self.dir.join(sanitize_credential_id(id)?))
+    }
+
+    /// 供同步和资产提交使用。失败按原加密字节回滚，不重新编码、不读取明文。
+    pub fn with_rollback<T>(
+        &self,
+        ids: &[&str],
+        action: impl FnOnce() -> Result<T, String>,
+    ) -> Result<T, String> {
+        let mut backups = Vec::new();
+        for id in ids {
+            let path = self.path_for(id)?;
+            let old = match fs::read(&path) {
+                Ok(data) if !data.is_empty() => Some(data),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+                _ => return Err("无法保留原凭据，已停止写入".into()),
+            };
+            backups.push((path, old));
+        }
+        let result = action();
+        if result.is_err() {
+            let mut failed = false;
+            for (path, old) in backups {
+                match old {
+                    Some(data) => {
+                        // 文件锁可能令本次替换失败，原件仍在时不再尝试覆盖。
+                        if fs::read(&path).ok().as_ref() != Some(&data) {
+                            failed |= write_atomic(path, data).is_err();
+                        }
+                    }
+                    None => {
+                        if let Err(e) = fs::remove_file(path) {
+                            failed |= e.kind() != std::io::ErrorKind::NotFound;
+                        }
+                    }
+                }
+            }
+            if failed {
+                return Err("凭据回滚未完成，请暂停编辑和推送，核对本机凭据及备份后再试".into());
+            }
+        }
+        result
+    }
+
     pub fn save(&self, id: &str, secret: &str) -> Result<(), String> {
         let id = sanitize_credential_id(id)?;
         if secret.trim().is_empty() {
@@ -114,34 +159,42 @@ impl SecretStore {
     pub fn get_status(&self, id: &str) -> Result<CredentialStatus, String> {
         let id = sanitize_credential_id(id)?;
         let path = self.dir.join(&id);
+        let exists = match fs::metadata(path) {
+            Ok(meta) if meta.is_file() && meta.len() > 0 => true,
+            Ok(_) => return Err("凭据文件为空或类型异常，请检查本机存储".into()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+            Err(_) => return Err("无法检查本机凭据状态".into()),
+        };
         Ok(CredentialStatus {
             id: id.clone(),
-            exists: path.exists() && fs::metadata(&path).map(|m| m.len() > 0).unwrap_or(false),
+            exists,
             label: id,
         })
     }
 
     pub fn delete(&self, id: &str) -> Result<bool, String> {
-        let id = sanitize_credential_id(id)?;
-        let path = self.dir.join(id);
-        if !path.exists() {
-            return Ok(false);
+        match fs::remove_file(self.path_for(id)?) {
+            Ok(()) => Ok(true),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(_) => Err("无法删除本机凭据".into()),
         }
-        let content = fs::read(&path).map_err(|e| e.to_string())?;
-        fs::remove_file(path).map_err(|e| e.to_string())?;
-        zero_memory(&content);
-        Ok(true)
     }
 
     pub fn list(&self) -> Result<Vec<CredentialStatus>, String> {
-        if !self.dir.exists() {
-            return Ok(vec![]);
-        }
+        let entries = match fs::read_dir(&self.dir) {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(vec![]),
+            Err(_) => return Err("无法读取凭据目录".into()),
+        };
         let mut result = vec![];
-        for entry in fs::read_dir(&self.dir).map_err(|e| e.to_string())? {
+        for entry in entries {
             let entry = entry.map_err(|e| e.to_string())?;
             let name = entry.file_name().to_string_lossy().to_string();
             if name.ends_with(".cred") {
+                let meta = entry.metadata().map_err(|_| "无法检查本机凭据状态")?;
+                if !meta.is_file() || meta.len() == 0 {
+                    return Err("凭据文件为空或类型异常，请检查本机存储".into());
+                }
                 result.push(CredentialStatus {
                     id: name.clone(),
                     exists: true,
@@ -160,33 +213,37 @@ impl SecretStore {
     pub fn read(&self, id: &str) -> Result<Option<String>, String> {
         let id = sanitize_credential_id(id)?;
         let path = self.dir.join(&id);
-        if !path.exists() {
-            return Ok(None);
-        }
-        let raw = fs::read(&path).map_err(|e| e.to_string())?;
-        if raw.is_empty() {
-            return Ok(None);
+        let raw = match fs::read(&path) {
+            Ok(raw) => raw,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(_) => return Err("无法读取本机凭据".into()),
+        };
+        if raw.is_empty() || raw == MAGIC_DPAPI {
+            return Err("凭据文件为空或不完整，已保留原文件".into());
         }
 
-        let plaintext_bytes = if is_new_format(&raw) {
+        let current = is_new_format(&raw);
+        let plaintext_bytes = if current {
             // 新格式：剥 MAGIC 头，用注入的 codec 解密
             let ciphertext = &raw[MAGIC_DPAPI.len()..];
             self.codec.decrypt(ciphertext)?
         } else {
             // 旧格式（XOR）：用 LegacyXorCodec 解密，然后懒迁移到新格式
-            let legacy = LegacyXorCodec;
-            let plaintext = legacy.decrypt(&raw)?;
-            // 懒迁移：best-effort，失败仅记日志不阻断读取
-            if let Err(e) = self.rewrite_with_new_format(&id, &plaintext) {
-                // 迁移失败不影响本次返回明文，但记录便于排查
-                eprintln!("[SecretStore] lazy migration failed for {id}: {e}");
-            }
-            plaintext
+            LegacyXorCodec.decrypt(&raw)?
         };
-
-        Ok(Some(
-            String::from_utf8(plaintext_bytes).map_err(|e| e.to_string())?,
-        ))
+        let plaintext = String::from_utf8(plaintext_bytes).map_err(|_| "凭据编码无效")?;
+        if plaintext.trim().is_empty() {
+            return Err("凭据内容为空，已保留原文件".into());
+        }
+        // 只有确认旧值有效后才迁移。失败时仍可使用刚读出的值。
+        if !current
+            && self
+                .rewrite_with_new_format(&id, plaintext.as_bytes())
+                .is_err()
+        {
+            eprintln!("[SecretStore] 凭据格式迁移失败，保留旧文件");
+        }
+        Ok(Some(plaintext))
     }
 
     /// 懒迁移辅助：用当前 codec 重新加密明文并写回。best-effort。
@@ -200,7 +257,7 @@ impl SecretStore {
     }
 }
 
-fn sanitize_credential_id(id: &str) -> Result<String, String> {
+pub(crate) fn sanitize_credential_id(id: &str) -> Result<String, String> {
     let sanitized: String = id
         .chars()
         .filter(|c| c.is_alphanumeric() || *c == '-' || *c == '_')
@@ -210,13 +267,3 @@ fn sanitize_credential_id(id: &str) -> Result<String, String> {
     }
     Ok(format!("{}.cred", sanitized))
 }
-
-fn zero_memory(data: &[u8]) {
-    let ptr = data.as_ptr() as *mut u8;
-    unsafe {
-        for i in 0..data.len() {
-            std::ptr::write_volatile(ptr.add(i), 0);
-        }
-    }
-}
-

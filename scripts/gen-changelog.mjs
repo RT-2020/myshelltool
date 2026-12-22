@@ -17,7 +17,7 @@
 // gen-changelog-history.mjs 复用本文件的 resolvePrevTag / collectNotes 生成
 // 全历史 changelog.json（应用内更新日志区块的数据源）；CLI 行为保持不变。
 
-import { execSync } from 'node:child_process';
+import { execFileSync, execSync } from 'node:child_process';
 import { writeFileSync } from 'node:fs';
 import { resolve, dirname } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -35,16 +35,14 @@ const isDirectRun = () => {
 // ─── 供 history 脚本复用的导出 ───
 
 /**
- * resolvePrevTag(ref) — 找 ref 之前（不含 ref 自身）最近的 tag。
+ * resolvePrevTag(ref) — 找离 ref 最近的 Tauri 发行 tag。
  *
- * 用 git describe 拿「离目标最近的 tag」。用 ~1（父提交）而非 ^：execSync 在
- * Windows 经 cmd.exe 执行会吃掉 ^ 转义符，`<tag>^` 变成 `<tag>` → fromTag 算成
- * tag 自身 → 空区间说明。调用方传 `${tag}~1` 这类带 ~ 的 ref。
+ * 调用方传 `${tag}~1` 排除当前 tag，不取原生版 `native-v*`。
  * 返回 tag 名，或 null（无任何更早的 tag = 仓库起点）。
  */
 export function resolvePrevTag(ref) {
   try {
-    return execSync(`git describe --tags --abbrev=0 ${ref}`, {
+    return execFileSync('git', ['describe', '--tags', '--abbrev=0', '--match', 'v[0-9]*', ref], {
       cwd: root, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe']
     }).trim();
   } catch {

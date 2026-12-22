@@ -341,6 +341,28 @@ use crate::secret_store::{is_new_format, xor_transform};
     }
 
     #[test]
+    fn secret_store_distinguishes_missing_empty_and_inaccessible_files() {
+        let dir = temp_secret_dir("invalid-files");
+        let store = SecretStore::new(&dir, Box::new(PlaintextCodec));
+        let path = dir.join("entry.cred");
+        assert!(!store.get_status("entry").unwrap().exists);
+        assert!(store.read("entry").unwrap().is_none());
+        fs::write(&path, []).unwrap();
+        assert!(store.get_status("entry").is_err());
+        assert!(store.read("entry").is_err());
+        assert!(store.list().is_err());
+        let invalid = xor_transform(&[0xff]);
+        fs::write(&path, &invalid).unwrap();
+        assert!(store.read("entry").is_err());
+        assert_eq!(fs::read(&path).unwrap(), invalid);
+        fs::remove_file(&path).unwrap();
+        fs::create_dir(&path).unwrap();
+        assert!(store.get_status("entry").is_err());
+        assert!(store.read("entry").is_err());
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn secret_store_rejects_empty_secret() {
         let dir = temp_secret_dir("empty");
         let store = SecretStore::new(&dir, Box::new(PlaintextCodec));

@@ -1,0 +1,41 @@
+[package]
+name = "myshelltool-native-headless-harness"
+version = "0.0.0"
+edition = "2024"
+publish = false
+autolib = false
+
+[[bin]]
+name = "headless-workbench"
+path = "src/main.rs"
+
+[features]
+default = ["sync", "mcp", "gateway", "update"]
+sync = ["myshelltool-desktop/sync"]
+mcp = ["myshelltool-desktop/mcp"]
+mcp-native-acceptance = ["mcp", "myshelltool-desktop/mcp-native-acceptance"]
+gateway = ["myshelltool-desktop/gateway"]
+update = ["myshelltool-desktop/update"]
+
+[dependencies]
+gpui = { version = "=0.3.0", default-features = false, features = ["test-support"] }
+gpui-kit = { version = "=1.0.0", default-features = false, features = ["gpui-pre", "component", "assets"] }
+myshelltool-desktop = { path = {{DESKTOP}}, default-features = false, features = ["desktop", "test-support"] }
+myshelltool-core = { path = {{CORE}} }
+rand = "0.8"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+tokio = { version = "1", features = ["rt-multi-thread", "net", "sync", "time", "io-util", "macros", "fs"] }
+zeroize = "1"
+
+[target.'cfg(windows)'.dependencies]
+raw-window-handle = "0.6"
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_System_Registry", "Win32_System_Threading", "Win32_UI_HiDpi", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_WindowsAndMessaging"] }
+
+[patch.crates-io]
+gpui = { path = "../../gpui" }
+russh-sftp = { path = {{VENDORED_SFTP}} }
+
+[profile.dev]
+debug = 0

@@ -228,6 +228,17 @@ fn base64_encode(data: &[u8]) -> String {
     out
 }
 
+/// 检查外层编码和字段长度，不构成解密或认证成功的证明。
+pub(crate) fn validate_blob(blob: &EncryptedBlob) -> Result<(), String> {
+    for (field, expected) in [(&blob.salt, Some(SALT_LEN)), (&blob.nonce, Some(NONCE_LEN)), (&blob.ciphertext, None)] {
+        let decoded = base64_decode(field).map_err(|_| "备份编码无效")?;
+        if !expected.map_or(decoded.len() > 16, |size| decoded.len() == size) || base64_encode(&decoded) != *field {
+            return Err("备份数据不完整或编码无效".into());
+        }
+    }
+    Ok(())
+}
+
 fn base64_decode(s: &str) -> Result<Vec<u8>, String> {
     const CHARS: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let s: String = s.chars().filter(|c| !c.is_whitespace()).collect();

@@ -365,15 +365,13 @@ pub fn reorder_asset_groups(store: &mut ConnectionAssetStore, ordered_paths: &[S
 
 pub fn load_connection_asset_store(path: impl AsRef<Path>) -> Result<ConnectionAssetStore, String> {
     let path = path.as_ref();
-    if !path.exists() {
-        // 首次安装 / 文件尚未创建 = 用户还没有任何资产。这里曾返回
-        // demo_asset_store()（8 台演示主机），是「全新安装一堆 demo 资产」的根因。
-        return Ok(ConnectionAssetStore {
-            assets: vec![],
-            groups: vec![],
-        });
-    }
-    let raw = fs::read_to_string(path).map_err(|error| error.to_string())?;
+    let raw = match fs::read_to_string(path) {
+        Ok(raw) => raw,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(ConnectionAssetStore { assets: vec![], groups: vec![] });
+        }
+        Err(e) => return Err(format!("读取资产失败：{e}")),
+    };
     let store: ConnectionAssetStore = serde_json::from_str(&raw).map_err(|error| error.to_string())?;
     for asset in &store.assets {
         validate_connection_asset(asset)?;

@@ -40,7 +40,7 @@
 
 ## 1. 项目概览
 
-**myshelltool** — Windows 桌面 SSH 运维客户端。Tauri 2 桌面框架：Rust 后端 + Vue 3 前端，通过 IPC（`invoke`）打通。
+**myshelltool** 是 Windows 桌面 SSH 运维客户端。Windows 原生版由 `crates/myshelltool-desktop` 独立构建，界面使用 GPUI Kit，安装目录、本地数据和更新渠道均与 Tauri 版独立。原生版使用、构建与打包见[原生客户端使用说明](./crates/myshelltool-desktop/使用说明.md)，功能边界及验证见[迁移进度](./crates/myshelltool-desktop/迁移进度.md)。下文的 Vue、Pinia、Tauri IPC 与 npm 构建约定适用 Tauri 版。
 
 - **目标用户**：运维 / 后端开发者，需要管理多台 SSH 主机的连接、终端、文件、隧道、资源监控。
 - **平台**：Windows 优先（NSIS 安装包）；Rust 跨平台但前端/构建按 Windows 校准。
@@ -78,6 +78,7 @@ myshelltool/
 │                            #   mcp/（内嵌 MCP server）、sync*.rs、resource_monitor.rs、fs_local.rs、http.rs
 ├── crates/myshelltool-core/ # 共享核心库（无 Tauri 依赖，可独立 cargo test）：资产/凭据持久化、加密、
 │                            #   危险命令分类、脱敏、proc 解析、shell 分段
+├── crates/myshelltool-desktop/ # 原生 Windows 客户端（GPUI Kit），独立 Cargo 构建、打包和测试
 ├── tests/                   # Playwright UI 测试五套
 ├── scripts/                 # fact-guards 事实门禁 / bump-version / gen-changelog
 └── docs/                    # 按需参考层（见顶部指针表；子目录 访谈/ 规格/ 计划/ 为访谈规划类技能的产物落点，

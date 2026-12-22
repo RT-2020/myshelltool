@@ -1,0 +1,269 @@
+//! Dedicated SSH connection for explicitly requested remote loopback forwards.
+
+use std::{
+    net::{Ipv4Addr, SocketAddrV4},
+    sync::{
+        Arc,
+        atomic::{AtomicU16, Ordering},
+    },
+    time::Duration,
+};
+
+use russh::{Disconnect, client};
+use tokio::{
+    net::TcpStream,
+    sync::{OwnedSemaphorePermit, Semaphore, mpsc, watch},
+    time::timeout,
+};
+use tokio_util::sync::CancellationToken;
+
+use crate::auth::{
+    AcceptedHostKey, AuthMethod, Authentication, IdentityStore, SecretSource, endpoint,
+};
+
+use super::{
+    CONNECT_TIMEOUT, NetworkSettings, SshChannel, authenticate, client_config, connect_deadline,
+    connection_phase,
+    jump::{self, JumpHost},
+    sftp_channel::{ChannelMode, bridge_channel},
+    ssh_handler::{HostVerification, InboundChannels, InboundPackets, SshHandler},
+    tunnel::{TunnelError, TunnelHandle, TunnelState, failure},
+};
+
+const LOOPBACK: &str = "127.0.0.1";
+const MAX_REMOTE_PEERS: usize = 16;
+const STOP_TIMEOUT: Duration = Duration::from_secs(2);
+
+pub struct RemoteForwardOptions {
+    pub remote_listen_port: u16,
+    pub local_destination_port: u16,
+}
+
+pub struct RemoteForwardConfig {
+    pub host: String,
+    pub port: u16,
+    pub username: String,
+    pub authentication: Authentication,
+    pub identities: IdentityStore,
+    pub jumps: Vec<JumpHost>,
+    pub expected_host_key: AcceptedHostKey,
+    pub settings: NetworkSettings,
+}
+
+pub async fn start_remote_forward(
+    config: RemoteForwardConfig,
+    options: RemoteForwardOptions,
+    parent: CancellationToken,
+) -> Result<TunnelHandle, TunnelError> {
+    if options.local_destination_port == 0
+        || config.username.is_empty()
+        || config.username.chars().any(char::is_control)
+        || config.authentication.method == AuthMethod::KeyboardInteractive
+        || [
+            &config.authentication.password,
+            &config.authentication.passphrase,
+        ]
+        .iter()
+        .any(|secret| matches!(secret, Some(SecretSource::Memory(_))))
+    {
+        return Err(failure("远程转发需要目标端口与已保存的非交互凭据。"));
+    }
+    let key = endpoint(&config.host, config.port).map_err(failure)?;
+    let direct_deadline = if config.jumps.is_empty() {
+        if config.settings.connect_timeout_secs == Some(0) {
+            return Err(failure("SSH 建连超时为 0，连接未开始。"));
+        }
+        connect_deadline(config.settings.connect_timeout_secs)
+    } else {
+        None
+    };
+    let stop = parent.child_token();
+    let lifetime = stop.clone().drop_guard();
+    let (events, _unused) = mpsc::channel(1);
+    let inbound = InboundChannels::default();
+    let relay = RemoteRelay::new(options.local_destination_port, stop.clone());
+    let trust = HostVerification::require_expected(
+        key,
+        config.identities.clone(),
+        config.expected_host_key,
+    );
+    let handler = SshHandler::new(events.clone(), stop.clone(), inbound.clone(), trust.clone())
+        .accept_remote(relay.clone());
+    let connect = async {
+        let (stream, route) = jump::connect_route(
+            config.jumps,
+            (&config.host, config.port),
+            direct_deadline,
+            Some(&config.identities),
+            &events,
+            &stop,
+            None,
+        )
+        .await
+        .map_err(|_| failure("无法打开远程转发的独立 SSH 连接。"))?;
+        let mut ssh = connection_phase(
+            direct_deadline,
+            CONNECT_TIMEOUT,
+            client::connect_stream(
+                Arc::new(client_config(config.settings.keepalive_interval_secs)),
+                stream,
+                handler,
+            ),
+        )
+        .await
+        .map_err(|_| failure("远程转发的 SSH 握手超时。"))?
+        .map_err(|_| failure(trust.error().unwrap_or("远程转发的 SSH 握手失败。")))?;
+        connection_phase(
+            direct_deadline,
+            CONNECT_TIMEOUT,
+            trust.confirm_signed_key(&stop),
+        )
+        .await
+        .map_err(|_| failure("远程转发的 SSH 主机身份核对超时。"))?
+        .map_err(failure)?;
+        let mut authentication = config.authentication;
+        authentication.keyboard_fallback = false;
+        let authenticated = timeout(
+            CONNECT_TIMEOUT,
+            authenticate::run(
+                &mut ssh,
+                &config.username,
+                authentication,
+                Some(&config.identities),
+                &events,
+                &stop,
+            ),
+        )
+        .await
+        .map_err(|_| failure("远程转发的 SSH 认证超时。"))?
+        .map_err(failure)?;
+        if !authenticated {
+            return Err(failure("远程转发的 SSH 认证失败。"));
+        }
+        let requested = u32::from(options.remote_listen_port);
+        let returned_port = timeout(CONNECT_TIMEOUT, ssh.tcpip_forward(LOOPBACK, requested))
+            .await
+            .map_err(|_| failure("请求远程回环监听超时。"))?
+            .map_err(|_| failure("SSH 服务端拒绝远程回环监听。"))?;
+        let actual_port = u16::try_from(if requested == 0 {
+            returned_port
+        } else {
+            requested
+        })
+        .ok()
+        .filter(|port| *port != 0)
+        .ok_or_else(|| failure("SSH 服务端没有返回有效的监听端口。"))?;
+        relay.port.store(actual_port, Ordering::Release);
+        Ok((ssh, route, actual_port))
+    };
+    let (mut ssh, route, actual_port) = tokio::select! {
+        biased;
+        _ = stop.cancelled() => return Err(failure("远程转发已取消。")),
+        result = connect => result?,
+    };
+    let (state_tx, state) = watch::channel(TunnelState::Listening);
+    let cancel = stop.clone();
+    tokio::spawn(async move {
+        let _route = route;
+        let ended = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => false,
+            _ = &mut ssh => true,
+        };
+        relay.port.store(0, Ordering::Release);
+        let state = if ended {
+            TunnelState::Failed("远程转发的 SSH 连接已断开。".into())
+        } else {
+            let _ = timeout(STOP_TIMEOUT, async {
+                let _ = ssh
+                    .cancel_tcpip_forward(LOOPBACK, u32::from(actual_port))
+                    .await;
+                let _ = ssh.disconnect(Disconnect::ByApplication, "", "").await;
+            })
+            .await;
+            TunnelState::Stopped
+        };
+        drop(lifetime);
+        state_tx.send_replace(state);
+    });
+    Ok(TunnelHandle {
+        local_address: SocketAddrV4::new(Ipv4Addr::LOCALHOST, actual_port),
+        stop,
+        state,
+    })
+}
+
+#[derive(Clone)]
+pub(super) struct RemoteRelay {
+    port: Arc<AtomicU16>,
+    local: SocketAddrV4,
+    peers: Arc<Semaphore>,
+    stop: CancellationToken,
+}
+
+impl RemoteRelay {
+    fn new(local_port: u16, stop: CancellationToken) -> Self {
+        Self {
+            port: Arc::new(AtomicU16::new(0)),
+            local: SocketAddrV4::new(Ipv4Addr::LOCALHOST, local_port),
+            peers: Arc::new(Semaphore::new(MAX_REMOTE_PEERS)),
+            stop,
+        }
+    }
+
+    pub(super) fn match_peer(
+        &self,
+        address: &str,
+        port: u32,
+    ) -> Option<(Self, OwnedSemaphorePermit)> {
+        let expected = self.port.load(Ordering::Acquire);
+        if self.stop.is_cancelled()
+            || address != LOOPBACK
+            || expected == 0
+            || port != u32::from(expected)
+        {
+            return None;
+        }
+        Some((self.clone(), self.peers.clone().try_acquire_owned().ok()?))
+    }
+
+    pub(super) fn start(
+        &self,
+        channel: SshChannel,
+        packets: InboundPackets,
+        permit: OwnedSemaphorePermit,
+    ) {
+        let local = self.local;
+        let stop = self.stop.child_token();
+        let owner = stop.clone().drop_guard();
+        let relay = bridge_channel(
+            channel,
+            packets,
+            self.stop.clone(),
+            stop.clone(),
+            ChannelMode::Bytes,
+        );
+        tokio::spawn(async move {
+            let _permit = permit;
+            let mut stream = relay.stream;
+            let forward = async {
+                if let Ok(Ok(mut destination)) =
+                    timeout(CONNECT_TIMEOUT, TcpStream::connect(local)).await
+                {
+                    return tokio::io::copy_bidirectional(&mut destination, &mut stream)
+                        .await
+                        .is_ok();
+                }
+                false
+            };
+            let complete = tokio::select! {
+                _ = stop.cancelled() => false,
+                complete = forward => complete,
+            };
+            if complete {
+                // The SSH writer can still be draining the last local TCP bytes.
+                owner.disarm();
+            }
+        });
+    }
+}

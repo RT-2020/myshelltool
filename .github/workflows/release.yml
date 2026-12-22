@@ -138,7 +138,7 @@ jobs:
       - name: Generate release notes
         shell: bash
         run: |
-          prev_tag=$(git describe --tags --abbrev=0 "${GITHUB_REF_NAME}^")
+          prev_tag=$(git describe --tags --abbrev=0 --match 'v[0-9]*' "${GITHUB_REF_NAME}^")
           echo "notes range: ${prev_tag} -> ${GITHUB_REF_NAME}"
           node scripts/gen-changelog.mjs --from "$prev_tag" --to "$GITHUB_REF_NAME" -o release-notes.md
 

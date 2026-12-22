@@ -1,0 +1,1167 @@
+use std::{cell::Cell, rc::Rc};
+
+use gpui_kit::assets::IconName;
+use gpui_kit::component::Selectable;
+use gpui_kit::component::input::{Input, InputContentType};
+use gpui_kit::component::menu::{ContextMenuExt, PopupMenu, PopupMenuItem};
+use gpui_kit::prelude::FluentBuilder;
+use gpui_kit::{
+    AnyElement, Context, InteractiveElement, IntoElement, ParentElement, Pixels, Role,
+    StatefulInteractiveElement, Styled, Window, div, px, transparent_black,
+};
+use myshelltool_core::{ConnectionAsset, ConnectionAssetStore};
+use myshelltool_desktop::auth::AuthMethod;
+use myshelltool_desktop::theme::{MONO_FONT, WorkspaceTheme};
+
+use super::asset_editor::Operation;
+use super::controls::{self, *};
+use super::{
+    Target, Workbench,
+    asset_tree::{self, Group, GroupPlacement},
+    tab_drag::{SidebarDrag, SidebarDragSource},
+};
+use crate::assets::UNGROUPED;
+
+impl Workbench {
+    pub(super) fn sidebar(
+        &self,
+        width: Pixels,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let theme = WorkspaceTheme::read(cx);
+        if self.is_sidebar_collapsed(window) {
+            let rail = div()
+                .w(width)
+                .h_full()
+                .flex_shrink_0()
+                .flex()
+                .flex_col()
+                .items_center()
+                .gap_1()
+                .py_1()
+                .border_r_1()
+                .border_color(theme.border)
+                .bg(theme.panel)
+                .child(
+                    icon_button(
+                        "expand-connection-sidebar",
+                        IconName::PanelLeftOpen,
+                        "展开连接资产",
+                        cx,
+                    )
+                    .on_click(cx.listener(|view, _, window, cx| {
+                        view.change_sidebar_preference(false, window);
+                        view.persist_window_layout(window, true, cx);
+                        cx.notify();
+                    })),
+                )
+                .child(
+                    div()
+                        .w(px(18.))
+                        .border_t_1()
+                        .border_color(theme.border_soft)
+                        .my_2(),
+                )
+                .child(
+                    icon_button("new-rail-asset", IconName::Plus, "添加连接资产", cx).on_click(
+                        cx.listener(|view, _, window, cx| {
+                            view.show_asset_editor(Operation::SaveAsset(None), window, cx)
+                        }),
+                    ),
+                );
+            #[cfg(debug_assertions)]
+            let rail = rail.when(self.test_profile, |rail| {
+                rail.child(self.fixture_button(cx, true))
+            });
+            return rail
+                .children(self.gateway_sidebar_action(cx))
+                .child(div().flex_1())
+                .child(
+                    icon_button("open-rail-quick-connect", IconName::Zap, "快速连接", cx).on_click(
+                        cx.listener(|view, _, window, cx| view.focus_quick_connect(window, cx)),
+                    ),
+                )
+                .into_any_element();
+        }
+
+        div()
+            .w(width)
+            .h_full()
+            .flex_shrink_0()
+            .flex()
+            .flex_col()
+            .overflow_hidden()
+            .bg(theme.panel)
+            .child(
+                div()
+                    .h(px(ROW_HEIGHT))
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .pl_3()
+                    .pr_2()
+                    .border_b_1()
+                    .border_color(theme.border_soft)
+                    .text_size(px(TEXT_CHROME))
+                    .text_color(theme.muted)
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .child("连接资产")
+                            .child(
+                                div()
+                                    .rounded(px(4.))
+                                    .bg(theme.panel_alt)
+                                    .px_1()
+                                    .font_family(MONO_FONT)
+                                    .child(self.asset_book.entries().assets.len().to_string()),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .flex()
+                            .items_center()
+                            .gap(px(2.))
+                            .children(self.gateway_sidebar_action(cx))
+                            .child(
+                                icon_button("import-assets", IconName::Import, "导入连接", cx)
+                                    .on_click(cx.listener(|view, _, window, cx| {
+                                        view.choose_import_file(window, cx)
+                                    })),
+                            )
+                            .child(
+                                icon_button(
+                                    "collapse-connection-sidebar",
+                                    IconName::PanelLeftClose,
+                                    "收起连接资产",
+                                    cx,
+                                )
+                                .on_click(cx.listener(
+                                    |view, _, window, cx| {
+                                        view.change_sidebar_preference(true, window);
+                                        view.persist_window_layout(window, true, cx);
+                                        cx.notify();
+                                    },
+                                )),
+                            )
+                            .child(
+                                icon_button(
+                                    "new-asset-group",
+                                    IconName::FolderPlus,
+                                    "新建分组",
+                                    cx,
+                                )
+                                .on_click(cx.listener(
+                                    |view, _, window, cx| {
+                                        view.show_asset_editor(Operation::CreateGroup, window, cx)
+                                    },
+                                )),
+                            )
+                            .child(
+                                icon_button(
+                                    "new-sidebar-asset",
+                                    IconName::Plus,
+                                    "添加连接资产",
+                                    cx,
+                                )
+                                .bg(theme.accent_soft)
+                                .icon(icon(IconName::Plus, 15., theme.accent))
+                                .on_click(cx.listener(
+                                    |view, _, window, cx| {
+                                        view.show_asset_editor(
+                                            Operation::SaveAsset(None),
+                                            window,
+                                            cx,
+                                        )
+                                    },
+                                )),
+                            ),
+                    ),
+            )
+            .child(
+                div().px_3().py_2().flex_shrink_0().child(field(
+                    Input::new(&self.asset_filter)
+                        .accessibility_id("asset-filter")
+                        .aria_label("筛选连接")
+                        .prefix(icon(IconName::Search, 13., theme.muted)),
+                    theme,
+                    theme.panel_alt,
+                    transparent_black(),
+                )),
+            )
+            .child(
+                div().px_3().pb_1().flex().items_center().gap_2().child(
+                    quiet("asset-favorites-only", theme.muted, cx)
+                        .label("仅收藏")
+                        .icon(icon(
+                            if self.asset_favorites_only {
+                                IconName::Star
+                            } else {
+                                IconName::StarOff
+                            },
+                            13.,
+                            if self.asset_favorites_only {
+                                theme.accent
+                            } else {
+                                theme.muted
+                            },
+                        ))
+                        .toggled(self.asset_favorites_only)
+                        .on_click(cx.listener(|view, _, _, cx| {
+                            view.asset_favorites_only = !view.asset_favorites_only;
+                            cx.notify();
+                        })),
+                ),
+            )
+            .child(self.connection_history(window, cx))
+            .child(self.quick_connect_footer(cx))
+            .into_any_element()
+    }
+
+    fn connection_history(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = WorkspaceTheme::read(cx);
+        let query = self.asset_filter.read(cx).value();
+        let normalized = query.trim().to_lowercase();
+        let book = self.asset_book.entries();
+        let groups = asset_tree::tree(book, &normalized, self.asset_favorites_only);
+        let filtered = !normalized.is_empty() || self.asset_favorites_only;
+        let matches: Vec<_> = self
+            .matching_targets(&query)
+            .filter(|target| {
+                !self.asset_favorites_only
+                    && !book
+                        .assets
+                        .iter()
+                        .any(|asset| Target::from_asset(asset) == **target)
+            })
+            .cloned()
+            .collect();
+        let empty_all = self.recent.is_empty() && book.assets.is_empty() && book.groups.is_empty();
+        let empty = matches.is_empty() && groups.children.is_empty();
+        div()
+            .id("connection-history")
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .px_3()
+            .pt_2()
+            .children(self.asset_book.load_error().map(|error| {
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .p_2()
+                    .text_size(px(TEXT_SMALL))
+                    .child(
+                        div()
+                            .id("asset-load-error")
+                            .role(gpui_kit::Role::Status)
+                            .aria_label(error.to_owned())
+                            .text_color(theme.danger)
+                            .child(error.to_owned()),
+                    )
+                    .child(
+                        secondary("refresh-native-assets", cx)
+                            .label("重新读取资产")
+                            .on_click(cx.listener(|view, _, window, cx| {
+                                if view.asset_book.refresh() == Ok(true) {
+                                    view.publish_assets_changed(cx);
+                                    view.refresh_asset_workbench_title(window, cx);
+                                }
+                                cx.notify();
+                            })),
+                    )
+            }))
+            .children(
+                groups
+                    .ordered_children()
+                    .map(|group| self.asset_group(group, 0, filtered, window, cx)),
+            )
+            .when(empty && self.asset_book.load_error().is_none(), |list| {
+                list.child(
+                    div()
+                        .w_full()
+                        .min_h(px(if empty_all { 234. } else { 172. }))
+                        .flex()
+                        .flex_col()
+                        .items_center()
+                        .justify_center()
+                        .gap_4()
+                        .border_1()
+                        .border_color(theme.border_strong)
+                        .rounded(px(RADIUS))
+                        .p_4()
+                        .when(empty_all, |card| card.py(px(32.)))
+                        .child(
+                            div()
+                                .size(px(40.))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .rounded(px(10.))
+                                .bg(theme.panel_alt)
+                                .border_1()
+                                .border_color(theme.border)
+                                .child(icon(
+                                    if empty_all {
+                                        IconName::Server
+                                    } else {
+                                        IconName::Search
+                                    },
+                                    20.,
+                                    theme.muted,
+                                )),
+                        )
+                        .child(div().text_size(px(TEXT_SMALL)).child(if empty_all {
+                            "尚未添加连接资产"
+                        } else {
+                            "未找到匹配的连接"
+                        }))
+                        .when(empty_all, |card| {
+                            card.child(
+                                div()
+                                    .text_color(theme.muted)
+                                    .text_size(px(TEXT_SMALL))
+                                    .child("新增连接会保存在原生客户端。"),
+                            )
+                            .child(
+                                primary("first-sidebar-connection")
+                                    .mt_2()
+                                    .label("添加第一个连接")
+                                    .on_click(cx.listener(|view, _, window, cx| {
+                                        view.show_asset_editor(
+                                            Operation::SaveAsset(None),
+                                            window,
+                                            cx,
+                                        )
+                                    })),
+                            )
+                        }),
+                )
+            })
+            .when(!matches.is_empty(), |list| {
+                list.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .h(px(ROW_HEIGHT))
+                        .gap_2()
+                        .px_1()
+                        .child(icon(IconName::ChevronDown, 13., theme.muted))
+                        .child(
+                            div()
+                                .text_size(px(TEXT_SMALL))
+                                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                .child("本次连接"),
+                        )
+                        .child(div().flex_1())
+                        .child(
+                            div()
+                                .text_size(px(TEXT_CHROME))
+                                .text_color(theme.muted)
+                                .font_family(MONO_FONT)
+                                .child(matches.len().to_string()),
+                        ),
+                )
+            })
+            .children(matches.into_iter().enumerate().map(|(index, target)| {
+                let selected = self.selected_target.as_ref() == Some(&target);
+                let status = self
+                    .sessions
+                    .iter()
+                    .rev()
+                    .find(|session| session.target == target)
+                    .map(|session| &session.state);
+                let color = status.map_or(theme.muted, |state| state.color(theme));
+                let title = target.title();
+                div()
+                    .relative()
+                    .h(px(ROW_HEIGHT))
+                    .pl_1()
+                    .rounded(px(RADIUS))
+                    .when(selected, |row| {
+                        row.bg(theme.accent_soft).child(
+                            div()
+                                .absolute()
+                                .left_0()
+                                .top(px(8.))
+                                .h(px(16.))
+                                .w(px(3.))
+                                .bg(theme.accent)
+                                .rounded(px(2.)),
+                        )
+                    })
+                    .child(
+                        quiet(("recent-target", index), theme.text, cx)
+                            .w_full()
+                            .h_full()
+                            .justify_start()
+                            .truncate()
+                            .accessibility_label(title.clone())
+                            .tooltip(title.clone())
+                            .child(
+                                div()
+                                    .flex()
+                                    .min_w_0()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(dot(color))
+                                    .child(div().min_w_0().truncate().child(title)),
+                            )
+                            .on_click(cx.listener(move |view, _, window, cx| {
+                                view.select_target(&target, window, cx)
+                            })),
+                    )
+            }))
+    }
+
+    fn asset_group(
+        &self,
+        group: &Group<'_>,
+        depth: usize,
+        filtered: bool,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let theme = WorkspaceTheme::read(cx);
+        let expanded = filtered || !self.collapsed_asset_groups.contains(&group.path);
+        let path = gpui_kit::SharedString::from(group.path.clone());
+        let group_key = path.clone();
+        let cursor = quiet(
+            gpui_kit::SharedString::from(format!("group-toggle:{path}")),
+            theme.text,
+            cx,
+        )
+        .h_full()
+        .min_w_0()
+        .flex_1()
+        .justify_start()
+        .when(filtered, |button| button.cursor_default())
+        .aria_expanded(expanded)
+        .accessibility_label(format!("{} · {} 个资产", group.path, group.count))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap_1()
+                .min_w_0()
+                .child(icon(
+                    if expanded {
+                        IconName::ChevronDown
+                    } else {
+                        IconName::ChevronRight
+                    },
+                    12.,
+                    theme.muted,
+                ))
+                .child(icon(IconName::Folder, 14., theme.muted))
+                .child(
+                    div()
+                        .min_w_0()
+                        .truncate()
+                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                        .text_size(px(TEXT_SMALL))
+                        .child(group.name.to_owned()),
+                ),
+        )
+        .on_click(cx.listener(move |view, _, window, cx| {
+            if filtered {
+                return;
+            }
+            if !view.collapsed_asset_groups.remove(group_key.as_ref()) {
+                if view.collapsed_asset_groups.len() >= 128 || group_key.len() > 256 {
+                    view.window_notice = Some("此分组展开状态超出可保存范围。");
+                    cx.notify();
+                    return;
+                }
+                view.collapsed_asset_groups.insert(group_key.to_string());
+            }
+            view.persist_window_layout(window, true, cx);
+            cx.notify();
+        }));
+        let cursor = if group.path == UNGROUPED {
+            cursor
+        } else {
+            self.draggable_sidebar_row(
+                cursor,
+                SidebarDragSource::Group(group.path.clone()),
+                group.name.to_owned(),
+                window,
+                cx,
+            )
+        };
+        let group_bounds = Rc::new(Cell::new(None));
+        let recorded_bounds = group_bounds.clone();
+        let target = group.path.clone();
+        let eligible = target.clone();
+        let mut header = div()
+            .id(gpui_kit::SharedString::from(format!("asset-group:{path}")))
+            .relative()
+            .h(px(ROW_HEIGHT))
+            .pl(px(9. * depth.min(5) as f32))
+            .flex()
+            .items_center()
+            .gap_1()
+            .drag_over::<SidebarDrag>(move |style, drag, window, _| {
+                if drag.can_drop_on(&eligible, window) {
+                    style.bg(theme.accent_soft)
+                } else {
+                    style
+                }
+            })
+            .on_drop(cx.listener(move |view, drag: &SidebarDrag, window, cx| {
+                view.sidebar_group_drop(drag, &target, &group_bounds, window, cx);
+            }))
+            .child(
+                gpui_kit::canvas(
+                    move |bounds, _, _| recorded_bounds.set(Some(bounds)),
+                    |_, _, _, _| {},
+                )
+                .absolute()
+                .inset_0(),
+            )
+            .child(cursor)
+            .child(
+                div()
+                    .min_w_0()
+                    .text_color(theme.muted)
+                    .text_size(px(TEXT_CHROME))
+                    .child(group.count.to_string()),
+            );
+        let header = if group.path != UNGROUPED {
+            let group_path = group.path.clone();
+            let owner = cx.weak_entity();
+            let visible_owner = owner.clone();
+            let visible_path = group_path.clone();
+            header = header.child(
+                icon_button("group-add-asset", IconName::Plus, "在该组新增连接", cx)
+                    .size(px(23.))
+                    .on_click(move |_, window, cx| {
+                        let _ = visible_owner.update(cx, |view, cx| {
+                            view.show_asset_editor(
+                                Operation::AddAssetInGroup(visible_path.clone()),
+                                window,
+                                cx,
+                            )
+                        });
+                    }),
+            );
+            header
+                .context_menu(move |menu, _, cx| {
+                    let snapshot = owner
+                        .read_with(cx, |view, _| Rc::new(view.asset_book.entries().clone()))
+                        .ok();
+                    group_menu(menu, owner.clone(), &group_path, snapshot)
+                })
+                .into_any_element()
+        } else {
+            header.into_any_element()
+        };
+        div()
+            .flex()
+            .flex_col()
+            .child(header)
+            .when(expanded, |node| {
+                node.children(
+                    group
+                        .assets
+                        .iter()
+                        .map(|asset| self.asset_row(asset, depth + 1, window, cx)),
+                )
+                .children(
+                    group
+                        .ordered_children()
+                        .map(|group| self.asset_group(group, depth + 1, filtered, window, cx)),
+                )
+            })
+            .into_any_element()
+    }
+
+    fn asset_row(
+        &self,
+        asset: &ConnectionAsset,
+        depth: usize,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let theme = WorkspaceTheme::read(cx);
+        let target = Target::from_asset(asset);
+        let is_selected = self.selected_target.as_ref() == Some(&target);
+        let color = self
+            .sessions
+            .iter()
+            .rev()
+            .find(|session| session.target == target)
+            .map_or(theme.muted, |session| session.state.color(theme));
+        let id = asset.id.clone();
+        let row_id = gpui_kit::SharedString::from(format!("asset-{id}"));
+        let draggable_id = id.clone();
+        let selection = format!("{} · {}", asset.name, target.title());
+        let edit_id = id.clone();
+        let window_id = id.clone();
+        let select_id = id.clone();
+        let star_id = id.clone();
+        let menu_asset = asset.clone();
+        let owner = cx.weak_entity();
+        let remove = Operation::RemoveAsset {
+            id,
+            name: asset.name.clone(),
+        };
+        div()
+            .id(row_id)
+            .h(px(ROW_HEIGHT))
+            .flex()
+            .items_center()
+            .gap_1()
+            .rounded(px(RADIUS))
+            .pl(px(9. * depth.min(5) as f32))
+            .when(is_selected, |row| row.bg(theme.accent_soft))
+            .child(
+                self.draggable_sidebar_row(
+                    quiet("select", theme.text, cx)
+                        .flex_1()
+                        .min_w_0()
+                        .h_full()
+                        .justify_start()
+                        .truncate()
+                        .tooltip(selection.clone())
+                        .accessibility_label(selection)
+                        .child(
+                            div()
+                                .flex()
+                                .min_w_0()
+                                .items_center()
+                                .gap_2()
+                                .child(dot(color))
+                                .child(div().min_w_0().truncate().child(asset.name.clone())),
+                        )
+                        .on_click(cx.listener(
+                            move |view, event: &gpui_kit::ClickEvent, window, cx| {
+                                if event.click_count() == 2 {
+                                    view.connect_sidebar_asset(&select_id, window, cx);
+                                } else {
+                                    view.select_asset(&select_id, window, cx);
+                                }
+                            },
+                        )),
+                    SidebarDragSource::Asset(draggable_id),
+                    asset.name.clone(),
+                    window,
+                    cx,
+                ),
+            )
+            .child(
+                icon_button(
+                    "toggle-favorite",
+                    if asset_tree::favorite(asset) {
+                        IconName::Star
+                    } else {
+                        IconName::StarOff
+                    },
+                    if asset_tree::favorite(asset) {
+                        "取消收藏"
+                    } else {
+                        "收藏资产"
+                    },
+                    cx,
+                )
+                .size(px(23.))
+                .toggled(asset_tree::favorite(asset))
+                .on_click(
+                    cx.listener(move |view, _, _, cx| view.toggle_asset_favorite(&star_id, cx)),
+                ),
+            )
+            .child(
+                icon_button(
+                    "asset-workspace",
+                    IconName::SquareArrowOutUpRight,
+                    "在独立资产工作区打开",
+                    cx,
+                )
+                .size(px(23.))
+                .on_click(
+                    cx.listener(move |view, _, _, cx| view.open_asset_workspace(&window_id, cx)),
+                ),
+            )
+            .child(
+                icon_button("edit", IconName::Pencil, "编辑连接资产", cx)
+                    .size(px(23.))
+                    .on_click(cx.listener(move |view, _, window, cx| {
+                        view.show_asset_editor(
+                            Operation::SaveAsset(Some(edit_id.clone())),
+                            window,
+                            cx,
+                        )
+                    })),
+            )
+            .child(
+                icon_button("remove", IconName::Trash, "删除连接资产", cx)
+                    .size(px(23.))
+                    .on_click(cx.listener(move |view, _, window, cx| {
+                        view.show_asset_editor(remove.clone(), window, cx)
+                    })),
+            )
+            .context_menu(move |menu, _, _| asset_menu(menu, owner.clone(), &menu_asset))
+            .into_any_element()
+    }
+
+    fn gateway_sidebar_action(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        #[cfg(all(feature = "gateway", windows))]
+        {
+            Some(
+                icon_button("open-gateway-sidebar", IconName::Network, "网关向导", cx)
+                    .on_click(cx.listener(|view, _, window, cx| view.open_gateway(window, cx)))
+                    .into_any_element(),
+            )
+        }
+        #[cfg(not(all(feature = "gateway", windows)))]
+        {
+            let _ = cx;
+            None
+        }
+    }
+
+    fn connect_sidebar_asset(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let asset = self
+            .asset_book
+            .entries()
+            .assets
+            .iter()
+            .find(|asset| asset.id == id);
+        let already_connected = asset.is_some_and(|asset| {
+            let target = Target::from_asset(asset);
+            self.sessions.iter().any(|session| {
+                session.asset_id.as_deref() == Some(id)
+                    && session.target == target
+                    && session.transport.is_some()
+            })
+        });
+        self.select_asset(id, window, cx);
+        if !already_connected && self.form.asset.as_ref().is_some_and(|asset| asset.id == id) {
+            self.connect(window, cx);
+        }
+    }
+
+    fn toggle_asset_favorite(&mut self, id: &str, cx: &mut Context<Self>) {
+        let result = self.asset_book.change(|store| {
+            let asset = store
+                .assets
+                .iter_mut()
+                .find(|asset| asset.id == id)
+                .ok_or("找不到要修改的连接资产。")?;
+            let enabled = !asset_tree::favorite(asset);
+            asset_tree::set_favorite(&mut asset.tags, enabled);
+            Ok(())
+        });
+        if result.is_ok() {
+            self.publish_assets_changed(cx);
+        }
+        self.window_notice = Some(if result.is_ok() {
+            "已保存资产收藏状态。"
+        } else {
+            "无法修改收藏。请重新核对连接资产后重试。"
+        });
+        cx.notify();
+    }
+
+    fn duplicate_sidebar_asset(&mut self, id: &str, cx: &mut Context<Self>) {
+        let result = self.asset_book.change(|store| {
+            let asset = store
+                .assets
+                .iter()
+                .find(|asset| asset.id == id)
+                .ok_or("找不到要复制的连接资产。")?;
+            if super::gateway::is_gateway_asset(asset) {
+                return Err("请通过网关向导创建网关资产。".into());
+            }
+            let duplicate =
+                asset_tree::duplicate(asset, format!("native-{:032x}", rand::random::<u128>()));
+            myshelltool_core::upsert_connection_asset(store, duplicate)
+        });
+        if result.is_ok() {
+            self.publish_assets_changed(cx);
+        }
+        self.window_notice = Some(if result.is_ok() {
+            "已复制资产元数据。请为副本重新配好凭据。"
+        } else {
+            "无法复制资产。请重新核对连接资产后重试。"
+        });
+        cx.notify();
+    }
+
+    fn quick_connect_footer(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = WorkspaceTheme::read(cx);
+        let footer = div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .p_3()
+            .border_t_1()
+            .border_color(theme.border_soft)
+            .bg(theme.panel)
+            .when(self.form_expanded, |footer| {
+                footer.child(self.connection_form(cx))
+            })
+            .children(self.form_error.map(|error| {
+                div()
+                    .id("connection-form-error")
+                    .role(Role::Status)
+                    .aria_label(error)
+                    .text_size(px(TEXT_SMALL))
+                    .text_color(theme.danger)
+                    .child(error)
+            }));
+        #[cfg(debug_assertions)]
+        let footer = footer.when(self.test_profile, |footer| {
+            footer.child(self.fixture_button(cx, false))
+        });
+        footer.child(
+            div()
+                .flex()
+                .gap_1()
+                .items_center()
+                .child(
+                    div().flex_1().min_w_0().child(field(
+                        Input::new(&self.quick_connect)
+                            .accessibility_id("quick-connect")
+                            .aria_label("快速连接")
+                            .font_family(MONO_FONT)
+                            .prefix(icon(IconName::Zap, 13., theme.muted)),
+                        theme,
+                        theme.panel_alt,
+                        transparent_black(),
+                    )),
+                )
+                .child(
+                    icon_button(
+                        "toggle-quick-connect-form",
+                        if self.form_expanded {
+                            IconName::ChevronDown
+                        } else {
+                            IconName::ChevronUp
+                        },
+                        if self.form_expanded {
+                            "收起连接表单"
+                        } else {
+                            "展开连接表单"
+                        },
+                        cx,
+                    )
+                    .on_click(cx.listener(|view, _, window, cx| {
+                        if view.form_expanded {
+                            view.cancel_manual_retry(window, cx);
+                            view.form_expanded = false;
+                            cx.notify();
+                        } else {
+                            view.show_connection_form(window, cx);
+                        }
+                    })),
+                ),
+        )
+    }
+
+    fn connection_form(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = WorkspaceTheme::read(cx);
+        let retrying = self.retry_tab.is_some();
+        div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(
+                div()
+                    .text_size(px(TEXT_CHROME))
+                    .text_color(theme.muted)
+                    .child(if retrying {
+                        "当前标签的重新连接"
+                    } else {
+                        "快速连接"
+                    }),
+            )
+            .child(form_field(
+                "主机",
+                Input::new(&self.form.host).accessibility_id("host"),
+                theme,
+            ))
+            .child(
+                div()
+                    .flex()
+                    .gap_2()
+                    .child(div().flex_1().min_w_0().child(form_field(
+                        "用户名",
+                        Input::new(&self.form.username).accessibility_id("username"),
+                        theme,
+                    )))
+                    .child(div().w(px(64.)).child(form_field(
+                        "端口",
+                        Input::new(&self.form.port).accessibility_id("port"),
+                        theme,
+                    ))),
+            )
+            .when(self.allow_remote, |form| {
+                form.child(self.authentication_fields(cx))
+            })
+            .child(
+                primary("connect")
+                    .label(if retrying {
+                        "在当前标签重新连接"
+                    } else {
+                        "连接 SSH"
+                    })
+                    .icon(icon(IconName::PlugZap, 14., theme.accent_on))
+                    .on_click(cx.listener(|view, _, window, cx| view.connect(window, cx))),
+            )
+            .when(retrying, |form| {
+                form.child(
+                    quiet("cancel-manual-retry", theme.muted, cx)
+                        .label("取消本次重试")
+                        .on_click(
+                            cx.listener(|view, _, window, cx| view.cancel_manual_retry(window, cx)),
+                        ),
+                )
+            })
+    }
+
+    fn authentication_fields(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = WorkspaceTheme::read(cx);
+        let method = self.form.method;
+        let stored_password = self
+            .form
+            .target(cx)
+            .ok()
+            .as_ref()
+            .and_then(|target| self.form.matching_asset(target))
+            .and_then(|asset| asset.credential_id.as_ref())
+            .is_some();
+        let mut panel = div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(
+                div()
+                    .text_color(theme.muted)
+                    .text_size(px(TEXT_SMALL))
+                    .child("认证方式"),
+            )
+            .child(
+                div().flex().flex_wrap().gap_1().children(
+                    [
+                        (AuthMethod::Password, "密码"),
+                        (AuthMethod::PrivateKey, "私钥"),
+                        (AuthMethod::Agent, "Agent"),
+                        (AuthMethod::KeyboardInteractive, "交互"),
+                    ]
+                    .into_iter()
+                    .enumerate()
+                    .map(|(index, (choice, label))| {
+                        quiet(
+                            ("connection-auth-method", index),
+                            if method == choice {
+                                theme.accent
+                            } else {
+                                theme.text
+                            },
+                            cx,
+                        )
+                        .label(label)
+                        .aria_selected(method == choice)
+                        .selected(method == choice)
+                        .when(method == choice, |button| button.bg(theme.accent_soft))
+                        .on_click(cx.listener(
+                            move |view, _, window, cx| {
+                                if view.form.method != choice {
+                                    view.form.clear_secrets(window, cx);
+                                    view.form.method = choice;
+                                    cx.notify();
+                                }
+                            },
+                        ))
+                    }),
+                ),
+            );
+        if method == AuthMethod::Password {
+            panel = panel.child(form_field(
+                if stored_password {
+                    "密码（留空使用已保存凭据）"
+                } else {
+                    "密码"
+                },
+                Input::new(&self.form.password)
+                    .accessibility_id("password")
+                    .content_type(InputContentType::Password),
+                theme,
+            ));
+        } else if method == AuthMethod::PrivateKey {
+            panel = panel
+                .child(form_field(
+                    "本机私钥文件",
+                    Input::new(&self.form.private_key).accessibility_id("private-key"),
+                    theme,
+                ))
+                .child(form_field(
+                    "私钥口令（可选）",
+                    Input::new(&self.form.passphrase)
+                        .accessibility_id("passphrase")
+                        .content_type(InputContentType::Password),
+                    theme,
+                ));
+        }
+        panel
+    }
+
+    #[cfg(debug_assertions)]
+    fn fixture_button(
+        &self,
+        cx: &mut Context<Self>,
+        rail: bool,
+    ) -> gpui_kit::component::button::Button {
+        let theme = WorkspaceTheme::read(cx);
+        let label = if self.fixture.is_some() {
+            "填入回环测试目标"
+        } else {
+            "启动回环测试服务"
+        };
+        let button = if rail {
+            icon_button("start-loopback", IconName::Server, label, cx)
+        } else {
+            secondary("start-loopback", cx)
+                .icon(icon(IconName::Server, 14., theme.muted))
+                .label(label)
+        };
+        button.on_click(cx.listener(|view, _, window, cx| view.start_fixture(window, cx)))
+    }
+
+    fn focus_quick_connect(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        use gpui_kit::Focusable;
+        self.change_sidebar_preference(false, window);
+        self.quick_connect.focus_handle(cx).focus(window, cx);
+        cx.notify();
+    }
+}
+
+fn asset_menu(
+    menu: PopupMenu,
+    owner: gpui_kit::WeakEntity<Workbench>,
+    asset: &ConnectionAsset,
+) -> PopupMenu {
+    let managed_gateway = super::gateway::is_gateway_asset(asset);
+    let edits = |label, operation| editor_menu_item(label, owner.clone(), operation);
+    let id = asset.id.clone();
+    let duplicate = {
+        let owner = owner.clone();
+        let id = id.clone();
+        PopupMenuItem::new("复制资产元数据")
+            .disabled(managed_gateway)
+            .on_click(move |_, _, cx| {
+                let _ = owner.update(cx, |view, cx| view.duplicate_sidebar_asset(&id, cx));
+            })
+    };
+    let detached = {
+        let owner = owner.clone();
+        let id = id.clone();
+        PopupMenuItem::new("在独立窗口打开").on_click(move |_, _, cx| {
+            let _ = owner.update(cx, |view, cx| view.open_asset_workspace(&id, cx));
+        })
+    };
+    let star = {
+        let owner = owner.clone();
+        let id = id.clone();
+        PopupMenuItem::new(if asset_tree::favorite(asset) {
+            "取消收藏"
+        } else {
+            "收藏资产"
+        })
+        .on_click(move |_, _, cx| {
+            let _ = owner.update(cx, |view, cx| view.toggle_asset_favorite(&id, cx));
+        })
+    };
+    menu.item(edits("编辑连接", Operation::SaveAsset(Some(id.clone()))).disabled(managed_gateway))
+        .item(duplicate)
+        .item(star)
+        .separator()
+        .item(edits("移动到分组…", Operation::MoveAsset(id.clone())))
+        .item(detached)
+        .separator()
+        .item(
+            edits(
+                "删除连接",
+                Operation::RemoveAsset {
+                    id,
+                    name: asset.name.clone(),
+                },
+            )
+            .danger(),
+        )
+}
+
+fn group_menu(
+    menu: PopupMenu,
+    owner: gpui_kit::WeakEntity<Workbench>,
+    path: &str,
+    snapshot: Option<Rc<ConnectionAssetStore>>,
+) -> PopupMenu {
+    let menu_item = |label, operation| editor_menu_item(label, owner.clone(), operation);
+    let move_item = |label: &'static str, placement| {
+        let owner = owner.clone();
+        let path = path.to_owned();
+        let snapshot = snapshot.clone();
+        PopupMenuItem::new(label)
+            .disabled(snapshot.is_none())
+            .on_click(move |_, _, cx| {
+                if let Some(snapshot) = &snapshot {
+                    let _ = owner.update(cx, |view, cx| {
+                        view.move_sidebar_group(&path, placement, snapshot, cx)
+                    });
+                }
+            })
+    };
+    menu.item(menu_item(
+        "在该组新增连接…",
+        Operation::AddAssetInGroup(path.into()),
+    ))
+    .item(menu_item(
+        "新建子分组…",
+        Operation::CreateSubgroup(path.into()),
+    ))
+    .item(menu_item(
+        "重命名分组…",
+        Operation::RenameGroup(path.into()),
+    ))
+    .item(move_item("在同级中上移", GroupPlacement::Before))
+    .item(move_item("在同级中下移", GroupPlacement::After))
+    .separator()
+    .item(menu_item("解散分组", Operation::DissolveGroup(path.into())).danger())
+}
+
+fn editor_menu_item(
+    label: &'static str,
+    owner: gpui_kit::WeakEntity<Workbench>,
+    operation: Operation,
+) -> PopupMenuItem {
+    PopupMenuItem::new(label).on_click(move |_, window, cx| {
+        let _ = owner.update(cx, |view, cx| {
+            view.show_asset_editor(operation.clone(), window, cx)
+        });
+    })
+}
+
+fn form_field(label: &'static str, input: Input, theme: WorkspaceTheme) -> impl IntoElement {
+    div()
+        .flex()
+        .flex_col()
+        .gap_1()
+        .min_w_0()
+        .text_size(px(controls::TEXT_CHROME))
+        .child(div().text_color(theme.muted).child(label))
+        .child(field(
+            input.aria_label(label),
+            theme,
+            theme.control,
+            theme.border,
+        ))
+}

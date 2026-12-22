@@ -2,12 +2,13 @@
 
 > Windows 桌面 SSH 运维客户端 + **MCP Server**（AI 可调用）
 >
-> Rust + Tauri 2 构建。既是人用的图形客户端，也能被 Claude Code / Cursor / Cline 等 AI 工具通过 MCP 协议调用，让 AI 帮你执行 SSH 运维操作。
+> Windows 原生版使用 Rust 和 GPUI Kit。原有 Tauri 2 版可继续使用。两版均可通过 MCP 接入 Claude Code、Cursor、Cline 等工具。
 
 ---
 
 ## 目录
 
+- [Windows 下载](#windows-下载)
 - [它是什么](#它是什么)
 - [功能特性](#功能特性)
 - [快速开始](#快速开始)
@@ -24,6 +25,17 @@
 - [License](#license)
 
 ---
+
+## Windows 下载
+
+| 版本 | 安装与下载 |
+| --- | --- |
+| Windows x64 原生版 1.0.0 | [下载独立安装包或便携包](https://github.com/RT-2020/myshelltool/releases/tag/native-v1.0.0) |
+| Tauri 版 v0.21.5 | [下载 Tauri 安装包或便携包](https://github.com/RT-2020/myshelltool/releases/tag/v0.21.5) |
+
+原生版可与 Tauri 版并行使用，安装目录与本地数据各自独立。原生版 1.0.0 通过发布页手动下载安装。可导入旧版连接和分组，或恢复已有 Gist 备份中的资产及兼容凭据。参见[原生版使用、迁移及切回说明](./crates/myshelltool-desktop/使用说明.md)和[迁移进度](./crates/myshelltool-desktop/迁移进度.md)。
+
+下面的操作与开发说明沿用 Tauri 版。
 
 ## 它是什么
 
@@ -267,6 +279,7 @@ myshelltool/
 │   └── styles/                 # SCSS 设计 token
 ├── src-tauri/                  # Rust 后端：ssh/（会话·SFTP·隧道·headless）、mcp/（内嵌 MCP server）、sync/、http.rs
 ├── crates/myshelltool-core/    # 共享核心库（无 Tauri 依赖，独立 cargo test：资产/凭据/危险命令/脱敏/proc 解析）
+├── crates/myshelltool-desktop/ # 原生 Windows 客户端（Rust、GPUI Kit，独立构建和打包）
 ├── tests/                      # Playwright UI 测试
 ├── scripts/                    # fact-guards 事实门禁 / bump-version / gen-changelog
 └── docs/                       # 目录结构详解 / IPC契约与数据模型 / 已知边界与修复史 / 工程指南 / architecture-log / 规格 / 计划 / 访谈
@@ -367,6 +380,7 @@ cd src-tauri && cargo check   # Rust 类型检查
 | v0.21.3 | **修复网关「更新配置后启动仍是旧配置」（启动假成功）**：新网关进程被旧进程占端口顶掉后静默退出、成功提示照发——现在启动前自动停掉心跳新鲜的旧进程（仅新鲜 pid 才杀，防 pid 复用误伤）、启动后校验新进程真实接管才报成功；**MCP intent 契约强制**：执行类工具缺 intent 一律拒绝并落审计日志（fail-closed，此前 Minimal 档静默放行）；**UX**：Win10 直角窗口降级、无头机首开越界兜底（探测不到屏幕尺寸直接最大化，2026-10 智能煤矿现场）、侧栏资产名改 text-xs 防挤出 |
 | v0.21.4 | **修复终端重复粘贴**：按一次 `Ctrl+V` 只粘贴一次；剪贴板读取失败时提示使用终端右键菜单粘贴。 |
 | v0.21.5 | 统一弹窗、卡片和控件的圆角，改善菜单与文件视图切换按钮的内外轮廓。右键菜单的键盘焦点跟随选中项。另优化资源监控图表的准星与浮标显示。 |
+| native-v1.0.0 | 全量迁移至 Rust 和 GPUI Kit 原生工作台，提供独立安装包和便携包，可与 Tauri 版并行使用。 |
 
 ---
 

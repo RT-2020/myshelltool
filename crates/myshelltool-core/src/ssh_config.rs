@@ -8,8 +8,7 @@
 //!
 //! ## 支持面（保守子集，其余行安全忽略）
 //!
-//! - `Host <pattern...>`：块边界；支持精确名与 `*` 通配（`?` 不做——少见且
-//!   匹配语义易错）。别名列表（`Host web1 web2`）拆成多个候选。
+//! - Host 支持精确别名、星号、单字符通配和否定模式。全局默认参数也参与首值匹配。
 //! - `HostName` / `Port` / `User` / `IdentityFile`（首个生效）/ `ProxyJump`。
 //! - **first-match-wins**：OpenSSH 对每个参数取**第一个**匹配块的值——不是
 //!   后者覆盖前者。实现按此语义：解析期逐块记录，导出期对每个候选别名按
@@ -46,6 +45,7 @@ pub struct SshConfigHost {
 #[derive(Debug)]
 pub struct SshConfigParseError(pub String);
 
+#[derive(Default)]
 struct HostBlock {
     patterns: Vec<String>,
     host_name: Option<String>,
@@ -61,41 +61,44 @@ struct HostBlock {
 /// （真实世界的 config 常混着历史遗留块）。
 pub fn parse_ssh_config(text: &str) -> Result<Vec<SshConfigHost>, SshConfigParseError> {
     let mut blocks: Vec<HostBlock> = Vec::new();
-    let mut current: Option<HostBlock> = None;
-
-    for raw_line in text.lines() {
-        // 去注释：# 后整段忽略（OpenSSH 语义——引号内的 # 也可出现，但极少，
-        // 保守处理为整行注释剥离，解析面足够）
-        let line = match raw_line.find('#') {
-            Some(idx) => &raw_line[..idx],
-            None => raw_line,
-        };
-        let line = line.trim();
-        if line.is_empty() {
+    let mut current = Some(HostBlock {
+        patterns: vec!["*".into()],
+        ..Default::default()
+    });
+    let mut saw_host = false;
+    for (i, raw) in text.trim_start_matches('\u{feff}').lines().enumerate() {
+        let line = raw.trim_start();
+        let key_end = line
+            .find(|c: char| c.is_whitespace() || c == '=')
+            .unwrap_or(line.len());
+        let key_lower = line[..key_end].to_ascii_lowercase();
+        if key_lower == "match" {
+            if let Some(block) = current.take() {
+                blocks.push(block);
+            }
             continue;
         }
-        // "Key Value" 与 "Key=Value" 两种形态归一
-        let words: Vec<&str> = line.split_whitespace().collect();
-        let value_owned: String;
-        let (key, value): (&str, &str) = match line.split_once('=') {
-            Some((k, v)) => (k.trim(), v.trim()),
-            None if words.len() >= 2 => {
-                value_owned = words[1..].join(" ");
-                (words[0], value_owned.as_str())
-            }
-            None => continue, // 孤键（无值）忽略
-        };
-        let key_lower = key.to_ascii_lowercase();
+        if !matches!(
+            key_lower.as_str(),
+            "host" | "hostname" | "port" | "user" | "identityfile" | "proxyjump"
+        ) {
+            continue;
+        }
+        let rest = line[key_end..].trim_start();
+        let rest = rest.strip_prefix('=').unwrap_or(rest).trim_start();
+        let values = split_config_words(rest)
+            .ok_or_else(|| SshConfigParseError(format!("第 {} 行引号未闭合", i + 1)))?;
+        if values.is_empty() {
+            continue;
+        }
+        let value = values.join(" ");
         match key_lower.as_str() {
             "host" => {
+                saw_host = true;
                 if let Some(block) = current.take() {
                     blocks.push(block);
                 }
-                let patterns: Vec<String> = value
-                    .split_whitespace()
-                    .map(str::to_string)
-                    .filter(|p| !p.is_empty())
-                    .collect();
+                let patterns = values;
                 if !patterns.is_empty() {
                     current = Some(HostBlock {
                         patterns,
@@ -153,7 +156,7 @@ pub fn parse_ssh_config(text: &str) -> Result<Vec<SshConfigHost>, SshConfigParse
         blocks.push(block);
     }
 
-    if blocks.is_empty() {
+    if !saw_host {
         return Err(SshConfigParseError(
             "未找到任何 Host 块（文件为空或只有注释/无关指令）".to_string(),
         ));
@@ -162,9 +165,13 @@ pub fn parse_ssh_config(text: &str) -> Result<Vec<SshConfigHost>, SshConfigParse
     // 导出：每个**可导入**别名一个候选。通配模式（*）不产出候选——
     // 它们是参数组不是机器；但参与 first-match 参数解析。
     let mut out = Vec::new();
+    let mut seen = std::collections::HashSet::new();
     for block in &blocks {
         for alias in &block.patterns {
             if alias.contains('*') || alias.contains('?') || alias.starts_with('!') {
+                continue;
+            }
+            if !seen.insert(alias.to_ascii_lowercase()) {
                 continue;
             }
             // first-match-wins：按块序找每个参数的首个匹配块（跨块继承，
@@ -194,7 +201,7 @@ fn first_match_string(
     pick: fn(&HostBlock) -> Option<String>,
 ) -> Option<String> {
     for b in blocks {
-        if b.patterns.iter().any(|p| pattern_matches(p, alias)) {
+        if matches_block(b, alias) {
             if let Some(v) = pick(b) {
                 return Some(v);
             }
@@ -205,7 +212,7 @@ fn first_match_string(
 
 fn first_match_port(blocks: &[HostBlock], alias: &str) -> u16 {
     for b in blocks {
-        if b.patterns.iter().any(|p| pattern_matches(p, alias)) {
+        if matches_block(b, alias) {
             if let Some(p) = b.port {
                 return p;
             }
@@ -214,29 +221,98 @@ fn first_match_port(blocks: &[HostBlock], alias: &str) -> u16 {
     22
 }
 
-/// 通配匹配：`*` 任意后缀（只支持尾部 *，中缀通配在真实 config 里罕见且
-/// 语义易错——保守支持 `*.example.com` / `web-*` 形态）；`!` 排除模式
-/// 在导出阶段已跳过（不产出候选），匹配阶段按「不匹配」处理。
+/// 只解释配置词法，不执行命令，不展开环境变量。保留 Windows 路径分隔符。
+fn split_config_words(line: &str) -> Option<Vec<String>> {
+    let mut chars = line.chars().peekable();
+    let mut quote = None;
+    let mut parts = Vec::new();
+    let mut token = String::new();
+    while let Some(c) = chars.next() {
+        match c {
+            '#' if quote.is_none() => break,
+            '"' | '\'' if quote.is_none() => quote = Some(c),
+            c if quote == Some(c) => quote = None,
+            '\\' if chars
+                .peek()
+                .is_some_and(|c| matches!(c, '"' | '\'' | ' ' | '#')) =>
+            {
+                token.push(chars.next()?)
+            }
+            c if c.is_whitespace() && quote.is_none() => {
+                if !token.is_empty() {
+                    parts.push(std::mem::take(&mut token));
+                }
+            }
+            _ => token.push(c),
+        }
+    }
+    if quote.is_some() {
+        return None;
+    }
+    if !token.is_empty() {
+        parts.push(token);
+    }
+    Some(parts)
+}
+
+fn matches_block(block: &HostBlock, alias: &str) -> bool {
+    let mut matched = false;
+    for rule in &block.patterns {
+        let negative = rule.starts_with('!');
+        let pattern = rule.strip_prefix('!').unwrap_or(rule);
+        if pattern_matches(pattern, alias) {
+            if negative {
+                return false;
+            }
+            matched = true;
+        }
+    }
+    matched
+}
+
+// 两个游标加一个最近星号的回退点，避免为每一对模式、主机名重新编译正则。
 fn pattern_matches(pattern: &str, alias: &str) -> bool {
-    if let Some(neg) = pattern.strip_prefix('!') {
-        // 排除模式：OpenSSH 语义是「如果此前已匹配则排除」。保守实现：
-        // 排除模式本身不算匹配来源（它只用于否决）。此处返回 false，
-        // 否决逻辑见下方调用处——匹配命中且无否决才算。
-        let _ = neg;
-        return false;
+    let p = pattern.as_bytes();
+    let s = alias.as_bytes();
+    let (mut i, mut j, mut star, mut retry) = (0, 0, None, 0);
+    while j < s.len() {
+        if p.get(i) == Some(&b'*') {
+            i += 1;
+            star = Some(i);
+            retry = j;
+        } else if i < p.len() && (p[i] == b'?' || p[i].eq_ignore_ascii_case(&s[j])) {
+            i += 1;
+            j += 1;
+        } else if let Some(pos) = star {
+            retry += 1;
+            j = retry;
+            i = pos;
+        } else {
+            return false;
+        }
     }
-    if let Some(prefix) = pattern.strip_suffix('*') {
-        alias.starts_with(prefix)
-    } else if let Some(suffix) = pattern.strip_prefix('*') {
-        alias.ends_with(suffix)
-    } else {
-        pattern == alias
-    }
+    p[i..].iter().all(|c| *c == b'*')
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn quoted_paths_defaults_negation_and_match_boundary() {
+        let text="\u{feff}User global\nHost a?*.local !a2.local\nPort 2200\nHost a1.local a2.local\nIdentityFile \"C:\\keys\\a #1=old\" # note\nMatch all\nProxyJump ignored\nHost A1.LOCAL\n";
+        let result = parse_ssh_config(text).unwrap();
+        assert_eq!(result.len(), 2);
+        assert_eq!(result[0].username.as_deref(), Some("global"));
+        assert_eq!(result[0].port, 2200);
+        assert_eq!(result[1].port, 22);
+        assert_eq!(
+            result[1].identity_file.as_deref(),
+            Some("C:\\keys\\a #1=old")
+        );
+        assert!(result[1].proxy_jump.is_none());
+        assert!(parse_ssh_config("Host x\nIdentityFile \"bad").is_err());
+    }
 
     #[test]
     fn parses_typical_config() {
@@ -301,7 +377,8 @@ Host web2  web3
 
     #[test]
     fn wildcard_patterns_do_not_become_candidates_but_supply_params() {
-        let cfg = "Host *.internal\n  User ops\n  Port 2200\n\nHost api.internal\n  HostName 10.9.9.9\n";
+        let cfg =
+            "Host *.internal\n  User ops\n  Port 2200\n\nHost api.internal\n  HostName 10.9.9.9\n";
         let hosts = parse_ssh_config(cfg).unwrap();
         assert_eq!(hosts.len(), 1, "通配模式本身不出候选");
         assert_eq!(hosts[0].alias, "api.internal");
