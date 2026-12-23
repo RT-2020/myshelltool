@@ -1,0 +1,171 @@
+name: Validate Tauri to native 1.0.1 migration
+
+on:
+  push:
+    branches: [release/tauri-to-native-1.0.1]
+
+permissions:
+  contents: read
+
+env:
+  NATIVE_TAG: native-v1.0.1
+  NATIVE_ASSET: myshelltool-native-1.0.1-windows-x86_64-setup.exe
+  NATIVE_SHA256: 7fd1d86449044ac9e82f1c5b22c72a4734261c81caa5a39333dd83e157ad3931
+
+jobs:
+  stage:
+    runs-on: windows-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - run: npm ci --ignore-scripts
+
+      - name: Fetch the exact published installer
+        run: |
+          $url = "https://github.com/${{ github.repository }}/releases/download/$env:NATIVE_TAG/$env:NATIVE_ASSET"
+          curl.exe --fail --silent --show-error --location --retry 3 --output $env:NATIVE_ASSET $url
+          if ($LASTEXITCODE -ne 0) { throw "Installer download failed" }
+          if ((Get-FileHash -LiteralPath $env:NATIVE_ASSET).Hash.ToLowerInvariant() -cne $env:NATIVE_SHA256) {
+            throw "Published installer SHA-256 does not match the expected digest"
+          }
+          $identity = (Get-Item -LiteralPath $env:NATIVE_ASSET).VersionInfo
+          if ($identity.ProductVersion -cne '1.0.1' -or $identity.InternalName -cne 'myshelltool-native-windows-x86_64-setup') {
+            throw "Unexpected native installer identity"
+          }
+
+      - name: Sign the installer with the original Tauri updater key
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: |
+          if (-not $env:TAURI_SIGNING_PRIVATE_KEY) { throw "Tauri signing key is missing" }
+          npm exec --offline -- tauri signer sign $env:NATIVE_ASSET
+          if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath "$env:NATIVE_ASSET.sig" -PathType Leaf)) {
+            throw "Tauri signing failed"
+          }
+
+      - name: Stage Tauri manifest on the native release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $repo = "${{ github.repository }}"
+          $current = gh release view --repo $repo --json tagName --jq .tagName
+          if ($LASTEXITCODE -ne 0 -or $current -cne 'v0.21.5') { throw "Unexpected active Tauri release" }
+
+          $releaseJson = gh release view $env:NATIVE_TAG --repo $repo --json assets,isDraft,isPrerelease,publishedAt
+          if ($LASTEXITCODE -ne 0) { throw "Native release is unavailable" }
+          $release = $releaseJson | ConvertFrom-Json
+          $installer = $release.assets | Where-Object name -ceq $env:NATIVE_ASSET
+          if ($release.isDraft -or $release.isPrerelease -or $installer.digest -cne "sha256:$env:NATIVE_SHA256") {
+            throw "Native release changed before staging"
+          }
+
+          $assetNames = $release.assets.name
+          $stagedSignature = $assetNames -ccontains "$env:NATIVE_ASSET.sig"
+          if ($stagedSignature) {
+            curl.exe --fail --silent --show-error --location --retry 3 --output "$env:NATIVE_ASSET.sig" "$($installer.url).sig"
+            if ($LASTEXITCODE -ne 0) { throw "Could not read the staged signature" }
+          }
+          $signature = (Get-Content -LiteralPath "$env:NATIVE_ASSET.sig" -Raw).Trim()
+          if (-not $signature) { throw "Tauri signature is empty" }
+          $manifestUrl = "https://github.com/$repo/releases/download/$env:NATIVE_TAG/latest.json"
+          if ($assetNames -ccontains 'latest.json') {
+            $staged = Invoke-RestMethod -Uri $manifestUrl
+            $platform = $staged.platforms.'windows-x86_64'
+            if ($staged.version -cne '1.0.1' -or $platform.url -cne $installer.url -or
+                $platform.signature -cne $signature -or -not $stagedSignature) {
+              throw "The existing manifest does not match this migration"
+            }
+            exit 0
+          }
+
+          $notes = @'
+          ## 切换到原生版 1.0.1
+
+          下载后，旧客户端会退出并打开原生版安装器。按界面提示完成安装，再从开始菜单打开 myshelltool Native Preview。
+
+          原生版使用独立的数据目录。可从「导入连接」导入旧版连接和分组，也可通过「资产同步」恢复已有 Gist 备份中的兼容凭据。使用前请重新核对 SSH 主机指纹。旧客户端可通过原快捷方式打开。
+          '@
+          @{
+            version = '1.0.1'
+            pub_date = ([datetimeoffset]$release.publishedAt).ToUniversalTime().ToString('o')
+            notes = $notes.Trim()
+            platforms = @{
+              'windows-x86_64' = @{
+                url = $installer.url
+                signature = $signature
+              }
+            }
+          } | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath latest.json -Encoding utf8NoBOM
+
+          $uploads = @('latest.json')
+          if (-not $stagedSignature) { $uploads = @("$env:NATIVE_ASSET.sig") + $uploads }
+          gh release upload $env:NATIVE_TAG @uploads --repo $repo
+          if ($LASTEXITCODE -ne 0) { throw "Staging the Tauri update assets failed" }
+
+  build-and-verify:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/checkout@v4
+        with:
+          ref: v0.21.5
+          fetch-depth: 0
+          path: legacy
+          persist-credentials: false
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: legacy/package-lock.json
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: legacy/src-tauri -> target
+
+      - name: Build Tauri 0.21.5 with the candidate HTTPS feed
+        working-directory: legacy
+        run: |
+          $ErrorActionPreference = 'Stop'
+          npm ci
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          @{
+            plugins = @{
+              updater = @{
+                endpoints = @("https://github.com/${{ github.repository }}/releases/download/$env:NATIVE_TAG/latest.json")
+              }
+            }
+          } | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath migration-feed.json -Encoding utf8NoBOM
+          npm run tauri:build -- --no-bundle --config (Resolve-Path -LiteralPath migration-feed.json).Path
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Copy-Item -Path src-tauri/WebView2Loader.dll,src-tauri/libgcc_s_seh-1.dll,src-tauri/libstdc++-6.dll,src-tauri/libwinpthread-1.dll -Destination src-tauri/target/release
+
+      - name: Wait for the staged feed
+        run: |
+          $uri = "https://github.com/${{ github.repository }}/releases/download/$env:NATIVE_TAG/latest.json"
+          curl.exe --fail --silent --show-error --location --retry 15 --retry-delay 5 --retry-all-errors --max-time 15 --output candidate.json $uri
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $candidate = Get-Content -LiteralPath candidate.json -Raw | ConvertFrom-Json
+          if ($candidate.version -cne '1.0.1' -or $candidate.platforms.'windows-x86_64'.url -cne "https://github.com/${{ github.repository }}/releases/download/$env:NATIVE_TAG/$env:NATIVE_ASSET") {
+            throw "Unexpected candidate update feed"
+          }
+
+      - name: Download and install through the legacy app
+        run: |
+          & powershell.exe -NoProfile -File .github/scripts/verify-tauri-native-migration.ps1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
