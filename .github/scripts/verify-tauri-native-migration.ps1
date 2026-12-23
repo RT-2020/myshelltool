@@ -74,6 +74,8 @@ try {
             Start-Sleep -Milliseconds 300
         } while ([datetime]::UtcNow -lt $deadline)
         if (-not $installer) { throw "Tauri did not launch the signed installer; last frontend step: $status" }
+        # Get-Process must open a process handle before the child terminates to retain its exit code.
+        $null = $installer.Handle
         $legacy.Refresh()
         if (-not $legacy.HasExited -and -not $legacy.WaitForExit(10000)) {
             throw 'The legacy process did not exit after handing off to the installer'
@@ -106,8 +108,9 @@ try {
         Start-Sleep -Milliseconds 500
     } while ([datetime]::UtcNow -lt $deadline)
     $installer.Refresh()
-    if (-not $installer.HasExited -or $installer.ExitCode -ne 0 -or $accepted -eq 0) {
-        throw "The native installer did not complete. Exited=$($installer.HasExited); buttons clicked=$accepted; dialogs=$($titles -join ', ')"
+    if (-not $installer.HasExited) { throw "The native installer did not exit. Dialogs: $($titles -join ', ')" }
+    if ($installer.ExitCode -ne 0 -or $accepted -eq 0) {
+        throw "Native installer exit code '$($installer.ExitCode)'; buttons clicked=$accepted; dialogs=$($titles -join ', ')"
     }
     $registration = Get-ItemProperty -LiteralPath $nativeKey
     $expectedNative = Join-Path $nativeRoot 'v1.0.1\myshelltool-desktop.exe'
