@@ -14,6 +14,7 @@ env:
 
 jobs:
   stage:
+    if: "!contains(github.event.head_commit.message, '[live-only]')"
     runs-on: windows-latest
     permissions:
       contents: write
@@ -118,6 +119,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
   build-and-verify:
+    if: "!contains(github.event.head_commit.message, '[live-only]')"
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
@@ -188,3 +190,28 @@ jobs:
         run: |
           & powershell.exe -NoProfile -File .github/scripts/verify-tauri-native-migration.ps1
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+  live:
+    if: "contains(github.event.head_commit.message, '[live-only]')"
+    runs-on: windows-latest
+    steps:
+      - name: Verify the exact public endpoint used by the old client
+        run: |
+          $base = "https://github.com/${{ github.repository }}/releases"
+          curl.exe --fail --silent --show-error --location --retry 4 --retry-delay 4 --max-time 20 --output live.json "$base/latest/download/latest.json"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $expectedManifest = '7648449e69db894237b9d7ec447bf904facc44c7710dee0caf47f7172a696a20'
+          if ((Get-FileHash -LiteralPath live.json).Hash.ToLowerInvariant() -cne $expectedManifest) {
+            throw "The public feed differs from the tested candidate"
+          }
+          $manifest = Get-Content -LiteralPath live.json -Raw | ConvertFrom-Json
+          $installer = $manifest.platforms.'windows-x86_64'.url
+          if ($manifest.version -cne '1.0.1' -or $installer -cne "$base/download/$env:NATIVE_TAG/$env:NATIVE_ASSET") {
+            throw "Unexpected version or installer in the public feed"
+          }
+          curl.exe --fail --silent --show-error --location --retry 3 --max-time 30 --output $env:NATIVE_ASSET $installer
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if ((Get-FileHash -LiteralPath $env:NATIVE_ASSET).Hash.ToLowerInvariant() -cne $env:NATIVE_SHA256) {
+            throw "The installer downloaded through the public feed differs from the tested installer"
+          }
+          Write-Output 'Public legacy feed returns the tested 1.0.1 manifest and installer'
