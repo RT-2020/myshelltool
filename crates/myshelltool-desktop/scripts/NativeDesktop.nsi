@@ -32,8 +32,11 @@ Var LifecycleHandle
 Var LegacyLifecycleHandle
 Var LegacyTauriDir
 Var LegacyTauriUninstall
-Var LegacyTauriHandle
 Var LegacyTauriResult
+Var LegacyTauriGone
+Var LegacyTauriErr
+Var DesktopShortcutOwned
+Var RootMenuShortcutOwned
 Var PreviousVersion
 Var PreviousDirectory
 Var PreviousMajor
@@ -76,7 +79,8 @@ Function ${PREFIX}AcquireLease
     StrCpy $LifecycleHandle $0
 !if "${PREFIX}" == ""
     ; Pre-1.0.2 native builds locked LEGACY_NATIVE_DATA instead of APP_DATA.
-    ; Ensure no older native instance is still running before replacing its files.
+    ; Reset retry budget so the legacy lock check gets its own full wait window.
+    StrCpy $2 0
     System::Call 'kernel32::GetFileAttributesW(w "${LEGACY_NATIVE_DATA}\workbench-lifecycle.lock") i.r0'
     StrCmp $0 "-1" lease_ready
     IntOp $1 $0 & 0x410
@@ -271,6 +275,7 @@ Section "myshelltool Native Preview"
     !insertmacro DeleteKnownPayload "$PreviousDirectory"
   run_legacy_tauri_cleanup:
     Call UninstallLegacyTauri
+    Call WriteUserEntryShortcuts
     Goto finished
 
   rollback:
@@ -321,8 +326,59 @@ Function StripOuterQuotes
     Push $R0
 FunctionEnd
 
-; Run only after the new native build, registration, and shortcuts have succeeded.
+; Strip trailing ASCII backslashes from a registry directory path.
+Function StripTrailingBackslash
+    Pop $R0
+  trim_loop:
+    StrLen $R2 $R0
+    IntCmp $R2 0 trim_done trim_done
+    StrCpy $R1 $R0 1 -1
+    StrCmp $R1 '\' 0 trim_done
+    IntOp $R2 $R2 - 1
+    StrCpy $R0 $R0 $R2 0
+    Goto trim_loop
+  trim_done:
+    Push $R0
+FunctionEnd
+
+; Input on stack: file path. Output in $LegacyTauriErr: "ok", "running", "badtype", or Win32 error code.
+Function CheckTauriFileUnlocked
+    Pop $R0
+    System::Call 'kernel32::GetFileAttributesW(w "$R0") i.r0'
+    StrCmp $0 "-1" unlocked_ok
+    IntOp $1 $0 & 0x410
+    IntCmp $1 0 open_probe bad_type bad_type
+  open_probe:
+    System::Call 'kernel32::CreateFileW(w "$R0", i 0x40000000, i 0, p 0, i 3, i 0x00200000, p 0) p.r0 ?e'
+    Pop $R1
+    StrCmp $0 "-1" probe_failed
+    System::Call 'kernel32::CloseHandle(p r0)'
+    Goto unlocked_ok
+  probe_failed:
+    StrCmp $R1 "32" probe_running
+    StrCmp $R1 "33" probe_running
+    StrCpy $LegacyTauriErr $R1
+    Return
+  probe_running:
+    StrCpy $LegacyTauriErr "running"
+    Return
+  bad_type:
+    StrCpy $LegacyTauriErr "badtype"
+    Return
+  unlocked_ok:
+    StrCpy $LegacyTauriErr "ok"
+FunctionEnd
+
+; Run only after the new native build, registration, and managed shortcut have succeeded.
+; Sets $LegacyTauriGone to "1" only when absence of the legacy Tauri registration is confirmed.
 Function UninstallLegacyTauri
+    StrCpy $LegacyTauriGone "0"
+    System::Call 'advapi32::RegOpenKeyExW(p 0x80000001, w "${TAURI_REG_KEY}", i 0, i 0x20019, *p .r1) i.r0'
+    StrCmp $0 "0" tauri_reg_open
+    StrCmp $0 "2" tauri_absent
+    Return
+  tauri_reg_open:
+    System::Call 'advapi32::RegCloseKey(p r1)'
     ClearErrors
     ReadRegStr $0 HKCU "${TAURI_REG_KEY}" "DisplayName"
     IfErrors tauri_done
@@ -331,14 +387,15 @@ Function UninstallLegacyTauri
     IfErrors tauri_done
     Push $0
     Call StripOuterQuotes
+    Call StripTrailingBackslash
     Pop $LegacyTauriDir
-    StrCmp $LegacyTauriDir "${TAURI_ROOT}" 0 tauri_done
+    StrCmp $LegacyTauriDir "${TAURI_ROOT}" 0 tauri_non_default
     ReadRegStr $0 HKCU "${TAURI_REG_KEY}" "UninstallString"
     IfErrors tauri_done
     Push $0
     Call StripOuterQuotes
     Pop $LegacyTauriUninstall
-    StrCmp $LegacyTauriUninstall "${TAURI_ROOT}\uninstall.exe" 0 tauri_done
+    StrCmp $LegacyTauriUninstall "${TAURI_ROOT}\uninstall.exe" 0 tauri_non_default
 
     System::Call 'kernel32::GetFileAttributesW(w "${TAURI_ROOT}") i.r0'
     StrCmp $0 "-1" tauri_done
@@ -349,29 +406,113 @@ Function UninstallLegacyTauri
     IntOp $1 $0 & 0x410
     IntCmp $1 0 0 tauri_done tauri_done
 
-    System::Call 'kernel32::GetFileAttributesW(w "${TAURI_ROOT}\myshelltool.exe") i.r0'
-    StrCmp $0 "-1" run_tauri_uninstall
-    IntOp $1 $0 & 0x410
-    IntCmp $1 0 0 tauri_done tauri_done
-    ; Do not kill a running legacy SSH session; ask the user to close and uninstall later.
-    System::Call 'kernel32::CreateFileW(w "${TAURI_ROOT}\myshelltool.exe", i 0x40000000, i 0, p 0, i 3, i 0x00200000, p 0) p.r0'
-    StrCmp $0 "-1" tauri_running
-    StrCpy $LegacyTauriHandle $0
-    System::Call 'kernel32::CloseHandle(p r0)'
+    ; Do not kill a running legacy SSH session; check the executable and bundled runtime DLLs.
+    Push "${TAURI_ROOT}\myshelltool.exe"
+    Call CheckTauriFileUnlocked
+    StrCmp $LegacyTauriErr "ok" 0 tauri_probe_blocked
+    Push "${TAURI_ROOT}\WebView2Loader.dll"
+    Call CheckTauriFileUnlocked
+    StrCmp $LegacyTauriErr "ok" 0 tauri_probe_blocked
+    Push "${TAURI_ROOT}\libgcc_s_seh-1.dll"
+    Call CheckTauriFileUnlocked
+    StrCmp $LegacyTauriErr "ok" 0 tauri_probe_blocked
+    Push "${TAURI_ROOT}\libstdc++-6.dll"
+    Call CheckTauriFileUnlocked
+    StrCmp $LegacyTauriErr "ok" 0 tauri_probe_blocked
+    Push "${TAURI_ROOT}\libwinpthread-1.dll"
+    Call CheckTauriFileUnlocked
+    StrCmp $LegacyTauriErr "ok" 0 tauri_probe_blocked
 
-  run_tauri_uninstall:
     SetOutPath "$TEMP"
+    ClearErrors
+    StrCpy $LegacyTauriResult ""
     ExecWait '"${TAURI_ROOT}\uninstall.exe" /S _?=${TAURI_ROOT}' $LegacyTauriResult
+    IfErrors tauri_exec_failed
     StrCmp $LegacyTauriResult "0" 0 tauri_uninstall_failed
     Delete "${TAURI_ROOT}\uninstall.exe"
     RMDir "${TAURI_ROOT}"
+
+    System::Call 'advapi32::RegOpenKeyExW(p 0x80000001, w "${TAURI_REG_KEY}", i 0, i 0x20019, *p .r1) i.r0'
+    StrCmp $0 "0" tauri_still_registered
+    StrCmp $0 "2" tauri_absent
+    Goto tauri_uninstall_incomplete
+  tauri_still_registered:
+    System::Call 'advapi32::RegCloseKey(p r1)'
+  tauri_uninstall_incomplete:
+    MessageBox MB_OK|MB_ICONEXCLAMATION "新版已安装完成，但旧版 myshelltool 的卸载记录仍存在或无法确认已清除（状态码 $0）。请在「已安装的应用」中核对旧版状态，连接数据会保留。" /SD IDOK
+    Return
+  tauri_absent:
+    StrCpy $LegacyTauriGone "1"
+    Return
+  tauri_non_default:
+    MessageBox MB_OK|MB_ICONINFORMATION "新版已安装完成。检测到旧版 myshelltool 位于非默认位置，未自动卸载。请在「已安装的应用」中手动卸载旧版，连接数据会保留。" /SD IDOK
+    Return
+  tauri_probe_blocked:
+    StrCmp $LegacyTauriErr "running" tauri_running
+    StrCmp $LegacyTauriErr "badtype" tauri_done
+    MessageBox MB_OK|MB_ICONEXCLAMATION "新版已安装完成，但无法确认旧版 myshelltool 文件状态（错误码 $LegacyTauriErr），未自动卸载。请在「已安装的应用」中手动卸载旧版，连接数据会保留。" /SD IDOK
     Return
   tauri_running:
-    MessageBox MB_OK|MB_ICONINFORMATION "新版已安装完成。检测到旧版 myshelltool 正在运行，请在保存并关闭旧版后从「已安装的应用」卸载旧版。全部连接数据目录已共用，不会被删除。" /SD IDOK
+    MessageBox MB_OK|MB_ICONINFORMATION "新版已安装完成。检测到旧版 myshelltool 或其依赖文件正在使用中，请在保存并关闭旧版后从「已安装的应用」卸载旧版。全部连接数据目录已共用，不会被删除。" /SD IDOK
+    Return
+  tauri_exec_failed:
+    MessageBox MB_OK|MB_ICONEXCLAMATION "新版已安装完成，但无法启动旧版 myshelltool 卸载程序。请在「已安装的应用」中手动卸载旧版，连接数据会保留。" /SD IDOK
     Return
   tauri_uninstall_failed:
     MessageBox MB_OK|MB_ICONEXCLAMATION "新版已安装完成，但旧版 myshelltool 未能自动卸载（退出码 $LegacyTauriResult）。请在「已安装的应用」中手动卸载旧版，连接数据会保留。" /SD IDOK
   tauri_done:
+FunctionEnd
+
+; Create/update user-facing Desktop and Start Menu root shortcuts only when no foreign Tauri entry owns them.
+; Runs after UninstallLegacyTauri so legacy uninstallation cannot delete the newly written shortcuts.
+Function WriteUserEntryShortcuts
+    ClearErrors
+    ReadRegStr $DesktopShortcutOwned HKCU "${APP_REG_KEY}" "DesktopShortcutOwned"
+    IfErrors 0 +2
+    StrCpy $DesktopShortcutOwned "0"
+    ClearErrors
+    ReadRegStr $RootMenuShortcutOwned HKCU "${APP_REG_KEY}" "RootMenuShortcutOwned"
+    IfErrors 0 +2
+    StrCpy $RootMenuShortcutOwned "0"
+
+    System::Call 'kernel32::GetFileAttributesW(w "$DESKTOP") i.r0'
+    StrCmp $0 "-1" root_menu_shortcut
+    IntOp $1 $0 & 0x410
+    IntCmp $1 16 desktop_check root_menu_shortcut root_menu_shortcut
+  desktop_check:
+    StrCmp $DesktopShortcutOwned "1" write_desktop
+    StrCmp $LegacyTauriGone "1" 0 root_menu_shortcut
+    System::Call 'kernel32::GetFileAttributesW(w "$DESKTOP\myshelltool.lnk") i.r0 ?e'
+    Pop $1
+    StrCmp $0 "-1" 0 root_menu_shortcut
+    StrCmp $1 "2" write_desktop root_menu_shortcut
+  write_desktop:
+    ClearErrors
+    SetOutPath "$INSTDIR\${VERSION_DIRECTORY}"
+    CreateShortCut "$DESKTOP\myshelltool.lnk" "$INSTDIR\${VERSION_DIRECTORY}\${APPLICATION}" "" "$INSTDIR\${VERSION_DIRECTORY}\${APPLICATION}" 0
+    IfErrors root_menu_shortcut
+    WriteRegStr HKCU "${APP_REG_KEY}" "DesktopShortcutOwned" "1"
+
+  root_menu_shortcut:
+    System::Call 'kernel32::GetFileAttributesW(w "$SMPROGRAMS") i.r0'
+    StrCmp $0 "-1" shortcuts_done
+    IntOp $1 $0 & 0x410
+    IntCmp $1 16 menu_check shortcuts_done shortcuts_done
+  menu_check:
+    StrCmp $RootMenuShortcutOwned "1" write_menu
+    StrCmp $LegacyTauriGone "1" 0 shortcuts_done
+    System::Call 'kernel32::GetFileAttributesW(w "$SMPROGRAMS\myshelltool.lnk") i.r0 ?e'
+    Pop $1
+    StrCmp $0 "-1" 0 shortcuts_done
+    StrCmp $1 "2" write_menu shortcuts_done
+  write_menu:
+    ClearErrors
+    SetOutPath "$INSTDIR\${VERSION_DIRECTORY}"
+    CreateShortCut "$SMPROGRAMS\myshelltool.lnk" "$INSTDIR\${VERSION_DIRECTORY}\${APPLICATION}" "" "$INSTDIR\${VERSION_DIRECTORY}\${APPLICATION}" 0
+    IfErrors shortcuts_done
+    WriteRegStr HKCU "${APP_REG_KEY}" "RootMenuShortcutOwned" "1"
+  shortcuts_done:
+    SetOutPath "$TEMP"
 FunctionEnd
 
 Function un.onInit
@@ -404,6 +545,24 @@ FunctionEnd
 
 Section "Uninstall"
     SetOutPath "$TEMP"
+    ClearErrors
+    ReadRegStr $0 HKCU "${APP_REG_KEY}" "DesktopShortcutOwned"
+    StrCmp $0 "1" 0 skip_desktop_shortcut
+    System::Call 'kernel32::GetFileAttributesW(w "$DESKTOP") i.r0'
+    StrCmp $0 "-1" skip_desktop_shortcut
+    IntOp $1 $0 & 0x410
+    IntCmp $1 16 0 skip_desktop_shortcut skip_desktop_shortcut
+    Delete "$DESKTOP\myshelltool.lnk"
+  skip_desktop_shortcut:
+    ClearErrors
+    ReadRegStr $0 HKCU "${APP_REG_KEY}" "RootMenuShortcutOwned"
+    StrCmp $0 "1" 0 skip_root_menu_shortcut
+    System::Call 'kernel32::GetFileAttributesW(w "$SMPROGRAMS") i.r0'
+    StrCmp $0 "-1" skip_root_menu_shortcut
+    IntOp $1 $0 & 0x410
+    IntCmp $1 16 0 skip_root_menu_shortcut skip_root_menu_shortcut
+    Delete "$SMPROGRAMS\myshelltool.lnk"
+  skip_root_menu_shortcut:
     !insertmacro DeleteKnownPayload "$INSTDIR"
     RMDir "${APP_ROOT}"
     Delete "${APP_MENU}\myshelltool Native Preview.lnk"

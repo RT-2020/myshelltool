@@ -106,12 +106,12 @@ fn service(key: &SigningKey, transport: &Arc<FakeTransport>, installed: Version)
 #[test]
 fn default_offline_build_has_version_and_notes_and_isolation_wins() {
     assert!(super::protocol::parse_stable_version(super::APP_VERSION).is_ok());
-    if super::APP_VERSION == "1.0.2" {
+    if super::APP_VERSION == "1.0.3" {
         assert!(super::protocol::valid_notes(super::EMBEDDED_NOTES));
         if super::BUILD_NOTES.is_none() {
             assert_eq!(
                 build_notes().and_then(|notes| notes.lines().next()),
-                Some("资产树修复与数据目录复用")
+                Some("安装器加固与升级签名")
             );
         }
     }

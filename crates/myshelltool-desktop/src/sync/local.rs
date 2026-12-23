@@ -231,7 +231,7 @@ impl Profile {
             return Ok(None);
         };
         let bytes = bounded(&self.root.join(ACCOUNT_FILE), 64 * 1024)?
-            .ok_or("GitHub 授权缺少对应账号记录。请重新登录。")?;
+            .ok_or("GitHub 授权缺少对应账号记录。请先退出授权或解除本机绑定后重新登录。")?;
         let metadata: AccountMetadata =
             serde_json::from_slice(&bytes).map_err(|_| "GitHub 账号记录损坏。请重新登录。")?;
         let fingerprint = sync::fingerprint(token.as_bytes());
@@ -298,7 +298,7 @@ impl Profile {
         }
         if self.state()?.gist_id.is_some() {
             let recorded = bounded(&self.root.join(ACCOUNT_FILE), 64 * 1024)?
-                .ok_or("无法确认已绑定备份的 GitHub 账号。请先解除本机绑定。")?;
+                .ok_or("无法确认已绑定备份的 GitHub 账号（可能来自旧版 Tauri 数据目录）。请先解除本机绑定，再登录并重新绑定备份。")?;
             let recorded: AccountMetadata = serde_json::from_slice(&recorded)
                 .map_err(|_| "无法确认已绑定备份的 GitHub 账号。")?;
             if recorded.id != account.id {
