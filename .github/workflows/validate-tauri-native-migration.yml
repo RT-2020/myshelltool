@@ -112,6 +112,11 @@ jobs:
           gh release upload $env:NATIVE_TAG @uploads --repo $repo
           if ($LASTEXITCODE -ne 0) { throw "Staging the Tauri update assets failed" }
 
+      - name: Verify the installer accepts the Tauri updater arguments
+        run: |
+          & powershell.exe -NoProfile -File .github/scripts/verify-tauri-native-migration.ps1 -InstallerOnly
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
   build-and-verify:
     runs-on: windows-latest
     steps:
@@ -137,14 +142,28 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: legacy/src-tauri -> target
+          cache-on-failure: true
 
       - name: Build Tauri 0.21.5 with the candidate HTTPS feed
         working-directory: legacy
+        env:
+          CARGO_PROFILE_RELEASE_OPT_LEVEL: 0
+          CARGO_PROFILE_RELEASE_LTO: 'false'
         run: |
           $ErrorActionPreference = 'Stop'
           npm ci
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $env:VITE_MIGRATION_STATUS_PATH = Join-Path $env:RUNNER_TEMP 'myshelltool-migration-status.txt'
+          Copy-Item -LiteralPath ../.github/scripts/tauri-native-migration-driver.ts -Destination src/tauri-native-migration-driver.ts
+          Add-Content -LiteralPath src/main.ts -Encoding utf8NoBOM -Value "`nvoid import('./tauri-native-migration-driver');"
           @{
+            app = @{
+              windows = @(
+                (Get-Content -LiteralPath src-tauri/tauri.conf.json -Raw | ConvertFrom-Json).app.windows | ForEach-Object {
+                  $_ | Add-Member -NotePropertyName dataDirectory -NotePropertyValue (Join-Path $env:RUNNER_TEMP 'myshelltool-migration-webview') -PassThru
+                }
+              )
+            }
             plugins = @{
               updater = @{
                 endpoints = @("https://github.com/${{ github.repository }}/releases/download/$env:NATIVE_TAG/latest.json")
