@@ -118,7 +118,6 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
   build-and-verify:
-    if: "!contains(github.event.head_commit.message, '[installer-only]')"
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4

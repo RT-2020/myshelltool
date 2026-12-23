@@ -78,11 +78,13 @@ try {
         if (-not $legacy.HasExited -and -not $legacy.WaitForExit(10000)) {
             throw 'The legacy process did not exit after handing off to the installer'
         }
-        Write-Output 'Tauri found the candidate through its normal UI, verified its signature and launched the installer'
         $installerPath = $installer.Path
     }
     if ((Get-FileHash -LiteralPath $installerPath).Hash.ToLowerInvariant() -cne $env:NATIVE_SHA256) {
         throw 'The executable differs from the published installer'
+    }
+    if ($legacy) {
+        Write-Output 'Tauri found the candidate in its normal UI, verified its signature, launched the exact installer and exited'
     }
 
     $deadline = [datetime]::UtcNow.AddSeconds(90)
