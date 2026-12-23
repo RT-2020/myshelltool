@@ -1313,6 +1313,14 @@ fn hierarchical_asset_tree_supports_favorites_search_menu_and_double_click() {
     harness.click("仅收藏");
     assert!(!harness.has_accessibility_text(&selection));
     harness.click("仅收藏");
+    assert!(!harness.has_accessibility_text("收藏资产"));
+    let row_center = harness.button_center(&selection);
+    VisualTestContext::from_window(harness.window, &harness.test).simulate_mouse_move(
+        row_center,
+        None,
+        Modifiers::default(),
+    );
+    harness.draw();
     harness.click("收藏资产");
     harness.click("仅收藏");
     assert!(harness.has_accessibility_text(&selection));

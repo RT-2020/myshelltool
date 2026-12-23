@@ -115,6 +115,7 @@ pub struct Workbench {
     #[cfg(all(feature = "gateway", windows))]
     gateway_events: Option<Subscription>,
     selected_target: Option<Target>,
+    hovered_asset_id: Option<String>,
     asset_filter: Entity<InputState>,
     asset_favorites_only: bool,
     collapsed_asset_groups: std::collections::BTreeSet<String>,
@@ -362,6 +363,7 @@ impl Workbench {
             #[cfg(all(feature = "gateway", windows))]
             gateway_events: None,
             selected_target: None,
+            hovered_asset_id: None,
             asset_filter,
             asset_favorites_only: false,
             collapsed_asset_groups,

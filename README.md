@@ -30,10 +30,10 @@
 
 | 版本 | 安装与下载 |
 | --- | --- |
-| Windows x64 原生版 1.0.1 | [下载独立安装包或便携包](https://github.com/RT-2020/myshelltool/releases/tag/native-v1.0.1) |
+| Windows x64 原生版 1.0.2 | [下载独立安装包或便携包](https://github.com/RT-2020/myshelltool/releases/tag/native-v1.0.2) |
 | Tauri 版 v0.21.5 | [下载 Tauri 安装包或便携包](https://github.com/RT-2020/myshelltool/releases/tag/v0.21.5) |
 
-原生版可与 Tauri 版并行使用，安装目录与本地数据各自独立。原生版 1.0.1 通过发布页手动下载安装。可导入旧版连接和分组，或恢复已有 Gist 备份中的资产及兼容凭据。参见[原生版使用、迁移及切回说明](./crates/myshelltool-desktop/使用说明.md)和[迁移进度](./crates/myshelltool-desktop/迁移进度.md)。
+原生版 1.0.2 起默认直接复用原数据目录（`%APPDATA%\com.redtei.myshelltool`）中的连接资产与 `DPAPI1` 凭据文件；安装完成后会自动卸载已关闭的旧版 Tauri 程序并保留数据。参见[原生版使用与升级说明](./crates/myshelltool-desktop/使用说明.md)和[迁移进度](./crates/myshelltool-desktop/迁移进度.md)。
 
 下面的操作与开发说明沿用 Tauri 版。
 
@@ -381,6 +381,7 @@ cd src-tauri && cargo check   # Rust 类型检查
 | v0.21.4 | **修复终端重复粘贴**：按一次 `Ctrl+V` 只粘贴一次；剪贴板读取失败时提示使用终端右键菜单粘贴。 |
 | v0.21.5 | 统一弹窗、卡片和控件的圆角，改善菜单与文件视图切换按钮的内外轮廓。右键菜单的键盘焦点跟随选中项。另优化资源监控图表的准星与浮标显示。 |
 | native-v1.0.1 | 全量迁移至 Rust 和 GPUI Kit 原生工作台，提供独立安装包和便携包，可与 Tauri 版并行使用。 |
+| native-v1.0.2 | 修复左侧资产树对齐与交互样式；默认直接复用原 `%APPDATA%\com.redtei.myshelltool` 数据目录（资产与 `DPAPI1` 凭据），并在新版安装成功后自动卸载已关闭的旧版 Tauri 程序（保留数据）。 |
 
 ---
 

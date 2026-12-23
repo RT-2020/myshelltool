@@ -36,11 +36,11 @@ impl AssetBook {
                 .join("myshelltool-native-tests")
                 .join(format!("profile-{name}"))),
             Some(_) => Err("无效的隔离测试名称。".into()),
-            None => std::env::var_os("LOCALAPPDATA")
+            None => std::env::var_os("APPDATA")
                 .map(PathBuf::from)
                 .filter(|path| path.is_absolute())
-                .map(|path| path.join("myshelltool-native"))
-                .ok_or_else(|| "无法定位原生客户端本地资产目录。".into()),
+                .map(|path| path.join("com.redtei.myshelltool"))
+                .ok_or_else(|| "无法定位客户端本地资产目录。".into()),
         }
     }
 

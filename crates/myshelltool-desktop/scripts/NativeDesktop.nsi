@@ -12,7 +12,10 @@ CRCCheck on
 !define APP_REG_KEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\myshelltool-native-install-v1"
 !define APP_MENU "$SMPROGRAMS\myshelltool Native Preview Managed"
 !define APP_ROOT "$LOCALAPPDATA\Programs\myshelltool-native-managed"
-!define APP_DATA "$LOCALAPPDATA\myshelltool-native"
+!define APP_DATA "$APPDATA\com.redtei.myshelltool"
+!define LEGACY_NATIVE_DATA "$LOCALAPPDATA\myshelltool-native"
+!define TAURI_REG_KEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\myshelltool"
+!define TAURI_ROOT "$LOCALAPPDATA\myshelltool"
 !define VERSION_DIRECTORY "v${NATIVE_VERSION}"
 !define APPLICATION "myshelltool-desktop.exe"
 
@@ -26,6 +29,11 @@ VIAddVersionKey /LANG=2052 "ProductVersion" "${NATIVE_VERSION}"
 VIAddVersionKey /LANG=2052 "LegalCopyright" "myshelltool contributors"
 
 Var LifecycleHandle
+Var LegacyLifecycleHandle
+Var LegacyTauriDir
+Var LegacyTauriUninstall
+Var LegacyTauriHandle
+Var LegacyTauriResult
 Var PreviousVersion
 Var PreviousDirectory
 Var PreviousMajor
@@ -34,7 +42,7 @@ Var PreviousPatch
 Var StageOwned
 
 LoadLanguageFile "${NSISDIR}\Contrib\Language files\SimpChinese.nlf"
-LicenseText "只为当前用户安装独立原生客户端。已有 Tauri 或未受本安装器管理的版本保持原样。"
+LicenseText "只为当前用户安装原生客户端，直接复用原数据目录（%APPDATA%\com.redtei.myshelltool）。安装完成后会尝试卸载已关闭的旧版 Tauri 程序并保留全部数据。"
 LicenseData "${NATIVE_PAYLOAD}\LICENSE"
 Page license
 Page instfiles
@@ -66,6 +74,25 @@ Function ${PREFIX}AcquireLease
     System::Call 'kernel32::CreateFileW(w "${APP_DATA}\workbench-lifecycle.lock", i 0xC0000000, i 0, p 0, i 4, i 0x00200000, p 0) p.r0'
     StrCmp $0 "-1" retry
     StrCpy $LifecycleHandle $0
+!if "${PREFIX}" == ""
+    ; Pre-1.0.2 native builds locked LEGACY_NATIVE_DATA instead of APP_DATA.
+    ; Ensure no older native instance is still running before replacing its files.
+    System::Call 'kernel32::GetFileAttributesW(w "${LEGACY_NATIVE_DATA}\workbench-lifecycle.lock") i.r0'
+    StrCmp $0 "-1" lease_ready
+    IntOp $1 $0 & 0x410
+    IntCmp $1 0 open_legacy_lease denied denied
+  open_legacy_lease:
+    System::Call 'kernel32::CreateFileW(w "${LEGACY_NATIVE_DATA}\workbench-lifecycle.lock", i 0xC0000000, i 0, p 0, i 3, i 0x00200000, p 0) p.r0'
+    StrCmp $0 "-1" retry_legacy
+    StrCpy $LegacyLifecycleHandle $0
+    Goto lease_ready
+  retry_legacy:
+    IntOp $2 $2 + 1
+    IntCmp $2 48 denied 0 denied
+    Sleep 250
+    Goto open_legacy_lease
+  lease_ready:
+!endif
     Return
   retry:
     IntOp $2 $2 + 1
@@ -235,13 +262,15 @@ Section "myshelltool Native Preview"
     IfErrors rollback
     !insertmacro WriteManagedShortcut "$INSTDIR\${VERSION_DIRECTORY}"
     IfErrors rollback
-    StrCmp $PreviousDirectory "" finished
+    StrCmp $PreviousDirectory "" run_legacy_tauri_cleanup
     ; Remove the legacy shortcut only after switching registration and the main shortcut.
     Delete "${APP_MENU}\Loopback Demo.lnk"
     IfErrors rollback
     SetOutPath "$INSTDIR"
     Delete "$PreviousDirectory\体验回环.cmd"
     !insertmacro DeleteKnownPayload "$PreviousDirectory"
+  run_legacy_tauri_cleanup:
+    Call UninstallLegacyTauri
     Goto finished
 
   rollback:
@@ -276,6 +305,74 @@ Section "myshelltool Native Preview"
     Quit
   finished:
 SectionEnd
+
+; Strip one pair of surrounding ASCII quotes from a registry path string.
+Function StripOuterQuotes
+    Pop $R0
+    StrLen $R2 $R0
+    IntCmp $R2 2 0 strip_done
+    StrCpy $R1 $R0 1 0
+    StrCmp $R1 '"' 0 strip_done
+    StrCpy $R1 $R0 1 -1
+    StrCmp $R1 '"' 0 strip_done
+    IntOp $R2 $R2 - 2
+    StrCpy $R0 $R0 $R2 1
+  strip_done:
+    Push $R0
+FunctionEnd
+
+; Run only after the new native build, registration, and shortcuts have succeeded.
+Function UninstallLegacyTauri
+    ClearErrors
+    ReadRegStr $0 HKCU "${TAURI_REG_KEY}" "DisplayName"
+    IfErrors tauri_done
+    StrCmp $0 "myshelltool" 0 tauri_done
+    ReadRegStr $0 HKCU "${TAURI_REG_KEY}" "InstallLocation"
+    IfErrors tauri_done
+    Push $0
+    Call StripOuterQuotes
+    Pop $LegacyTauriDir
+    StrCmp $LegacyTauriDir "${TAURI_ROOT}" 0 tauri_done
+    ReadRegStr $0 HKCU "${TAURI_REG_KEY}" "UninstallString"
+    IfErrors tauri_done
+    Push $0
+    Call StripOuterQuotes
+    Pop $LegacyTauriUninstall
+    StrCmp $LegacyTauriUninstall "${TAURI_ROOT}\uninstall.exe" 0 tauri_done
+
+    System::Call 'kernel32::GetFileAttributesW(w "${TAURI_ROOT}") i.r0'
+    StrCmp $0 "-1" tauri_done
+    IntOp $1 $0 & 0x410
+    IntCmp $1 16 0 tauri_done tauri_done
+    System::Call 'kernel32::GetFileAttributesW(w "${TAURI_ROOT}\uninstall.exe") i.r0'
+    StrCmp $0 "-1" tauri_done
+    IntOp $1 $0 & 0x410
+    IntCmp $1 0 0 tauri_done tauri_done
+
+    System::Call 'kernel32::GetFileAttributesW(w "${TAURI_ROOT}\myshelltool.exe") i.r0'
+    StrCmp $0 "-1" run_tauri_uninstall
+    IntOp $1 $0 & 0x410
+    IntCmp $1 0 0 tauri_done tauri_done
+    ; Do not kill a running legacy SSH session; ask the user to close and uninstall later.
+    System::Call 'kernel32::CreateFileW(w "${TAURI_ROOT}\myshelltool.exe", i 0x40000000, i 0, p 0, i 3, i 0x00200000, p 0) p.r0'
+    StrCmp $0 "-1" tauri_running
+    StrCpy $LegacyTauriHandle $0
+    System::Call 'kernel32::CloseHandle(p r0)'
+
+  run_tauri_uninstall:
+    SetOutPath "$TEMP"
+    ExecWait '"${TAURI_ROOT}\uninstall.exe" /S _?=${TAURI_ROOT}' $LegacyTauriResult
+    StrCmp $LegacyTauriResult "0" 0 tauri_uninstall_failed
+    Delete "${TAURI_ROOT}\uninstall.exe"
+    RMDir "${TAURI_ROOT}"
+    Return
+  tauri_running:
+    MessageBox MB_OK|MB_ICONINFORMATION "新版已安装完成。检测到旧版 myshelltool 正在运行，请在保存并关闭旧版后从「已安装的应用」卸载旧版。全部连接数据目录已共用，不会被删除。" /SD IDOK
+    Return
+  tauri_uninstall_failed:
+    MessageBox MB_OK|MB_ICONEXCLAMATION "新版已安装完成，但旧版 myshelltool 未能自动卸载（退出码 $LegacyTauriResult）。请在「已安装的应用」中手动卸载旧版，连接数据会保留。" /SD IDOK
+  tauri_done:
+FunctionEnd
 
 Function un.onInit
     SetShellVarContext current

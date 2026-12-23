@@ -1,17 +1,19 @@
 use std::{cell::Cell, rc::Rc};
 
 use gpui_kit::assets::IconName;
-use gpui_kit::component::Selectable;
+use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::input::{Input, InputContentType};
 use gpui_kit::component::menu::{ContextMenuExt, PopupMenu, PopupMenuItem};
+use gpui_kit::component::{Selectable, Sizable};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
-    AnyElement, Context, InteractiveElement, IntoElement, ParentElement, Pixels, Role,
-    StatefulInteractiveElement, Styled, Window, div, px, transparent_black,
+    AnyElement, App, Context, ElementId, FontWeight, Hsla, InteractiveElement, IntoElement,
+    ParentElement, Pixels, Role, SharedString, StatefulInteractiveElement, Styled, Window, div, px,
+    transparent_black,
 };
 use myshelltool_core::{ConnectionAsset, ConnectionAssetStore};
 use myshelltool_desktop::auth::AuthMethod;
-use myshelltool_desktop::theme::{MONO_FONT, WorkspaceTheme};
+use myshelltool_desktop::theme::{MONO_FONT, WorkspaceTheme, pointer_button};
 
 use super::asset_editor::Operation;
 use super::controls::{self, *};
@@ -21,6 +23,10 @@ use super::{
     tab_drag::{SidebarDrag, SidebarDragSource},
 };
 use crate::assets::UNGROUPED;
+
+const GROUP_HEIGHT: f32 = 34.;
+const MAX_GUIDE_DEPTH: usize = 5;
+const GROUP_ACTION_SLOT: f32 = 22.;
 
 impl Workbench {
     pub(super) fn sidebar(
@@ -196,16 +202,44 @@ impl Workbench {
                 )),
             )
             .child(
-                div().px_3().pb_1().flex().items_center().gap_2().child(
-                    quiet("asset-favorites-only", theme.muted, cx)
+                div()
+                    .px_3()
+                    .pb_2()
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .child(
+                        quiet_row(
+                            "asset-favorites-only",
+                            if self.asset_favorites_only {
+                                theme.accent
+                            } else {
+                                theme.muted
+                            },
+                            cx,
+                        )
+                        .xsmall()
+                        .h(px(24.))
+                        .px_2()
+                        .border_1()
+                        .border_color(if self.asset_favorites_only {
+                            theme.accent_focus
+                        } else {
+                            theme.border_soft
+                        })
+                        .bg(if self.asset_favorites_only {
+                            theme.accent_soft
+                        } else {
+                            theme.panel_alt
+                        })
                         .label("仅收藏")
                         .icon(icon(
                             if self.asset_favorites_only {
-                                IconName::Star
+                                IconName::StarFill
                             } else {
-                                IconName::StarOff
+                                IconName::Star
                             },
-                            13.,
+                            12.,
                             if self.asset_favorites_only {
                                 theme.accent
                             } else {
@@ -217,7 +251,7 @@ impl Workbench {
                             view.asset_favorites_only = !view.asset_favorites_only;
                             cx.notify();
                         })),
-                ),
+                    ),
             )
             .child(self.connection_history(window, cx))
             .child(self.quick_connect_footer(cx))
@@ -249,8 +283,9 @@ impl Workbench {
             .flex_1()
             .min_h_0()
             .overflow_y_scroll()
-            .px_3()
-            .pt_2()
+            .px_2()
+            .pt_1()
+            .pb_3()
             .children(self.asset_book.load_error().map(|error| {
                 div()
                     .flex()
@@ -352,22 +387,16 @@ impl Workbench {
                         .items_center()
                         .h(px(ROW_HEIGHT))
                         .gap_2()
-                        .px_1()
-                        .child(icon(IconName::ChevronDown, 13., theme.muted))
+                        .px_2()
+                        .child(icon(IconName::ChevronDown, 12., theme.muted))
                         .child(
                             div()
-                                .text_size(px(TEXT_SMALL))
-                                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                .text_size(px(12.5))
+                                .font_weight(FontWeight::SEMIBOLD)
                                 .child("本次连接"),
                         )
                         .child(div().flex_1())
-                        .child(
-                            div()
-                                .text_size(px(TEXT_CHROME))
-                                .text_color(theme.muted)
-                                .font_family(MONO_FONT)
-                                .child(matches.len().to_string()),
-                        ),
+                        .child(count_badge(matches.len(), theme)),
                 )
             })
             .children(matches.into_iter().enumerate().map(|(index, target)| {
@@ -383,36 +412,34 @@ impl Workbench {
                 div()
                     .relative()
                     .h(px(ROW_HEIGHT))
-                    .pl_1()
                     .rounded(px(RADIUS))
                     .when(selected, |row| {
-                        row.bg(theme.accent_soft).child(
-                            div()
-                                .absolute()
-                                .left_0()
-                                .top(px(8.))
-                                .h(px(16.))
-                                .w(px(3.))
-                                .bg(theme.accent)
-                                .rounded(px(2.)),
-                        )
+                        row.bg(theme.accent_soft).child(active_bar(theme))
                     })
                     .child(
-                        quiet(("recent-target", index), theme.text, cx)
+                        quiet_row(("recent-target", index), theme.text, cx)
                             .w_full()
                             .h_full()
-                            .justify_start()
-                            .truncate()
                             .accessibility_label(title.clone())
                             .tooltip(title.clone())
                             .child(
+                                // Button renders children inside a centered flex box; expand to
+                                // full width so row content stays left-aligned.
                                 div()
-                                    .flex()
+                                    .flex_1()
                                     .min_w_0()
+                                    .flex()
                                     .items_center()
                                     .gap_2()
                                     .child(dot(color))
-                                    .child(div().min_w_0().truncate().child(title)),
+                                    .child(
+                                        div()
+                                            .min_w_0()
+                                            .truncate()
+                                            .text_size(px(TEXT_SMALL))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .child(title),
+                                    ),
                             )
                             .on_click(cx.listener(move |view, _, window, cx| {
                                 view.select_target(&target, window, cx)
@@ -431,44 +458,55 @@ impl Workbench {
     ) -> AnyElement {
         let theme = WorkspaceTheme::read(cx);
         let expanded = filtered || !self.collapsed_asset_groups.contains(&group.path);
-        let path = gpui_kit::SharedString::from(group.path.clone());
+        let path = SharedString::from(group.path.clone());
+        let hover_group = SharedString::from(format!("asset-group-hover:{path}"));
         let group_key = path.clone();
-        let cursor = quiet(
-            gpui_kit::SharedString::from(format!("group-toggle:{path}")),
+        let cursor = quiet_row(
+            SharedString::from(format!("group-toggle:{path}")),
             theme.text,
             cx,
         )
         .h_full()
         .min_w_0()
         .flex_1()
-        .justify_start()
         .when(filtered, |button| button.cursor_default())
         .aria_expanded(expanded)
         .accessibility_label(format!("{} · {} 个资产", group.path, group.count))
         .child(
+            // Expand to full width because gpui-kit Button wraps children in a centered flex row.
             div()
+                .flex_1()
+                .min_w_0()
                 .flex()
                 .items_center()
-                .gap_1()
-                .min_w_0()
-                .child(icon(
-                    if expanded {
-                        IconName::ChevronDown
-                    } else {
-                        IconName::ChevronRight
-                    },
-                    12.,
-                    theme.muted,
-                ))
-                .child(icon(IconName::Folder, 14., theme.muted))
+                .justify_between()
+                .gap_2()
                 .child(
                     div()
+                        .flex_1()
                         .min_w_0()
-                        .truncate()
-                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                        .text_size(px(TEXT_SMALL))
-                        .child(group.name.to_owned()),
-                ),
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(icon(
+                            if expanded {
+                                IconName::ChevronDown
+                            } else {
+                                IconName::ChevronRight
+                            },
+                            12.,
+                            theme.muted,
+                        ))
+                        .child(
+                            div()
+                                .min_w_0()
+                                .truncate()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_size(px(12.5))
+                                .child(group.name.to_owned()),
+                        ),
+                )
+                .child(count_badge(group.count, theme)),
         )
         .on_click(cx.listener(move |view, _, window, cx| {
             if filtered {
@@ -501,13 +539,15 @@ impl Workbench {
         let target = group.path.clone();
         let eligible = target.clone();
         let mut header = div()
-            .id(gpui_kit::SharedString::from(format!("asset-group:{path}")))
+            .id(SharedString::from(format!("asset-group:{path}")))
+            .group(hover_group.clone())
             .relative()
-            .h(px(ROW_HEIGHT))
-            .pl(px(9. * depth.min(5) as f32))
+            .h(px(GROUP_HEIGHT))
+            .w_full()
             .flex()
             .items_center()
-            .gap_1()
+            .gap(px(2.))
+            .rounded(px(RADIUS))
             .drag_over::<SidebarDrag>(move |style, drag, window, _| {
                 if drag.can_drop_on(&eligible, window) {
                     style.bg(theme.accent_soft)
@@ -526,31 +566,31 @@ impl Workbench {
                 .absolute()
                 .inset_0(),
             )
-            .child(cursor)
-            .child(
-                div()
-                    .min_w_0()
-                    .text_color(theme.muted)
-                    .text_size(px(TEXT_CHROME))
-                    .child(group.count.to_string()),
-            );
+            .child(cursor);
         let header = if group.path != UNGROUPED {
             let group_path = group.path.clone();
             let owner = cx.weak_entity();
             let visible_owner = owner.clone();
             let visible_path = group_path.clone();
+            let add_id = SharedString::from(format!("group-add-asset:{path}"));
             header = header.child(
-                icon_button("group-add-asset", IconName::Plus, "在该组新增连接", cx)
-                    .size(px(23.))
-                    .on_click(move |_, window, cx| {
-                        let _ = visible_owner.update(cx, |view, cx| {
-                            view.show_asset_editor(
-                                Operation::AddAssetInGroup(visible_path.clone()),
-                                window,
-                                cx,
-                            )
-                        });
-                    }),
+                div()
+                    .flex_shrink_0()
+                    .mr(px(2.))
+                    .opacity(0.)
+                    .group_hover(hover_group, |style| style.opacity(1.))
+                    .child(
+                        row_icon_button(add_id, IconName::Plus, "在该组新增连接", false, cx)
+                            .on_click(move |_, window, cx| {
+                                let _ = visible_owner.update(cx, |view, cx| {
+                                    view.show_asset_editor(
+                                        Operation::AddAssetInGroup(visible_path.clone()),
+                                        window,
+                                        cx,
+                                    )
+                                });
+                            }),
+                    ),
             );
             header
                 .context_menu(move |menu, _, cx| {
@@ -561,23 +601,42 @@ impl Workbench {
                 })
                 .into_any_element()
         } else {
-            header.into_any_element()
+            // Reserve the trailing action slot so the count badge aligns with sibling groups.
+            header
+                .child(div().w(px(GROUP_ACTION_SLOT)).flex_shrink_0())
+                .into_any_element()
         };
+        let has_children = !group.assets.is_empty() || !group.children.is_empty();
         div()
             .flex()
             .flex_col()
+            .mb_1()
             .child(header)
-            .when(expanded, |node| {
-                node.children(
-                    group
-                        .assets
-                        .iter()
-                        .map(|asset| self.asset_row(asset, depth + 1, window, cx)),
-                )
-                .children(
-                    group
-                        .ordered_children()
-                        .map(|group| self.asset_group(group, depth + 1, filtered, window, cx)),
+            .when(expanded && has_children, |node| {
+                node.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.))
+                        .pt(px(2.))
+                        .when(depth < MAX_GUIDE_DEPTH, |children| {
+                            children
+                                .ml(px(14.))
+                                .pl(px(5.))
+                                .border_l_1()
+                                .border_color(theme.border_soft)
+                        })
+                        .children(
+                            group
+                                .assets
+                                .iter()
+                                .map(|asset| self.asset_row(asset, window, cx)),
+                        )
+                        .children(
+                            group.ordered_children().map(|group| {
+                                self.asset_group(group, depth + 1, filtered, window, cx)
+                            }),
+                        ),
                 )
             })
             .into_any_element()
@@ -586,13 +645,14 @@ impl Workbench {
     fn asset_row(
         &self,
         asset: &ConnectionAsset,
-        depth: usize,
         window: &Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let theme = WorkspaceTheme::read(cx);
         let target = Target::from_asset(asset);
         let is_selected = self.selected_target.as_ref() == Some(&target);
+        let is_hovered = self.hovered_asset_id.as_deref() == Some(asset.id.as_str());
+        let is_starred = asset_tree::favorite(asset);
         let color = self
             .sessions
             .iter()
@@ -600,7 +660,13 @@ impl Workbench {
             .find(|session| session.target == target)
             .map_or(theme.muted, |session| session.state.color(theme));
         let id = asset.id.clone();
-        let row_id = gpui_kit::SharedString::from(format!("asset-{id}"));
+        let row_id = SharedString::from(format!("asset-{id}"));
+        let select_btn_id = SharedString::from(format!("asset-select:{id}"));
+        let fav_btn_id = SharedString::from(format!("asset-fav:{id}"));
+        let workspace_btn_id = SharedString::from(format!("asset-workspace:{id}"));
+        let edit_btn_id = SharedString::from(format!("asset-edit:{id}"));
+        let remove_btn_id = SharedString::from(format!("asset-remove:{id}"));
+        let hover_id = id.clone();
         let draggable_id = id.clone();
         let selection = format!("{} · {}", asset.name, target.title());
         let edit_id = id.clone();
@@ -613,33 +679,66 @@ impl Workbench {
             id,
             name: asset.name.clone(),
         };
+        let fav_tint = if is_starred {
+            theme.accent
+        } else {
+            theme.muted
+        };
+        let fav_style = theme
+            .button_style(cx)
+            .foreground(fav_tint)
+            .hover_foreground(if is_starred { theme.accent } else { theme.text });
         div()
             .id(row_id)
+            .relative()
             .h(px(ROW_HEIGHT))
+            .w_full()
             .flex()
             .items_center()
-            .gap_1()
+            .gap(px(2.))
             .rounded(px(RADIUS))
-            .pl(px(9. * depth.min(5) as f32))
-            .when(is_selected, |row| row.bg(theme.accent_soft))
+            .when(is_selected, |row| {
+                row.bg(theme.accent_soft).child(active_bar(theme))
+            })
+            .when(!is_selected, |row| {
+                row.hover(move |style| style.bg(theme.hover))
+            })
+            .on_hover(cx.listener(move |view, hovering: &bool, _, cx| {
+                if *hovering {
+                    if view.hovered_asset_id.as_deref() != Some(hover_id.as_str()) {
+                        view.hovered_asset_id = Some(hover_id.clone());
+                        cx.notify();
+                    }
+                } else if view.hovered_asset_id.as_deref() == Some(hover_id.as_str()) {
+                    view.hovered_asset_id = None;
+                    cx.notify();
+                }
+            }))
             .child(
                 self.draggable_sidebar_row(
-                    quiet("select", theme.text, cx)
+                    row_select_button(select_btn_id, theme.text, cx)
                         .flex_1()
                         .min_w_0()
                         .h_full()
-                        .justify_start()
-                        .truncate()
                         .tooltip(selection.clone())
                         .accessibility_label(selection)
                         .child(
+                            // Expand to full width because gpui-kit Button centers its children.
                             div()
-                                .flex()
+                                .flex_1()
                                 .min_w_0()
+                                .flex()
                                 .items_center()
                                 .gap_2()
                                 .child(dot(color))
-                                .child(div().min_w_0().truncate().child(asset.name.clone())),
+                                .child(
+                                    div()
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_size(px(TEXT_SMALL))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .child(asset.name.clone()),
+                                ),
                         )
                         .on_click(cx.listener(
                             move |view, event: &gpui_kit::ClickEvent, window, cx| {
@@ -656,57 +755,92 @@ impl Workbench {
                     cx,
                 ),
             )
-            .child(
-                icon_button(
-                    "toggle-favorite",
-                    if asset_tree::favorite(asset) {
-                        IconName::Star
-                    } else {
-                        IconName::StarOff
-                    },
-                    if asset_tree::favorite(asset) {
-                        "取消收藏"
-                    } else {
-                        "收藏资产"
-                    },
-                    cx,
-                )
-                .size(px(23.))
-                .toggled(asset_tree::favorite(asset))
-                .on_click(
-                    cx.listener(move |view, _, _, cx| view.toggle_asset_favorite(&star_id, cx)),
-                ),
-            )
-            .child(
-                icon_button(
-                    "asset-workspace",
-                    IconName::SquareArrowOutUpRight,
-                    "在独立资产工作区打开",
-                    cx,
-                )
-                .size(px(23.))
-                .on_click(
-                    cx.listener(move |view, _, _, cx| view.open_asset_workspace(&window_id, cx)),
-                ),
-            )
-            .child(
-                icon_button("edit", IconName::Pencil, "编辑连接资产", cx)
-                    .size(px(23.))
-                    .on_click(cx.listener(move |view, _, window, cx| {
-                        view.show_asset_editor(
-                            Operation::SaveAsset(Some(edit_id.clone())),
-                            window,
-                            cx,
+            .when(is_hovered, |row| {
+                row.child(
+                    div()
+                        .flex_shrink_0()
+                        .flex()
+                        .items_center()
+                        .gap(px(2.))
+                        .pr_1()
+                        .child(
+                            row_icon_button(
+                                fav_btn_id,
+                                if is_starred {
+                                    IconName::StarFill
+                                } else {
+                                    IconName::Star
+                                },
+                                if is_starred {
+                                    "取消收藏"
+                                } else {
+                                    "收藏资产"
+                                },
+                                false,
+                                cx,
+                            )
+                            .custom(fav_style)
+                            .toggled(is_starred)
+                            .on_click(cx.listener(
+                                move |view, _, _, cx| view.toggle_asset_favorite(&star_id, cx),
+                            )),
                         )
-                    })),
-            )
-            .child(
-                icon_button("remove", IconName::Trash, "删除连接资产", cx)
-                    .size(px(23.))
-                    .on_click(cx.listener(move |view, _, window, cx| {
-                        view.show_asset_editor(remove.clone(), window, cx)
-                    })),
-            )
+                        .child(
+                            row_icon_button(
+                                workspace_btn_id,
+                                IconName::SquareArrowOutUpRight,
+                                "在独立资产工作区打开",
+                                false,
+                                cx,
+                            )
+                            .on_click(cx.listener(
+                                move |view, _, _, cx| view.open_asset_workspace(&window_id, cx),
+                            )),
+                        )
+                        .child(
+                            row_icon_button(
+                                edit_btn_id,
+                                IconName::Pencil,
+                                "编辑连接资产",
+                                false,
+                                cx,
+                            )
+                            .on_click(cx.listener(
+                                move |view, _, window, cx| {
+                                    view.show_asset_editor(
+                                        Operation::SaveAsset(Some(edit_id.clone())),
+                                        window,
+                                        cx,
+                                    )
+                                },
+                            )),
+                        )
+                        .child(
+                            row_icon_button(
+                                remove_btn_id,
+                                IconName::Trash,
+                                "删除连接资产",
+                                true,
+                                cx,
+                            )
+                            .on_click(cx.listener(
+                                move |view, _, window, cx| {
+                                    view.show_asset_editor(remove.clone(), window, cx)
+                                },
+                            )),
+                        ),
+                )
+            })
+            .when(!is_hovered && is_starred, |row| {
+                row.child(
+                    div()
+                        .flex_shrink_0()
+                        .pr_2()
+                        .flex()
+                        .items_center()
+                        .child(icon(IconName::StarFill, 12., theme.accent)),
+                )
+            })
             .context_menu(move |menu, _, _| asset_menu(menu, owner.clone(), &menu_asset))
             .into_any_element()
     }
@@ -1148,6 +1282,91 @@ fn editor_menu_item(
             view.show_asset_editor(operation.clone(), window, cx)
         });
     })
+}
+
+fn quiet_row(id: impl Into<ElementId>, text: Hsla, cx: &App) -> Button {
+    let theme = WorkspaceTheme::read(cx);
+    let variant = theme
+        .button_style(cx)
+        .foreground(text)
+        .hover(theme.hover)
+        .active(theme.active);
+    let variant = if text == theme.muted {
+        variant.hover_foreground(theme.text)
+    } else {
+        variant
+    };
+    pointer_button(id)
+        .small()
+        .rounded(px(RADIUS))
+        .custom(variant)
+}
+
+fn row_select_button(id: impl Into<ElementId>, text: Hsla, cx: &App) -> Button {
+    let theme = WorkspaceTheme::read(cx);
+    let variant = theme
+        .button_style(cx)
+        .foreground(text)
+        .hover(transparent_black())
+        .active(theme.active);
+    pointer_button(id)
+        .small()
+        .rounded(px(RADIUS))
+        .custom(variant)
+}
+
+fn row_icon_button(
+    id: impl Into<ElementId>,
+    name: IconName,
+    label: &'static str,
+    danger: bool,
+    cx: &App,
+) -> Button {
+    let theme = WorkspaceTheme::read(cx);
+    let variant = theme.button_style(cx).foreground(theme.muted);
+    let variant = if danger {
+        variant
+            .hover_foreground(theme.danger)
+            .hover(theme.danger_soft)
+    } else {
+        variant.hover_foreground(theme.text)
+    };
+    pointer_button(id)
+        .xsmall()
+        .compact()
+        .rounded(px(RADIUS))
+        .custom(variant)
+        .icon(name)
+        .accessibility_label(label)
+        .tooltip(label)
+}
+
+fn count_badge(count: usize, theme: WorkspaceTheme) -> impl IntoElement {
+    div()
+        .flex_shrink_0()
+        .min_w(px(18.))
+        .h(px(16.))
+        .px_1()
+        .rounded_full()
+        .bg(theme.panel_alt)
+        .flex()
+        .items_center()
+        .justify_center()
+        .text_size(px(11.))
+        .font_family(MONO_FONT)
+        .text_color(theme.muted)
+        .child(count.to_string())
+}
+
+fn active_bar(theme: WorkspaceTheme) -> impl IntoElement {
+    div()
+        .absolute()
+        .left(px(2.))
+        .top(px(8.))
+        .h(px(16.))
+        .w(px(3.))
+        .bg(theme.accent)
+        .rounded(px(2.))
 }
 
 fn form_field(label: &'static str, input: Input, theme: WorkspaceTheme) -> impl IntoElement {
