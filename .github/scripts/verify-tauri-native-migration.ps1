@@ -1,7 +1,47 @@
 ﻿param([switch]$InstallerOnly)
 $ErrorActionPreference = 'Stop'
 
-Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes
+Add-Type -TypeDefinition @'
+using System;
+using System.Collections.Generic;
+using System.Runtime.InteropServices;
+using System.Text;
+
+public static class InstallerDialog {
+    private delegate bool EnumWindowsProc(IntPtr window, IntPtr unused);
+    [DllImport("user32.dll")] private static extern bool EnumWindows(EnumWindowsProc callback, IntPtr unused);
+    [DllImport("user32.dll")] private static extern uint GetWindowThreadProcessId(IntPtr window, out uint pid);
+    [DllImport("user32.dll")] private static extern bool IsWindowVisible(IntPtr window);
+    [DllImport("user32.dll")] private static extern bool IsWindowEnabled(IntPtr window);
+    [DllImport("user32.dll")] private static extern IntPtr GetDlgItem(IntPtr window, int id);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern int GetWindowText(IntPtr window, StringBuilder text, int max);
+    [DllImport("user32.dll")] private static extern bool PostMessage(IntPtr window, uint message, IntPtr wparam, IntPtr lparam);
+
+    public static IntPtr[] Windows(int processId) {
+        var windows = new List<IntPtr>();
+        EnumWindows((window, unused) => {
+            uint pid;
+            GetWindowThreadProcessId(window, out pid);
+            if (pid == processId && IsWindowVisible(window)) windows.Add(window);
+            return true;
+        }, IntPtr.Zero);
+        return windows.ToArray();
+    }
+
+    public static string Text(IntPtr window) {
+        var caption = new StringBuilder(256);
+        GetWindowText(window, caption, caption.Capacity);
+        return caption.ToString();
+    }
+
+    public static string Continue(IntPtr window) {
+        // NSIS uses IDOK for its license, install and close buttons.
+        var button = GetDlgItem(window, 1);
+        if (button == IntPtr.Zero || !IsWindowVisible(button) || !IsWindowEnabled(button)) return null;
+        return PostMessage(window, 0x0111, (IntPtr)1, button) ? Text(button) : null;
+    }
+}
+'@
 
 $nativeKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\myshelltool-native-install-v1'
 $nativeRoot = Join-Path $env:LOCALAPPDATA 'Programs\myshelltool-native-managed'
@@ -46,25 +86,16 @@ try {
     }
 
     $deadline = [datetime]::UtcNow.AddSeconds(90)
-    $buttonType = [System.Windows.Automation.PropertyCondition]::new(
-        [System.Windows.Automation.AutomationElement]::ControlTypeProperty,
-        [System.Windows.Automation.ControlType]::Button
-    )
     $accepted = 0
+    $titles = [Collections.Generic.HashSet[string]]::new()
     do {
         $installer.Refresh()
         if ($installer.HasExited) { break }
-        if ($installer.MainWindowHandle -ne [IntPtr]::Zero) {
-            $window = [System.Windows.Automation.AutomationElement]::FromHandle($installer.MainWindowHandle)
-            $buttons = $window.FindAll([System.Windows.Automation.TreeScope]::Descendants, $buttonType)
-            foreach ($button in $buttons) {
-                if (-not $button.Current.IsEnabled -or ($button.Current.AutomationId -ne '1' -and
-                    $button.Current.Name -notmatch '(?i)接受|同意|下一步|安装|完成|关闭|I Agree|^&?Next|^&?Install|^&?Finish|^&?Close')) {
-                    continue
-                }
-                $buttonName = $button.Current.Name
-                $invoker = $button.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern)
-                $invoker.Invoke()
+        foreach ($window in [InstallerDialog]::Windows($installer.Id)) {
+            $caption = [InstallerDialog]::Text($window)
+            if ($titles.Add($caption)) { Write-Output "Native installer window: $caption" }
+            $buttonName = [InstallerDialog]::Continue($window)
+            if ($null -ne $buttonName) {
                 $accepted++
                 Write-Output "Invoked native installer button: $buttonName"
                 break
@@ -74,7 +105,7 @@ try {
     } while ([datetime]::UtcNow -lt $deadline)
     $installer.Refresh()
     if (-not $installer.HasExited -or $installer.ExitCode -ne 0 -or $accepted -eq 0) {
-        throw 'The native installer did not complete successfully'
+        throw "The native installer did not complete. Exited=$($installer.HasExited); buttons clicked=$accepted; dialogs=$($titles -join ', ')"
     }
     $registration = Get-ItemProperty -LiteralPath $nativeKey
     $expectedNative = Join-Path $nativeRoot 'v1.0.1\myshelltool-desktop.exe'
