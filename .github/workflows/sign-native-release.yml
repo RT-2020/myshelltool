@@ -114,7 +114,8 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p /tmp/tauri-cli
-          npm install --prefix /tmp/tauri-cli --no-save --no-audit --no-fund @tauri-apps/cli@2.9.5
+          npm install --prefix /tmp/tauri-cli --no-save --no-audit --no-fund @tauri-apps/cli@2.11.2
+          /tmp/tauri-cli/node_modules/.bin/tauri --version
 
       - name: Sign installer and generate latest.json
         shell: bash
@@ -132,7 +133,24 @@ jobs:
             exit 1
           fi
 
-          /tmp/tauri-cli/node_modules/.bin/tauri signer sign "dist/${SETUP_FILE}"
+          KEY_FILE="$(mktemp "${RUNNER_TEMP}/tauri-signing.XXXXXX")"
+          chmod 600 "$KEY_FILE"
+          trap 'rm -f "$KEY_FILE"' EXIT
+
+          KEY_FILE="$KEY_FILE" node -e '
+            const fs = require("fs");
+            const raw = process.env.TAURI_SIGNING_PRIVATE_KEY || "";
+            const trimmed = raw.trim();
+            if (!trimmed) {
+              console.error("TAURI_SIGNING_PRIVATE_KEY 去除空白后为空，中止签名。");
+              process.exit(1);
+            }
+            fs.writeFileSync(process.env.KEY_FILE, trimmed, { encoding: "utf8", mode: 0o600 });
+            console.log(`已准备临时私钥文件（trimmed_len=${trimmed.length}, raw_eq_trimmed=${raw === trimmed}）`);
+          '
+
+          env -u TAURI_SIGNING_PRIVATE_KEY /tmp/tauri-cli/node_modules/.bin/tauri signer sign -f "$KEY_FILE" "dist/${SETUP_FILE}"
+          rm -f "$KEY_FILE"
 
           if [ ! -s "dist/${SETUP_FILE}.sig" ]; then
             echo "::error::未生成非空签名文件 dist/${SETUP_FILE}.sig。"
