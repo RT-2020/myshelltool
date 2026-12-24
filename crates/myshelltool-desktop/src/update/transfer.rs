@@ -9,6 +9,12 @@ use super::{Release, UpdateError, protocol::MAX_MANIFEST};
 
 const CHECK_TIMEOUT: Duration = Duration::from_secs(20);
 const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(300);
+const MAX_GITHUB_REDIRECTS: usize = 3;
+const GITHUB_HOST: &str = "github.com";
+const GITHUB_ASSET_HOSTS: &[&str] = &[
+    "release-assets.githubusercontent.com",
+    "objects.githubusercontent.com",
+];
 
 #[async_trait]
 pub(super) trait ResponseBody: Send {
@@ -17,7 +23,12 @@ pub(super) trait ResponseBody: Send {
 
 #[async_trait]
 pub(super) trait Transport: Send + Sync {
-    async fn get(&self, url: &Url, maximum: u64) -> Result<Box<dyn ResponseBody>, UpdateError>;
+    async fn get(
+        &self,
+        url: &Url,
+        maximum: u64,
+        github_repo: Option<&(String, String)>,
+    ) -> Result<Box<dyn ResponseBody>, UpdateError>;
 }
 
 pub(super) struct HttpTransport(Client);
@@ -44,24 +55,99 @@ impl HttpTransport {
 
 #[async_trait]
 impl Transport for HttpTransport {
-    async fn get(&self, url: &Url, maximum: u64) -> Result<Box<dyn ResponseBody>, UpdateError> {
-        let response = self
-            .0
-            .get(url.clone())
-            .send()
-            .await
-            .map_err(transport_error)?;
-        if response
-            .headers()
-            .get_all(reqwest::header::CONTENT_ENCODING)
-            .iter()
-            .any(|encoding| encoding != "identity")
-        {
-            return Err(UpdateError::Http);
+    async fn get(
+        &self,
+        url: &Url,
+        maximum: u64,
+        github_repo: Option<&(String, String)>,
+    ) -> Result<Box<dyn ResponseBody>, UpdateError> {
+        let mut current = url.clone();
+        let mut redirects = 0usize;
+        loop {
+            let response = self
+                .0
+                .get(current.clone())
+                .send()
+                .await
+                .map_err(transport_error)?;
+            if let Some(repo) = github_repo {
+                let location = response
+                    .headers()
+                    .get(reqwest::header::LOCATION)
+                    .map(|value| value.to_str().map_err(|_| UpdateError::Http))
+                    .transpose()?;
+                if let Some(next) =
+                    resolve_github_redirect(&current, response.status(), location, repo)?
+                {
+                    if redirects >= MAX_GITHUB_REDIRECTS {
+                        return Err(UpdateError::Http);
+                    }
+                    redirects += 1;
+                    current = next;
+                    continue;
+                }
+            }
+            if response
+                .headers()
+                .get_all(reqwest::header::CONTENT_ENCODING)
+                .iter()
+                .any(|encoding| encoding != "identity")
+            {
+                return Err(UpdateError::Http);
+            }
+            validate_headers(response.status(), response.content_length(), maximum)?;
+            return Ok(Box::new(response));
         }
-        validate_headers(response.status(), response.content_length(), maximum)?;
-        Ok(Box::new(response))
     }
+}
+
+pub(super) fn resolve_github_redirect(
+    current: &Url,
+    status: reqwest::StatusCode,
+    location: Option<&str>,
+    repo: &(String, String),
+) -> Result<Option<Url>, UpdateError> {
+    if !matches!(
+        status,
+        reqwest::StatusCode::MOVED_PERMANENTLY
+            | reqwest::StatusCode::FOUND
+            | reqwest::StatusCode::TEMPORARY_REDIRECT
+            | reqwest::StatusCode::PERMANENT_REDIRECT
+    ) {
+        return Ok(None);
+    }
+    let location = location.ok_or(UpdateError::Http)?;
+    let target = current.join(location).map_err(|_| UpdateError::Http)?;
+    if target.scheme() != "https"
+        || !target.has_host()
+        || target.port().is_some()
+        || !target.username().is_empty()
+        || target.password().is_some()
+        || target.fragment().is_some()
+    {
+        return Err(UpdateError::Http);
+    }
+    let lower_path = target.path().to_ascii_lowercase();
+    if lower_path.contains("%2f") || lower_path.contains("%5c") {
+        return Err(UpdateError::Http);
+    }
+    if target
+        .path_segments()
+        .is_some_and(|mut segments| segments.any(|segment| matches!(segment, "." | "..")))
+    {
+        return Err(UpdateError::Http);
+    }
+    match target.host_str() {
+        Some(GITHUB_HOST) => {
+            let prefix = format!("/{}/{}/releases/download/", repo.0, repo.1);
+            if !target.path().starts_with(&prefix) {
+                return Err(UpdateError::Http);
+            }
+        }
+        Some(host) if GITHUB_ASSET_HOSTS.contains(&host) => {}
+        _ => return Err(UpdateError::Http),
+    }
+    Ok(Some(target))
 }
 
 pub(super) fn validate_headers(
@@ -100,9 +186,10 @@ fn transport_error(error: reqwest::Error) -> UpdateError {
 pub(super) async fn get_manifest(
     transport: &dyn Transport,
     endpoint: &Url,
+    github_repo: Option<&(String, String)>,
 ) -> Result<Vec<u8>, UpdateError> {
     tokio::time::timeout(CHECK_TIMEOUT, async {
-        let mut response = transport.get(endpoint, MAX_MANIFEST).await?;
+        let mut response = transport.get(endpoint, MAX_MANIFEST, github_repo).await?;
         let mut bytes = Vec::new();
         while let Some(chunk) = response.chunk().await? {
             checked_length(bytes.len() as u64, chunk.len(), MAX_MANIFEST)?;
@@ -167,7 +254,9 @@ pub(super) async fn stage(
             .open(&path)
             .await
             .map_err(|_| UpdateError::Storage)?;
-        let mut response = transport.get(release.url(), expected).await?;
+        let mut response = transport
+            .get(release.url(), expected, release.github_repo())
+            .await?;
         let mut hasher = Sha256::new();
         let mut bytes = 0;
         progress(0, expected);

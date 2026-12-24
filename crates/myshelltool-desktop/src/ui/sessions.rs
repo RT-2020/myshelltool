@@ -226,13 +226,25 @@ impl Workbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.fill_target_with_mode(target, true, window, cx);
+    }
+
+    pub(super) fn fill_target_with_mode(
+        &mut self,
+        target: &Target,
+        expand_form: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.cancel_manual_retry(window, cx);
         self.form.fill(target, window, cx);
         self.selected_target = Some(target.clone());
-        if self.is_sidebar_collapsed(window) {
-            self.change_sidebar_preference(false, window);
+        if expand_form {
+            if self.is_sidebar_collapsed(window) {
+                self.change_sidebar_preference(false, window);
+            }
+            self.form_expanded = true;
         }
-        self.form_expanded = true;
         self.form_error = None;
         cx.notify();
     }
@@ -364,7 +376,7 @@ impl Workbench {
         }
     }
 
-    fn open_session(
+    pub(super) fn open_session(
         &mut self,
         window: &mut Window,
         cx: &mut Context<Self>,

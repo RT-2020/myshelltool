@@ -56,7 +56,12 @@ impl FakeTransport {
 
 #[async_trait]
 impl Transport for FakeTransport {
-    async fn get(&self, url: &Url, maximum: u64) -> Result<Box<dyn ResponseBody>, UpdateError> {
+    async fn get(
+        &self,
+        url: &Url,
+        maximum: u64,
+        _github_repo: Option<&(String, String)>,
+    ) -> Result<Box<dyn ResponseBody>, UpdateError> {
         let (expected, bound, chunks) = self
             .requests
             .lock()
@@ -106,12 +111,12 @@ fn service(key: &SigningKey, transport: &Arc<FakeTransport>, installed: Version)
 #[test]
 fn default_offline_build_has_version_and_notes_and_isolation_wins() {
     assert!(super::protocol::parse_stable_version(super::APP_VERSION).is_ok());
-    if super::APP_VERSION == "1.0.4" {
+    if super::APP_VERSION == "1.0.5" {
         assert!(super::protocol::valid_notes(super::EMBEDDED_NOTES));
         if super::BUILD_NOTES.is_none() {
             assert_eq!(
                 build_notes().and_then(|notes| notes.lines().next()),
-                Some("文件区域紧凑化与标题栏优化")
+                Some("双击直连优化与启用原生在线更新")
             );
         }
     }
@@ -307,4 +312,104 @@ async fn older_or_foreign_release_and_broken_download_do_not_reach_installer_ide
         Err(UpdateError::Installer)
     ));
     fake.assert_exhausted();
+}
+
+#[tokio::test]
+async fn github_releases_channel_pins_repo_tag_and_allows_only_github_asset_redirects() {
+    use reqwest::StatusCode;
+    let endpoint =
+        "https://github.com/RT-2020/myshelltool/releases/latest/download/native-latest.json";
+    let expected_url = "https://github.com/RT-2020/myshelltool/releases/download/native-v0.2.0/myshelltool-native-0.2.0-windows-x86_64-setup.exe";
+    let key = signing_key();
+    let public = STANDARD.encode(key.verifying_key().as_bytes());
+    let channel = Channel::new(endpoint, &public).unwrap();
+    let repo = channel.github_repo().unwrap().clone();
+    assert_eq!(repo, ("RT-2020".to_owned(), "myshelltool".to_owned()));
+
+    let mut payload = manifest();
+    payload["url"] = json!(expected_url);
+    let release = channel.verify(&sign(&key, &payload)).unwrap();
+    assert_eq!(release.url().as_str(), expected_url);
+    assert_eq!(release.github_repo(), Some(&repo));
+
+    for bad_url in [
+        "https://github.com/RT-2020/other/releases/download/native-v0.2.0/myshelltool-native-0.2.0-windows-x86_64-setup.exe",
+        "https://github.com/RT-2020/myshelltool/releases/download/v0.2.0/myshelltool-native-0.2.0-windows-x86_64-setup.exe",
+        "https://github.com/RT-2020/myshelltool/releases/latest/download/myshelltool-native-0.2.0-windows-x86_64-setup.exe",
+        "https://evil.example.invalid/myshelltool-native-0.2.0-windows-x86_64-setup.exe",
+    ] {
+        let mut bad = payload.clone();
+        bad["url"] = json!(bad_url);
+        assert!(matches!(
+            channel.verify(&sign(&key, &bad)),
+            Err(UpdateError::Identity)
+        ));
+    }
+
+    let current = Url::parse(endpoint).unwrap();
+    let hop1 = transfer::resolve_github_redirect(
+        &current,
+        StatusCode::FOUND,
+        Some("https://github.com/RT-2020/myshelltool/releases/download/native-v0.2.0/native-latest.json"),
+        &repo,
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(hop1.host_str(), Some("github.com"));
+
+    let hop2 = transfer::resolve_github_redirect(
+        &hop1,
+        StatusCode::FOUND,
+        Some("https://release-assets.githubusercontent.com/github-production-release-asset/123?sig=abc"),
+        &repo,
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(
+        hop2.host_str(),
+        Some("release-assets.githubusercontent.com")
+    );
+
+    assert!(
+        transfer::resolve_github_redirect(
+            &hop1,
+            StatusCode::FOUND,
+            Some(
+                "https://objects.githubusercontent.com/github-production-release-asset/123?sig=abc"
+            ),
+            &repo,
+        )
+        .unwrap()
+        .is_some()
+    );
+
+    assert_eq!(
+        transfer::resolve_github_redirect(&hop1, StatusCode::OK, None, &repo),
+        Ok(None)
+    );
+
+    for bad_location in [
+        None,
+        Some(
+            "http://github.com/RT-2020/myshelltool/releases/download/native-v0.2.0/native-latest.json",
+        ),
+        Some(
+            "https://github.com/other/myshelltool/releases/download/native-v0.2.0/native-latest.json",
+        ),
+        Some("https://github.com/RT-2020/myshelltool/releases/download/../evil"),
+        Some(
+            "https://github.com:8443/RT-2020/myshelltool/releases/download/native-v0.2.0/native-latest.json",
+        ),
+        Some("https://evil.example.invalid/asset"),
+        Some("https://release-assets.githubusercontent.com/asset#frag"),
+    ] {
+        assert_eq!(
+            transfer::resolve_github_redirect(&current, StatusCode::FOUND, bad_location, &repo),
+            Err(UpdateError::Http),
+            "expected redirect rejection for {bad_location:?}"
+        );
+    }
+
+    let static_channel = Channel::new(ENDPOINT, &public).unwrap();
+    assert!(static_channel.github_repo().is_none());
 }

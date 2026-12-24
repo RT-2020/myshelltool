@@ -1755,3 +1755,85 @@ fn disabled_action_button_uses_the_default_cursor() {
     assert_eq!(harness.cursor_at(center), CursorStyle::Arrow);
     harness.click("不可用操作");
 }
+
+#[test]
+fn sidebar_asset_click_and_double_click_connect_without_opening_quick_connect_form() {
+    use myshelltool_desktop::transport::fixture;
+
+    let profile = Profile::new();
+    let mut harness = Harness::open(&profile);
+    harness
+        .test
+        .simulate_window_resize(harness.window, size(px(1168.), px(744.)));
+    let server = harness.update(|view, _, cx| {
+        view.sidebar_collapsed = Some(false);
+        let server = fixture::start_reconnect_test(view.runtime.handle()).unwrap();
+        let id = "direct-dblclick-asset";
+        let credential = format!("{id}:password");
+        view.identity_store
+            .as_ref()
+            .unwrap()
+            .secret_store_for_asset_edit()
+            .unwrap()
+            .save(&credential, "synthetic-loopback-password")
+            .unwrap();
+        let mut saved = crate::assets::asset_metadata(
+            id.into(),
+            "Direct Asset".into(),
+            fixture::HOST.into(),
+            server.port(),
+            fixture::USERNAME.into(),
+            String::new(),
+        );
+        saved.credential_id = Some(credential);
+        let missing_cred = crate::assets::asset_metadata(
+            "no-cred-asset".into(),
+            "No Cred Asset".into(),
+            fixture::HOST.into(),
+            server.port(),
+            fixture::USERNAME.into(),
+            String::new(),
+        );
+        view.asset_book
+            .change(|store| {
+                store.assets.push(saved);
+                store.assets.push(missing_cred);
+                Ok(())
+            })
+            .unwrap();
+        view.allow_remote = true;
+        view.publish_assets_changed(cx);
+        cx.notify();
+        server
+    });
+    let label = format!(
+        "Direct Asset · {}@{}:{}",
+        fixture::USERNAME,
+        fixture::HOST,
+        server.port()
+    );
+    let center = harness.button_center(&label);
+    VisualTestContext::from_window(harness.window, &harness.test)
+        .simulate_click(center, Modifiers::default());
+    harness.draw();
+    assert!(harness.read(|view, _| !view.form_expanded && view.sessions.is_empty()));
+
+    harness.update(|view, window, cx| {
+        view.connect_sidebar_asset("direct-dblclick-asset", window, cx);
+    });
+    assert!(harness.read(|view, _| !view.form_expanded && view.sessions.len() == 1));
+    harness.until("host-key challenge after double-click", |view, _| {
+        matches!(
+            view.sessions.first().map(|s| &s.state),
+            Some(SessionState::AwaitingHostKey(_))
+        )
+    });
+    assert!(harness.read(|view, _| !view.form_expanded));
+    harness.click("拒绝连接");
+
+    harness.update(|view, window, cx| {
+        view.connect_sidebar_asset("no-cred-asset", window, cx);
+    });
+    assert!(harness.read(|view, _| view.form_expanded
+        && view.form_error == Some(super::connection::MISSING_PASSWORD)));
+}

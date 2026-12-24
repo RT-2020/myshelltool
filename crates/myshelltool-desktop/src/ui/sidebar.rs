@@ -7,9 +7,9 @@ use gpui_kit::component::menu::{ContextMenuExt, PopupMenu, PopupMenuItem};
 use gpui_kit::component::{Selectable, Sizable};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
-    AnyElement, App, Context, ElementId, FontWeight, Hsla, InteractiveElement, IntoElement,
-    ParentElement, Pixels, Role, SharedString, StatefulInteractiveElement, Styled, Window, div, px,
-    transparent_black,
+    AnyElement, App, Context, ElementId, Focusable, FontWeight, Hsla, InteractiveElement,
+    IntoElement, ParentElement, Pixels, Role, SharedString, StatefulInteractiveElement, Styled,
+    Window, div, px, transparent_black,
 };
 use myshelltool_core::{ConnectionAsset, ConnectionAssetStore};
 use myshelltool_desktop::auth::AuthMethod;
@@ -745,7 +745,7 @@ impl Workbench {
                                 if event.click_count() == 2 {
                                     view.connect_sidebar_asset(&select_id, window, cx);
                                 } else {
-                                    view.select_asset(&select_id, window, cx);
+                                    view.select_asset_quiet(&select_id, window, cx);
                                 }
                             },
                         )),
@@ -861,7 +861,12 @@ impl Workbench {
         }
     }
 
-    fn connect_sidebar_asset(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn connect_sidebar_asset(
+        &mut self,
+        id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let asset = self
             .asset_book
             .entries()
@@ -876,9 +881,24 @@ impl Workbench {
                     && session.transport.is_some()
             })
         });
-        self.select_asset(id, window, cx);
+        self.select_asset_quiet(id, window, cx);
         if !already_connected && self.form.asset.as_ref().is_some_and(|asset| asset.id == id) {
-            self.connect(window, cx);
+            if let Err(error) = self.open_session(window, cx) {
+                self.form_error = Some(error);
+                if matches!(
+                    error,
+                    super::connection::MISSING_PASSWORD | super::connection::MISSING_PRIVATE_KEY
+                ) {
+                    self.form_expanded = true;
+                    let target_focus = if error == super::connection::MISSING_PASSWORD {
+                        self.form.password.focus_handle(cx)
+                    } else {
+                        self.form.private_key.focus_handle(cx)
+                    };
+                    target_focus.focus(window, cx);
+                }
+                cx.notify();
+            }
         }
     }
 

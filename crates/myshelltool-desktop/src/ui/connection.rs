@@ -115,6 +115,9 @@ pub(super) struct ConnectionForm {
     _submit: Subscription,
 }
 
+pub(super) const MISSING_PASSWORD: &str = "请输入 SSH 密码，或选择带已保存凭据的资产。";
+pub(super) const MISSING_PRIVATE_KEY: &str = "请选择本机私钥，或复制已保存的私钥资产。";
+
 impl ConnectionForm {
     pub(super) fn new(window: &mut Window, cx: &mut Context<Workbench>) -> Self {
         let password = cx.new(|cx| InputState::new(window, cx).masked(true));
@@ -206,7 +209,7 @@ impl ConnectionForm {
                 asset.and_then(|asset| asset.credential_id.as_deref()),
                 cx,
             )
-            .ok_or("请输入 SSH 密码，或选择带已保存凭据的资产。")?
+            .ok_or(MISSING_PASSWORD)?
             .into()
         } else {
             None
@@ -219,7 +222,7 @@ impl ConnectionForm {
                     .and_then(|asset| asset.private_key_credential_id.as_ref())
                     .cloned()
                     .map(PrivateKeySource::Stored)
-                    .ok_or("请选择本机私钥，或复制已保存的私钥资产。")?
+                    .ok_or(MISSING_PRIVATE_KEY)?
                     .into()
             } else {
                 let file = PathBuf::from(path);

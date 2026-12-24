@@ -29,7 +29,7 @@ pub fn build_notes() -> Option<&'static str> {
         .map(str::trim)
         .filter(|notes| !notes.is_empty() && protocol::valid_notes(notes))
         .or_else(|| {
-            (APP_VERSION == "1.0.4").then(|| EMBEDDED_NOTES.trim_start_matches("## ").trim_end())
+            (APP_VERSION == "1.0.5").then(|| EMBEDDED_NOTES.trim_start_matches("## ").trim_end())
         })
 }
 
@@ -130,8 +130,12 @@ impl UpdateService {
     }
 
     pub async fn check(&self) -> Result<CheckResult, UpdateError> {
-        let manifest =
-            transfer::get_manifest(self.transport.as_ref(), self.channel.endpoint()).await?;
+        let manifest = transfer::get_manifest(
+            self.transport.as_ref(),
+            self.channel.endpoint(),
+            self.channel.github_repo(),
+        )
+        .await?;
         let release = self.channel.verify(&manifest)?;
         match release.version().cmp(&self.installed) {
             std::cmp::Ordering::Less => Err(UpdateError::Downgrade),

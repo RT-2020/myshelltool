@@ -4775,7 +4775,7 @@ dependencies = [
 
 [[package]]
 name = "myshelltool-desktop"
-version = "1.0.4"
+version = "1.0.5"
 dependencies = [
  "alacritty_terminal",
  "async-trait",

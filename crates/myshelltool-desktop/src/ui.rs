@@ -589,6 +589,20 @@ impl Workbench {
     }
 
     fn select_asset(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.populate_asset(id, true, window, cx);
+    }
+
+    fn select_asset_quiet(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.populate_asset(id, false, window, cx);
+    }
+
+    fn populate_asset(
+        &mut self,
+        id: &str,
+        expand_form: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(asset) = self
             .asset_book
             .entries()
@@ -610,16 +624,18 @@ impl Workbench {
                     && session.transport.is_some()
             })
             .map(|session| session.id);
-        self.fill_target(&target, window, cx);
+        self.fill_target_with_mode(&target, expand_form, window, cx);
         self.form.configure_asset(asset, window, cx);
         if let Some(existing) = existing {
             self.activate(existing, window, cx);
-        } else if self.allow_remote
-            && self.form.method == myshelltool_desktop::auth::AuthMethod::Password
-        {
-            self.form.password.focus_handle(cx).focus(window, cx);
-        } else {
-            self.form.host.focus_handle(cx).focus(window, cx);
+        } else if expand_form {
+            if self.allow_remote
+                && self.form.method == myshelltool_desktop::auth::AuthMethod::Password
+            {
+                self.form.password.focus_handle(cx).focus(window, cx);
+            } else {
+                self.form.host.focus_handle(cx).focus(window, cx);
+            }
         }
         cx.notify();
     }

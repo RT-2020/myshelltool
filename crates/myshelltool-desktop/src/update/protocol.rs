@@ -18,6 +18,7 @@ pub(super) const SIGNING_DOMAIN: &[u8] = b"myshelltool-native/windows-x86_64/upd
 
 struct Authority {
     endpoint: Url,
+    github_repo: Option<(String, String)>,
     key: VerifyingKey,
 }
 
@@ -31,6 +32,7 @@ struct ReleaseData {
     version: Version,
     notes: String,
     url: Url,
+    github_repo: Option<(String, String)>,
     filename: String,
     bytes: u64,
     digest: [u8; 32],
@@ -52,6 +54,10 @@ impl Release {
 
     pub(super) fn url(&self) -> &Url {
         &self.0.url
+    }
+
+    pub(super) fn github_repo(&self) -> Option<&(String, String)> {
+        self.0.github_repo.as_ref()
     }
 
     pub(super) fn filename(&self) -> &str {
@@ -103,11 +109,20 @@ impl Channel {
         if key.is_weak() {
             return Err(UpdateError::Signature);
         }
-        Ok(Self(Arc::new(Authority { endpoint, key })))
+        let github_repo = github_release_repo(&endpoint);
+        Ok(Self(Arc::new(Authority {
+            endpoint,
+            github_repo,
+            key,
+        })))
     }
 
     pub(super) fn endpoint(&self) -> &Url {
         &self.0.endpoint
+    }
+
+    pub(super) fn github_repo(&self) -> Option<&(String, String)> {
+        self.0.github_repo.as_ref()
     }
 
     pub(super) fn issued(&self, release: &Release) -> bool {
@@ -154,12 +169,19 @@ impl Channel {
             return Err(UpdateError::TooLarge);
         }
         let filename = format!("{PRODUCT}-{version}-{PLATFORM}-setup.exe");
-        let mut expected = self.0.endpoint.clone();
-        expected
-            .path_segments_mut()
-            .map_err(|_| UpdateError::Format)?
-            .pop()
-            .push(&filename);
+        let expected = if let Some((owner, repo)) = &self.0.github_repo {
+            https_url(&format!(
+                "https://github.com/{owner}/{repo}/releases/download/native-v{version}/{filename}"
+            ))?
+        } else {
+            let mut expected = self.0.endpoint.clone();
+            expected
+                .path_segments_mut()
+                .map_err(|_| UpdateError::Format)?
+                .pop()
+                .push(&filename);
+            expected
+        };
         let url = https_url(&payload.url)?;
         if url != expected {
             return Err(UpdateError::Identity);
@@ -168,6 +190,7 @@ impl Channel {
             version,
             notes: payload.notes,
             url,
+            github_repo: self.0.github_repo.clone(),
             filename,
             bytes: payload.bytes,
             digest: sha256_hex(&payload.sha256)?,
@@ -195,6 +218,36 @@ pub(super) fn valid_notes(notes: &str) -> bool {
             (ch.is_control() && !matches!(ch, '\n' | '\r' | '\t'))
                 || matches!(ch, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
         })
+}
+
+fn github_release_repo(endpoint: &Url) -> Option<(String, String)> {
+    if endpoint.scheme() != "https"
+        || endpoint.host_str() != Some("github.com")
+        || endpoint.port().is_some()
+        || !endpoint.username().is_empty()
+        || endpoint.password().is_some()
+        || endpoint.query().is_some()
+        || endpoint.fragment().is_some()
+    {
+        return None;
+    }
+    let segments: Vec<&str> = endpoint.path_segments()?.collect();
+    let [owner, repo, "releases", "latest", "download", file] = segments.as_slice() else {
+        return None;
+    };
+    let valid_segment = |value: &str| {
+        !value.is_empty()
+            && !matches!(value, "." | "..")
+            && !value
+                .chars()
+                .any(|ch| ch.is_whitespace() || ch.is_control())
+            && !value.to_ascii_lowercase().contains("%2f")
+            && !value.to_ascii_lowercase().contains("%5c")
+    };
+    if !valid_segment(owner) || !valid_segment(repo) || !valid_segment(file) {
+        return None;
+    }
+    Some(((*owner).to_owned(), (*repo).to_owned()))
 }
 
 fn https_url(text: &str) -> Result<Url, UpdateError> {

@@ -1,6 +1,6 @@
 # 手动触发原生 Windows 安装包云端签名：
-# 复用仓库已配置的 TAURI_SIGNING_PRIVATE_KEY / TAURI_SIGNING_PRIVATE_KEY_PASSWORD，
-# 对指定 native-v* Release 的 setup.exe 校验 SHA-256 后签名并补齐 .sig 与 latest.json。
+# 复用仓库已配置的 TAURI_SIGNING_PRIVATE_KEY / TAURI_SIGNING_PRIVATE_KEY_PASSWORD 生成 .sig 与 latest.json（兼容旧 Tauri 客户端），
+# 并使用独立的 MYSHELLTOOL_NATIVE_UPDATE_PRIVATE_KEY（32 字节 Ed25519 种子 Base64）生成 native-latest.json（供原生客户端在线更新验签）。
 # 默认保持 make_latest=false，避免在本地验收通过前提前覆盖 releases/latest。
 
 name: Sign Native Release
@@ -124,12 +124,18 @@ jobs:
           TAG: ${{ steps.meta.outputs.tag }}
           VERSION: ${{ steps.meta.outputs.version }}
           SETUP_FILE: ${{ steps.meta.outputs.setup_file }}
+          MYSHELLTOOL_NATIVE_UPDATE_PRIVATE_KEY: ${{ secrets.MYSHELLTOOL_NATIVE_UPDATE_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         run: |
           set -euo pipefail
           if [ -z "${TAURI_SIGNING_PRIVATE_KEY}" ]; then
             echo "::error::缺少仓库 Secret TAURI_SIGNING_PRIVATE_KEY，中止签名。"
+            exit 1
+          fi
+
+          if [ -z "${MYSHELLTOOL_NATIVE_UPDATE_PRIVATE_KEY:-}" ]; then
+            echo "::error::缺少仓库 Secret MYSHELLTOOL_NATIVE_UPDATE_PRIVATE_KEY，中止签名。"
             exit 1
           fi
 
@@ -161,10 +167,13 @@ jobs:
 
           node -e '
             const fs = require("fs");
+            const crypto = require("crypto");
             const repo = process.env.GITHUB_REPOSITORY;
             const tag = process.env.TAG;
             const version = process.env.VERSION;
             const setupFile = process.env.SETUP_FILE;
+            const setupBytes = fs.readFileSync(`dist/${setupFile}`);
+            const sha256 = crypto.createHash("sha256").update(setupBytes).digest("hex");
             const sig = fs.readFileSync(`dist/${setupFile}.sig`, "utf8").trim();
             if (!sig) {
               console.error("签名内容为空");
@@ -172,16 +181,32 @@ jobs:
             }
             const notes = fs.readFileSync("dist/release-notes.md", "utf8").replace(/\r\n/g, "\n").trim();
             if (!notes) {
-              console.error("Release 正文为空，拒绝生成空 notes 的 latest.json");
+              console.error("Release 正文为空，拒绝生成空 notes 的更新清单");
               process.exit(1);
             }
+            if (Buffer.byteLength(notes, "utf8") > 48 * 1024) {
+              console.error("Release 正文超过原生清单 48 KiB 上限");
+              process.exit(1);
+            }
+            for (const ch of notes) {
+              const cp = ch.codePointAt(0);
+              const forbiddenCtrl = (cp < 0x20 || (cp >= 0x7f && cp <= 0x9f)) && ch !== "\n" && ch !== "\r" && ch !== "\t";
+              const forbiddenBidi = (cp >= 0x202a && cp <= 0x202e) || (cp >= 0x2066 && cp <= 0x2069);
+              if (forbiddenCtrl || forbiddenBidi) {
+                console.error("Release 正文包含原生更新清单禁止的控制或双向字符");
+                process.exit(1);
+              }
+            }
+            const assetUrl = `https://github.com/${repo}/releases/download/${tag}/${setupFile}`;
+
+            // 1. Tauri updater compatible manifest (kept for legacy clients)
             const manifest = {
               version,
               notes,
               pub_date: new Date().toISOString(),
               platforms: {
                 "windows-x86_64": {
-                  url: `https://github.com/${repo}/releases/download/${tag}/${setupFile}`,
+                  url: assetUrl,
                   signature: sig
                 }
               }
@@ -194,9 +219,53 @@ jobs:
               process.exit(1);
             }
             console.log(`latest.json 已生成: version=${parsed.version}, sig_len=${parsed.platforms["windows-x86_64"].signature.length}, notes_len=${parsed.notes.length}`);
+
+            // 2. Native Ed25519 manifest (separate signing key & strict envelope)
+            const seed = Buffer.from((process.env.MYSHELLTOOL_NATIVE_UPDATE_PRIVATE_KEY || "").trim(), "base64");
+            if (seed.length !== 32) {
+              console.error(`MYSHELLTOOL_NATIVE_UPDATE_PRIVATE_KEY 解码长度异常: ${seed.length}（应为 32 字节）`);
+              process.exit(1);
+            }
+            const pkcs8Prefix = Buffer.from("302e020100300506032b657004220420", "hex");
+            const privateKey = crypto.createPrivateKey({
+              key: Buffer.concat([pkcs8Prefix, seed]),
+              format: "der",
+              type: "pkcs8"
+            });
+            seed.fill(0);
+            const publicKey = crypto.createPublicKey(privateKey);
+            const spkiDer = publicKey.export({ format: "der", type: "spki" });
+            const rawPublicKey = spkiDer.subarray(spkiDer.length - 32);
+            const publicKeyB64 = rawPublicKey.toString("base64");
+
+            const nativePayload = {
+              schema: 1,
+              app: "myshelltool-native",
+              platform: "windows-x86_64",
+              installer: "native-nsis-v1",
+              version,
+              notes,
+              url: assetUrl,
+              bytes: setupBytes.length,
+              sha256
+            };
+            const payloadBytes = Buffer.from(JSON.stringify(nativePayload), "utf8");
+            const domain = Buffer.from("myshelltool-native/windows-x86_64/update-manifest/v1\0", "ascii");
+            const message = Buffer.concat([domain, payloadBytes]);
+            const signature = crypto.sign(null, message, privateKey);
+            if (signature.length !== 64 || !crypto.verify(null, message, publicKey, signature)) {
+              console.error("native-latest.json Ed25519 自校验失败");
+              process.exit(1);
+            }
+            const nativeEnvelope = {
+              payload: payloadBytes.toString("base64"),
+              signature: signature.toString("base64")
+            };
+            fs.writeFileSync("dist/native-latest.json", JSON.stringify(nativeEnvelope, null, 2) + "\n", "utf8");
+            console.log(`native-latest.json 已生成: version=${version}, bytes=${setupBytes.length}, sha256=${sha256}, sig_len=${nativeEnvelope.signature.length}, pubkey=${publicKeyB64}`);
           '
 
-      - name: Upload signature and latest.json to Release
+      - name: Upload signature and manifests to Release
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
@@ -207,6 +276,7 @@ jobs:
           gh release upload "$TAG" \
             "dist/${SETUP_FILE}.sig" \
             "dist/latest.json" \
+            "dist/native-latest.json" \
             --clobber \
             --repo "$GITHUB_REPOSITORY"
 
