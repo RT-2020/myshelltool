@@ -10,6 +10,7 @@ on:
     branches: [master]
   pull_request:
     branches: [master]
+  workflow_dispatch:
 
 jobs:
   build:
@@ -109,18 +110,12 @@ jobs:
           if-no-files-found: ignore
 
   # 跨平台可移植性护栏（v0.20/N1）：只守门，不发布非 Windows 产物。
-  # public 仓库标准 runner 免费（GitHub 官方计费政策）。两件事：
-  # ① core 测试 + src-tauri cargo check 在 Linux/macOS 编译通过（多端意向的
-  #    持续验证——DPAPI 已 cfg(windows) 隔离、native-tls 走平台 TLS）；
-  # ② src-tauri 的 #[cfg(test)]（mcp_auth 之外的安全判据：execution_log serde
-  #    兼容、output_cache、session_pool 等）在 Linux 上**真跑**——本机
-  #    Windows 工具链 gcc 损坏跑不了测试二进制（AGENTS.md §9），这里补上。
-  portability:
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, macos-latest]
-    runs-on: ${{ matrix.os }}
+  # macos-latest 近期多次出现排队满 15 分钟被 GitHub 自动取消导致整条 CI 误报失败
+  # （50005890078、51011090550、51323598552、51325184502，均 0 步骤执行），
+  # 因此常规 push/PR 仅运行 ubuntu-latest；macOS 验证改为手动 workflow_dispatch 按需触发。
+  portability-linux:
+    name: portability (ubuntu-latest)
+    runs-on: ubuntu-latest
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -135,12 +130,40 @@ jobs:
             src-tauri -> target
             crates/myshelltool-core -> crates/myshelltool-core/target
 
-      # Tauri 2 Linux 系统依赖（webkit2gtk-4.1 栈）；macOS 无需额外包
+      # Tauri 2 Linux 系统依赖（webkit2gtk-4.1 栈）
       - name: Install Linux system deps
-        if: runner.os == 'Linux'
         run: |
           sudo apt-get update
           sudo apt-get install -y libglib2.0-dev libgtk-3-dev libwebkit2gtk-4.1-dev libsoup-3.0-dev libjavascriptcoregtk-4.1-dev
+
+      - name: Core unit tests
+        run: cargo test --manifest-path crates/myshelltool-core/Cargo.toml
+
+      - name: src-tauri compile check
+        working-directory: src-tauri
+        run: cargo check
+
+      - name: src-tauri tests (real run)
+        working-directory: src-tauri
+        run: cargo test
+
+  portability-macos:
+    name: portability (macos-latest, manual)
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: macos-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust target
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            src-tauri -> target
+            crates/myshelltool-core -> crates/myshelltool-core/target
 
       - name: Core unit tests
         run: cargo test --manifest-path crates/myshelltool-core/Cargo.toml

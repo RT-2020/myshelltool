@@ -43,6 +43,7 @@ pub struct FilePanel {
     initial_listing: Option<u64>,
     initial_drop: Option<Vec<PathBuf>>,
     directory_input: Entity<InputState>,
+    remote_path_editing: bool,
     _path_events: Subscription,
     directory_scroll: UniformListScrollHandle,
     remote_list_focus: FocusHandle,
@@ -74,12 +75,28 @@ pub struct FilePanel {
 impl FilePanel {
     pub fn new(runtime: Handle, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let directory_input = cx.new(|cx| InputState::new(window, cx).placeholder("远程路径"));
-        let _path_events =
-            cx.subscribe_in(&directory_input, window, |panel, _, event, window, cx| {
-                if matches!(event, InputEvent::PressEnter { .. }) {
+        let _path_events = cx.subscribe_in(
+            &directory_input,
+            window,
+            |panel, _, event, window, cx| match event {
+                InputEvent::PressEnter { .. } => {
+                    panel.remote_path_editing = false;
                     panel.go_to_input(window, cx);
                 }
-            });
+                InputEvent::Blur => {
+                    if panel.remote_path_editing {
+                        panel.remote_path_editing = false;
+                        if let Some(current) = panel.current_path().map(str::to_owned) {
+                            panel
+                                .directory_input
+                                .update(cx, |input, cx| input.set_value(current, window, cx));
+                        }
+                        cx.notify();
+                    }
+                }
+                _ => {}
+            },
+        );
         Self {
             runtime,
             client: None,
@@ -95,6 +112,7 @@ impl FilePanel {
             initial_listing: None,
             initial_drop: None,
             directory_input,
+            remote_path_editing: false,
             _path_events,
             directory_scroll: UniformListScrollHandle::new(),
             remote_list_focus: cx.focus_handle().tab_stop(true),
@@ -194,6 +212,7 @@ impl FilePanel {
             self.mcp_default_directory = None;
         }
         self.selected.clear();
+        self.remote_path_editing = false;
         self.remote_view.anchor = None;
         self.directory_error = None;
         self.terminal_follow.reset();

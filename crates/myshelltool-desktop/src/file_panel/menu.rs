@@ -66,6 +66,90 @@ enum Action {
 }
 
 impl FilePanel {
+    pub(super) fn directory_menu(
+        menu: PopupMenu,
+        local: bool,
+        can_transfer: bool,
+        local_open: bool,
+        owner: gpui_kit::WeakEntity<Self>,
+    ) -> PopupMenu {
+        if local {
+            let choose = owner.clone();
+            let mkdir = owner.clone();
+            let refresh = owner.clone();
+            let toggle = owner.clone();
+            return menu
+                .item(
+                    PopupMenuItem::new("选择本机目录…").on_click(move |_, window, cx| {
+                        let _ = choose.update(cx, |panel, cx| panel.choose_local_root(window, cx));
+                    }),
+                )
+                .item(
+                    PopupMenuItem::new("新建本机目录")
+                        .disabled(!can_transfer)
+                        .on_click(move |_, window, cx| {
+                            let _ =
+                                mkdir.update(cx, |panel, cx| panel.new_local_directory(window, cx));
+                        }),
+                )
+                .item(
+                    PopupMenuItem::new("刷新本机目录")
+                        .disabled(!can_transfer)
+                        .on_click(move |_, window, cx| {
+                            let _ = refresh.update(cx, |panel, cx| panel.refresh_local(window, cx));
+                        }),
+                )
+                .separator()
+                .item(
+                    PopupMenuItem::new("隐藏本机面板").on_click(move |_, _, cx| {
+                        let _ = toggle.update(cx, |panel, cx| {
+                            panel.local.open = false;
+                            cx.notify();
+                        });
+                    }),
+                );
+        }
+        let upload = owner.clone();
+        let mkdir = owner.clone();
+        let refresh = owner.clone();
+        let toggle = owner.clone();
+        menu.item(
+            PopupMenuItem::new("上传文件到当前目录…")
+                .disabled(!can_transfer)
+                .on_click(move |_, window, cx| {
+                    let _ = upload.update(cx, |panel, cx| panel.choose_upload(window, cx));
+                }),
+        )
+        .item(
+            PopupMenuItem::new("新建远程目录")
+                .disabled(!can_transfer)
+                .on_click(move |_, window, cx| {
+                    let _ = mkdir.update(cx, |panel, cx| panel.new_directory(window, cx));
+                }),
+        )
+        .item(
+            PopupMenuItem::new("刷新当前目录")
+                .disabled(!can_transfer)
+                .on_click(move |_, window, cx| {
+                    let _ = refresh.update(cx, |panel, cx| panel.refresh(window, cx));
+                }),
+        )
+        .separator()
+        .item(
+            PopupMenuItem::new(if local_open {
+                "隐藏本机面板"
+            } else {
+                "显示本机面板"
+            })
+            .on_click(move |_, _, cx| {
+                let _ = toggle.update(cx, |panel, cx| {
+                    panel.local.open = !panel.local.open;
+                    cx.notify();
+                });
+            }),
+        )
+    }
+
     pub(super) fn row_menu(
         menu: PopupMenu,
         target: &RowTarget,

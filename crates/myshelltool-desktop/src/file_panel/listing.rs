@@ -1,14 +1,12 @@
-use std::{
-    cmp::Ordering,
-    collections::BTreeSet,
-    time::{SystemTime, UNIX_EPOCH},
-};
+use std::{cmp::Ordering, collections::BTreeSet};
 
 use gpui_kit::{
-    App, AppContext, Context, Div, Entity, Modifiers, ParentElement, Styled, Subscription, Window,
+    App, AppContext, Context, Div, Entity, Focusable, FontWeight, InteractiveElement, IntoElement,
+    Modifiers, ParentElement, Role, StatefulInteractiveElement, Styled, Subscription, Window,
+    assets::IconName,
     component::{
-        Sizable,
-        button::{Button, ButtonVariants},
+        Icon, Sizable,
+        button::ButtonVariants,
         input::{Input, InputEvent, InputState},
     },
     div, px,
@@ -73,11 +71,19 @@ impl ListingView {
     }
 
     pub fn filter_input(&self, local: bool) -> Input {
-        Input::new(&self.filter).small().aria_label(if local {
+        Input::new(&self.filter).xsmall().aria_label(if local {
             "筛选本机文件名"
         } else {
             "筛选远端文件名"
         })
+    }
+
+    pub fn has_filter(&self, cx: &App) -> bool {
+        !self.filter.read(cx).value().trim().is_empty()
+    }
+
+    pub fn focus_filter(&self, window: &mut Window, cx: &mut App) {
+        self.filter.focus_handle(cx).focus(window, cx);
     }
 
     pub fn controls(&self, local: bool, cx: &mut Context<FilePanel>) -> Div {
@@ -86,18 +92,36 @@ impl ListingView {
         } else {
             "select-visible-remote"
         };
+        let theme = WorkspaceTheme::read(cx);
+        let input_width = if local { px(120.) } else { px(136.) };
         div()
-            .px(px(6.))
             .gap(px(4.))
             .flex()
             .items_center()
             .flex_shrink_0()
-            .child(div().flex_1().min_w_0().child(self.filter_input(local)))
+            .child(
+                div()
+                    .w(input_width)
+                    .min_w(px(84.))
+                    .h(px(20.))
+                    .flex()
+                    .items_center()
+                    .child(self.filter_input(local)),
+            )
             .child(
                 pointer_button(id)
-                    .small()
-                    .ghost()
-                    .label("全选可见")
+                    .size(px(22.))
+                    .compact()
+                    .rounded(px(4.))
+                    .custom(
+                        theme
+                            .button_style(cx)
+                            .foreground(theme.muted)
+                            .hover_foreground(theme.text),
+                    )
+                    .icon(Icon::new(IconName::ListChecks).size(px(14.)))
+                    .accessibility_label("全选可见")
+                    .tooltip("全选可见")
                     .on_click(cx.listener(move |panel, _, _, cx| {
                         if local {
                             if panel.local.request.is_some() {
@@ -138,29 +162,41 @@ impl ListingView {
         visible(entries, &self.filter.read(cx).value(), &self.sort)
     }
 
-    pub fn sort_button(
+    pub fn sort_header_cell(
         &self,
         local: bool,
         field: SortField,
         label: &'static str,
+        centered: bool,
+        theme: WorkspaceTheme,
         cx: &mut Context<FilePanel>,
-    ) -> Button {
-        let tail = if self.sort.field != field {
-            ""
+    ) -> impl IntoElement + use<> {
+        let active = self.sort.field == field;
+        let aria_label = if !active {
+            label.to_owned()
         } else if self.sort.descending {
-            " ↓"
+            format!("{label} ↓")
         } else {
-            " ↑"
+            format!("{label} ↑")
         };
         let id = if local {
             "sort-local-files"
         } else {
             "sort-remote-files"
         };
-        pointer_button((id, field as usize))
-            .small()
-            .ghost()
-            .label(format!("{label}{tail}"))
+        let mut cell = div()
+            .id((id, field as usize))
+            .role(Role::Button)
+            .aria_label(aria_label)
+            .h_full()
+            .flex()
+            .items_center()
+            .gap(px(4.))
+            .text_size(px(11.5))
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(if active { theme.accent } else { theme.muted })
+            .hover(move |style| style.text_color(if active { theme.accent } else { theme.text }))
+            .cursor_pointer()
             .on_click(cx.listener(move |panel, _, _, cx| {
                 let (view, scroll) = if local {
                     (&mut panel.local.view, &mut panel.local.scroll)
@@ -177,6 +213,19 @@ impl ListingView {
                 *scroll = gpui_kit::UniformListScrollHandle::new();
                 cx.notify();
             }))
+            .child(label);
+        if centered {
+            cell = cell.justify_center();
+        }
+        if active {
+            let icon = if self.sort.descending {
+                IconName::ChevronDown
+            } else {
+                IconName::ChevronUp
+            };
+            cell = cell.child(Icon::new(icon).size(px(12.)).text_color(theme.accent));
+        }
+        cell
     }
 }
 
@@ -257,63 +306,162 @@ pub(super) fn select(
     *anchor = Some(path.to_owned());
 }
 
+pub(super) const PANE_PAD_X: f32 = 8.;
+pub(super) const ICON_COL_WIDTH: f32 = 16.;
+pub(super) const PERM_COL_WIDTH: f32 = 84.;
+pub(super) const SIZE_COL_WIDTH: f32 = 68.;
+pub(super) const TYPE_COL_WIDTH: f32 = 52.;
+pub(super) const TIME_COL_WIDTH: f32 = 136.;
+
 pub(super) fn header(
     view: &ListingView,
     local: bool,
+    show_full: bool,
     theme: WorkspaceTheme,
     cx: &mut Context<FilePanel>,
 ) -> Div {
-    div()
+    let mut row = div()
         .h(px(24.))
         .flex_shrink_0()
         .flex()
         .items_center()
-        .px(px(10.))
-        .gap(px(5.))
-        .text_size(px(11.))
+        .px(px(PANE_PAD_X))
+        .gap(px(8.))
+        .text_size(px(11.5))
+        .font_weight(FontWeight::MEDIUM)
         .text_color(theme.muted)
-        .bg(theme.panel_alt)
+        .bg(theme.panel)
         .border_b_1()
-        .border_color(theme.border_soft)
+        .border_color(theme.border)
+        .child(div().w(px(ICON_COL_WIDTH)).flex_shrink_0())
         .child(
             div()
                 .flex_1()
                 .min_w_0()
-                .child(view.sort_button(local, SortField::Name, "名称", cx)),
+                .h_full()
+                .child(view.sort_header_cell(local, SortField::Name, "名称", false, theme, cx)),
+        );
+    if show_full && !local {
+        row = row.child(
+            div()
+                .w(px(PERM_COL_WIDTH))
+                .flex_shrink_0()
+                .flex()
+                .justify_center()
+                .child("权限"),
+        );
+    }
+    row = row
+        .child(
+            div()
+                .w(px(SIZE_COL_WIDTH))
+                .flex_shrink_0()
+                .h_full()
+                .child(view.sort_header_cell(local, SortField::Size, "大小", true, theme, cx)),
         )
         .child(
             div()
-                .w(px(46.))
-                .child(view.sort_button(local, SortField::Type, "类型", cx)),
-        )
-        .children((!local).then(|| div().w(px(76.)).child("权限")))
-        .child(
-            div()
-                .w(px(63.))
-                .child(view.sort_button(local, SortField::Size, "大小", cx)),
-        )
-        .child(
-            div()
-                .w(px(76.))
-                .child(view.sort_button(local, SortField::Modified, "修改时间", cx)),
-        )
+                .w(px(TYPE_COL_WIDTH))
+                .flex_shrink_0()
+                .h_full()
+                .child(view.sort_header_cell(local, SortField::Type, "类型", true, theme, cx)),
+        );
+    if show_full {
+        row =
+            row.child(div().w(px(TIME_COL_WIDTH)).flex_shrink_0().h_full().child(
+                view.sort_header_cell(local, SortField::Modified, "修改时间", true, theme, cx),
+            ));
+    }
+    row
+}
+
+pub(super) fn infer_entry_type(entry: &FileEntry) -> String {
+    match entry.kind {
+        EntryKind::Directory => return "DIR".into(),
+        EntryKind::Symlink => return "LNK".into(),
+        EntryKind::Other => return "OTHER".into(),
+        EntryKind::File => {}
+    }
+    let Some(dot) = entry.name.rfind('.') else {
+        return "FILE".into();
+    };
+    if dot == 0 || dot + 1 >= entry.name.len() {
+        return "FILE".into();
+    }
+    let ext = entry.name[dot + 1..].to_ascii_uppercase();
+    ext.chars().take(5).collect()
+}
+
+pub(super) fn format_entry_permissions(entry: &FileEntry) -> String {
+    let Some(mode) = entry.permissions else {
+        return "—".into();
+    };
+    let type_char = match entry.kind {
+        EntryKind::Directory => 'd',
+        EntryKind::Symlink => 'l',
+        EntryKind::File | EntryKind::Other => '-',
+    };
+    let class = |value, bit, ordinary, special, with, without| {
+        if mode & bit != 0 {
+            if mode & value != 0 { with } else { without }
+        } else if mode & value != 0 {
+            ordinary
+        } else {
+            special
+        }
+    };
+    let flag = |bit, letter| if mode & bit != 0 { letter } else { '-' };
+    [
+        type_char,
+        flag(0o400, 'r'),
+        flag(0o200, 'w'),
+        class(0o100, 0o4000, 'x', '-', 's', 'S'),
+        flag(0o040, 'r'),
+        flag(0o020, 'w'),
+        class(0o010, 0o2000, 'x', '-', 's', 'S'),
+        flag(0o004, 'r'),
+        flag(0o002, 'w'),
+        class(0o001, 0o1000, 'x', '-', 't', 'T'),
+    ]
+    .iter()
+    .collect()
 }
 
 pub(super) fn modified_label(time: Option<u64>) -> String {
     let Some(time) = time else {
         return "—".into();
     };
-    let Ok(now) = SystemTime::now().duration_since(UNIX_EPOCH) else {
-        return "未知".into();
-    };
-    let Some(age) = now.as_secs().checked_sub(time) else {
-        return "未来".into();
-    };
-    match age {
-        0..60 => "刚刚".into(),
-        60..3600 => format!("{} 分钟前", age / 60),
-        3600..86400 => format!("{} 小时前", age / 3600),
-        _ => format!("{} 天前", age / 86400),
+    #[cfg(feature = "sync")]
+    {
+        if let Ok(seconds) = i64::try_from(time)
+            && let Some(utc) = chrono::DateTime::from_timestamp(seconds, 0)
+        {
+            return utc
+                .with_timezone(&chrono::Local)
+                .format("%Y/%m/%d %H:%M")
+                .to_string();
+        }
+        "未知".into()
+    }
+    #[cfg(not(feature = "sync"))]
+    {
+        let days = (time / 86_400) as i64;
+        let secs_of_day = time % 86_400;
+        let hour = secs_of_day / 3_600;
+        let minute = (secs_of_day % 3_600) / 60;
+        let z = days + 719_468;
+        let era = z.div_euclid(146_097);
+        let doe = (z - era * 146_097) as u64;
+        let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+        let mut y = yoe as i64 + era * 400;
+        let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+        let mp = (5 * doy + 2) / 153;
+        let d = doy - (153 * mp + 2) / 5 + 1;
+        let m = if mp < 10 { mp + 3 } else { mp - 9 };
+        if m <= 2 {
+            y += 1;
+        }
+        format!("{y:04}/{m:02}/{d:02} {hour:02}:{minute:02}")
     }
 }
 

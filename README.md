@@ -30,7 +30,7 @@
 
 | 版本 | 安装与下载 |
 | --- | --- |
-| Windows x64 原生版 1.0.3 | [下载独立安装包或便携包](https://github.com/RT-2020/myshelltool/releases/tag/native-v1.0.3) |
+| Windows x64 原生版 1.0.4 | [下载独立安装包或便携包](https://github.com/RT-2020/myshelltool/releases/tag/native-v1.0.4) |
 | Tauri 版 v0.21.5 | [下载 Tauri 安装包或便携包](https://github.com/RT-2020/myshelltool/releases/tag/v0.21.5) |
 
 原生版 1.0.2 起默认直接复用原数据目录（`%APPDATA%\com.redtei.myshelltool`）中的连接资产与 `DPAPI1` 凭据文件；安装完成后会自动卸载已关闭的旧版 Tauri 程序并保留数据。参见[原生版使用与升级说明](./crates/myshelltool-desktop/使用说明.md)和[迁移进度](./crates/myshelltool-desktop/迁移进度.md)。
@@ -383,6 +383,7 @@ cd src-tauri && cargo check   # Rust 类型检查
 | native-v1.0.1 | 全量迁移至 Rust 和 GPUI Kit 原生工作台，提供独立安装包和便携包，可与 Tauri 版并行使用。 |
 | native-v1.0.2 | 修复左侧资产树对齐与交互样式；默认直接复用原 `%APPDATA%\com.redtei.myshelltool` 数据目录（资产与 `DPAPI1` 凭据），并在新版安装成功后自动卸载已关闭的旧版 Tauri 程序（保留数据）。 |
 | native-v1.0.3 | 加固安装器旧版卸载检测（5 个 PE 文件占用探测、目录归一化、执行错误捕获、卸载注册表复核）与按归属标记的快捷方式接管/清理；修正同步绑定缺少账号记录时的提示文案；新增原生安装包云端签名工作流。 |
+| native-v1.0.4 | 对齐并紧凑化文件区域 UI（固定工具区降至约 `80px`、中性分段切换与徽标文字基准线对齐、列顺序与时间/权限格式对齐、空白处右键菜单）；标题栏高度由 `52px` 降至 `38px` 并优化窗口按钮 hover 比例；将易排队超时的 CI `macos-latest` 检查改为手动触发。 |
 
 ---
 

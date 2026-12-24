@@ -8,7 +8,7 @@ use gpui_kit::{
 };
 use myshelltool_desktop::theme::{WorkspaceTheme, pointer_button};
 
-pub const TITLE_HEIGHT: f32 = 52.;
+pub const TITLE_HEIGHT: f32 = 38.;
 pub const STATUS_HEIGHT: f32 = 28.;
 pub const ROW_HEIGHT: f32 = 32.;
 pub const CONTROL_HEIGHT: f32 = 30.;

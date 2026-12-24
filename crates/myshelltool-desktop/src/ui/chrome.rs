@@ -64,7 +64,7 @@ impl Workbench {
 
         let action_gap = px(if compact { 2. } else { 4. });
         let action_padding = px(8.);
-        let window_control_width = px(35.);
+        let window_control_width = px(40.);
         let actions_width = px(ICON_BUTTON_SIZE) * actions.len() as f32
             + action_gap * (actions.len() - 1) as f32
             + action_padding
@@ -142,7 +142,7 @@ impl Workbench {
                     .child(
                         div()
                             .id("title-bar-brand")
-                            .pl(px(20.))
+                            .pl(px(12.))
                             .pr_2()
                             .h_full()
                             .flex_shrink_0()
@@ -153,7 +153,7 @@ impl Workbench {
                             .text_color(theme.text)
                             .text_size(px(13.))
                             .font_weight(FontWeight::SEMIBOLD)
-                            .child(img(self.brand.clone()).size(px(24.)).flex_shrink_0())
+                            .child(img(self.brand.clone()).size(px(20.)).flex_shrink_0())
                             .when(!below_minimum, |brand| brand.child("myshelltool")),
                     )
                     .child(drag_spacer("title-bar-drag-left")),
@@ -181,10 +181,9 @@ impl Workbench {
                             .flex()
                             .items_center()
                             .gap(action_gap)
-                            .border_r_1()
-                            .border_color(theme.border)
                             .children(actions),
                     )
+                    .child(div().w(px(1.)).h(px(16.)).flex_shrink_0().bg(theme.border))
                     .child(
                         div()
                             .id("window-controls")

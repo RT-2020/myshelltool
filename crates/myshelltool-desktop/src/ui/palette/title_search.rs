@@ -17,6 +17,7 @@ use crate::ui::controls::{CONTROL_HEIGHT, RADIUS, TEXT_SMALL};
 
 const SEARCH_LABEL: &str = "全局搜索";
 const SEARCH_PLACEHOLDER: &str = "搜索连接、会话与文件";
+const TITLE_SEARCH_HEIGHT: f32 = 26.;
 
 pub(in crate::ui) struct TitleSearch {
     input: Entity<InputState>,
@@ -280,7 +281,7 @@ impl Workbench {
             .aria_keyshortcuts("Ctrl+K")
             .relative()
             .w_full()
-            .h(px(CONTROL_HEIGHT))
+            .h(px(TITLE_SEARCH_HEIGHT))
             .rounded(px(RADIUS))
             .border_1()
             .border_color(if open { theme.accent } else { theme.border })
@@ -325,7 +326,7 @@ impl Workbench {
             .role(Role::ListBox)
             .aria_label("搜索建议")
             .absolute()
-            .top(px(CONTROL_HEIGHT + 6.))
+            .top(px(TITLE_SEARCH_HEIGHT + 4.))
             .left_0()
             .w_full()
             .min_w(px(250.))
