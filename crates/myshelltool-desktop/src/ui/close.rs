@@ -114,6 +114,10 @@ impl Workbench {
 
     fn record_window_close(&mut self, window: &Window, cx: &mut Context<Self>) {
         self.window_layout_task = None;
+        #[cfg(feature = "mcp")]
+        if self.is_main {
+            self.stop_mcp_for_shutdown(cx);
+        }
         let keep = self.desktop.close_member(
             self.is_main,
             self.asset_window_id.as_deref(),

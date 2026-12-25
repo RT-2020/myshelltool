@@ -19,8 +19,8 @@ const MAX_AUDIT: usize = 1000;
 const MAX_BYTES: u64 = 256 * 1024;
 const RETENTION_MS: u64 = 30 * 24 * 60 * 60 * 1000;
 const FILE: &str = "audit.json";
-pub(super) const SUDO_CONFIRMED: &str = "sudo:confirmed";
-pub(super) const SUDO_UNCONFIRMED: &str = "sudo:unconfirmed";
+pub(crate) const SUDO_CONFIRMED: &str = "sudo:confirmed";
+pub(crate) const SUDO_UNCONFIRMED: &str = "sudo:unconfirmed";
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]

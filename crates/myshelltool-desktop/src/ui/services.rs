@@ -12,6 +12,11 @@ pub(super) fn owns_automatic_sync(is_main: bool, test_profile: bool) -> bool {
 }
 
 #[cfg(feature = "mcp")]
+pub(super) fn owns_automatic_mcp(is_main: bool, test_profile: bool) -> bool {
+    is_main && !test_profile
+}
+
+#[cfg(feature = "mcp")]
 fn mcp_connected_session(view: &Workbench, id: usize) -> Option<&super::Session> {
     if view.active_id != Some(id) {
         return None;
@@ -147,6 +152,100 @@ impl Workbench {
     }
 
     #[cfg(feature = "mcp")]
+    pub(super) fn ensure_mcp_running(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(panel) = self.prepare_mcp_panel(window, cx) {
+            panel.update(cx, |panel, cx| panel.start_auto(window, cx));
+        }
+    }
+
+    #[cfg(feature = "mcp")]
+    pub(super) fn stop_mcp_for_shutdown(&mut self, cx: &mut Context<Self>) {
+        self.revoke_mcp_session(cx);
+        if let Some(panel) = &self.mcp_panel {
+            panel.update(cx, |panel, cx| panel.stop_for_shutdown(cx));
+        }
+    }
+
+    #[cfg(feature = "mcp")]
+    pub(super) fn mcp_status_button(
+        &self,
+        cx: &mut Context<Self>,
+    ) -> Option<gpui_kit::component::button::Button> {
+        use super::controls::TEXT_CHROME;
+        use gpui_kit::{ParentElement, Styled, component::button::ButtonVariants, div, px};
+        use myshelltool_desktop::mcp_panel::McpAvailability;
+        use myshelltool_desktop::theme::{MONO_FONT, WorkspaceTheme, pointer_button};
+
+        let theme = WorkspaceTheme::read(cx);
+        let state = self
+            .mcp_panel
+            .as_ref()
+            .map_or(McpAvailability::Unavailable, |panel| {
+                panel.read(cx).availability()
+            });
+        let (label, tip, dot_color) = match state {
+            McpAvailability::Available => (
+                "MCP 可用",
+                "MCP 服务运行中，点击打开 MCP 面板",
+                theme.success,
+            ),
+            McpAvailability::Starting => (
+                "MCP 启停中",
+                "MCP 服务正在启动或停止，点击打开 MCP 面板",
+                theme.info,
+            ),
+            McpAvailability::Checking => (
+                "MCP 检查中",
+                "正在核对 MCP 回环服务健康状态，点击打开 MCP 面板",
+                theme.info,
+            ),
+            McpAvailability::Unavailable => (
+                "MCP 不可用",
+                "MCP 服务未启动或健康检查未通过，点击打开 MCP 面板",
+                theme.warn,
+            ),
+        };
+        let style = theme
+            .button_style(cx)
+            .foreground(theme.muted)
+            .hover_foreground(theme.text)
+            .hover(theme.hover)
+            .active(theme.active);
+        Some(
+            pointer_button("statusbar-mcp-status")
+                .h(px(19.))
+                .px_2()
+                .flex_shrink_0()
+                .rounded(px(4.))
+                .border_1()
+                .border_color(theme.border)
+                .bg(theme.panel_alt)
+                .text_size(px(TEXT_CHROME))
+                .font_family(MONO_FONT)
+                .custom(style)
+                .accessibility_label(label)
+                .tooltip(tip)
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_1()
+                        .child(div().size(px(5.)).rounded_full().bg(dot_color))
+                        .child(label),
+                )
+                .on_click(cx.listener(|view, _, window, cx| view.open_mcp(window, cx))),
+        )
+    }
+
+    #[cfg(not(feature = "mcp"))]
+    pub(super) fn mcp_status_button(
+        &self,
+        _cx: &mut Context<Self>,
+    ) -> Option<gpui_kit::component::button::Button> {
+        None
+    }
+
+    #[cfg(feature = "mcp")]
     pub(super) fn open_mcp(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self
             .mcp_panel
@@ -220,6 +319,9 @@ impl Workbench {
                 })
             })
             .clone();
+        if self.mcp_observer.is_none() {
+            self.mcp_observer = Some(cx.observe(&panel, |_, _, cx| cx.notify()));
+        }
         if self.mcp_scope_watch.is_none() {
             let mut policy = McpScopeStore::for_profile(&directory).subscribe();
             let mut previous = *policy.borrow_and_update();
@@ -533,15 +635,25 @@ impl Workbench {
     }
 }
 
-#[cfg(all(feature = "sync", test))]
+#[cfg(all(any(feature = "sync", feature = "mcp"), test))]
 mod tests {
-    use super::owns_automatic_sync;
-
+    #[cfg(feature = "sync")]
     #[test]
     fn only_the_main_nonisolated_workbench_owns_automatic_sync() {
+        use super::owns_automatic_sync;
         assert!(owns_automatic_sync(true, false));
         assert!(!owns_automatic_sync(true, true));
         assert!(!owns_automatic_sync(false, false));
         assert!(!owns_automatic_sync(false, true));
+    }
+
+    #[cfg(feature = "mcp")]
+    #[test]
+    fn only_the_main_nonisolated_workbench_owns_automatic_mcp() {
+        use super::owns_automatic_mcp;
+        assert!(owns_automatic_mcp(true, false));
+        assert!(!owns_automatic_mcp(true, true));
+        assert!(!owns_automatic_mcp(false, false));
+        assert!(!owns_automatic_mcp(false, true));
     }
 }

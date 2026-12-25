@@ -1089,6 +1089,10 @@ fn mcp_scope_uses_virtual_clicks_to_sample_capacity_and_approve_a_real_host_fing
     let records = serde_json::from_slice::<Vec<serde_json::Value>>(&before).unwrap();
     assert_eq!(records.last().unwrap()["outcome"], "refused");
     await_frame(&mut harness, &format!("匹配 {} 条", records.len()));
+    assert!(harness.has_accessibility_text("参数摘要"));
+    assert!(harness.has_accessibility_text("已批准/完成"));
+    assert!(harness.has_accessibility_text("已拒绝"));
+    assert!(harness.has_accessibility_text("未认证"));
     harness.click("清理审计…");
     assert!(harness.test.has_pending_prompt());
     harness.test.simulate_prompt_answer("取消");
@@ -1106,4 +1110,40 @@ fn mcp_scope_uses_virtual_clicks_to_sample_capacity_and_approve_a_real_host_fing
         thread::sleep(Duration::from_millis(10));
     }
     harness.click("停止 MCP");
+}
+
+#[test]
+fn statusbar_mcp_badge_opens_panel_tracks_health_and_stops_on_shutdown() {
+    use myshelltool_desktop::mcp_panel::McpAvailability;
+
+    let profile = Profile::new();
+    let mut harness = Harness::open(&profile);
+    harness
+        .test
+        .simulate_window_resize(harness.window, size(px(1168.), px(744.)));
+    assert!(harness.read(|view, _| view.mcp_panel.is_none()));
+    assert!(harness.has_accessibility_text("MCP 不可用"));
+
+    harness.click_button_by_id("MCP 不可用", "statusbar-mcp-status");
+    await_frame(&mut harness, "启动 MCP");
+    let panel = harness.read(|view, _| view.mcp_panel.as_ref().unwrap().clone());
+    assert!(harness.read(|_, cx| panel.read(cx).is_presented() && !panel.read(cx).is_embedded()));
+
+    harness.click("启动 MCP");
+    await_frame(&mut harness, "MCP 可用");
+    assert_eq!(
+        harness.read(|_, cx| panel.read(cx).availability()),
+        McpAvailability::Available
+    );
+
+    harness.click("关闭 MCP 面板");
+    assert!(harness.has_accessibility_text("MCP 可用"));
+
+    harness.update(|view, _, cx| view.stop_mcp_for_shutdown(cx));
+    harness.draw();
+    assert_eq!(
+        harness.read(|_, cx| panel.read(cx).availability()),
+        McpAvailability::Unavailable
+    );
+    assert!(harness.has_accessibility_text("MCP 不可用"));
 }

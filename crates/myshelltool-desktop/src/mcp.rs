@@ -23,6 +23,7 @@ use audit::Audit;
 pub use audit::export as export_audit;
 pub use audit::history as audit_history;
 pub use audit::{McpAuditOutcome, McpAuditRecord};
+pub(crate) use audit::{SUDO_CONFIRMED, SUDO_UNCONFIRMED};
 pub(crate) use file_search::CACHE_LIMIT as FILE_SEARCH_CACHE_LIMIT;
 pub use file_search::FileSearch;
 #[cfg(any(feature = "desktop", test))]

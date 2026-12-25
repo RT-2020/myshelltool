@@ -436,6 +436,7 @@ impl Workbench {
                             .on_click(cx.listener(move |view, _, _, cx| view.disconnect(id, cx)))
                     }),
             )
+            .children(self.mcp_status_button(cx))
     }
 }
 
@@ -477,7 +478,7 @@ fn status_pill(
         .items_center()
         .gap_1()
         .px_2()
-        .rounded_full()
+        .rounded(px(4.))
         .border_1()
         .border_color(theme.border)
         .bg(theme.panel_alt)

@@ -105,6 +105,8 @@ pub struct Workbench {
     #[cfg(feature = "mcp")]
     mcp_panel: Option<Entity<myshelltool_desktop::mcp_panel::McpPanel>>,
     #[cfg(feature = "mcp")]
+    mcp_observer: Option<Subscription>,
+    #[cfg(feature = "mcp")]
     mcp_session: Option<usize>,
     #[cfg(feature = "mcp")]
     mcp_asset_proof: Option<mcp_access::McpAssetProof>,
@@ -353,6 +355,8 @@ impl Workbench {
             #[cfg(feature = "mcp")]
             mcp_panel: None,
             #[cfg(feature = "mcp")]
+            mcp_observer: None,
+            #[cfg(feature = "mcp")]
             mcp_session: None,
             #[cfg(feature = "mcp")]
             mcp_asset_proof: None,
@@ -419,6 +423,14 @@ impl Workbench {
             let mut view = view;
             if services::owns_automatic_sync(is_main, test_profile) {
                 view.ensure_sync_panel(window, cx);
+            }
+            view
+        };
+        #[cfg(feature = "mcp")]
+        let view = {
+            let mut view = view;
+            if services::owns_automatic_mcp(is_main, test_profile) {
+                view.ensure_mcp_running(window, cx);
             }
             view
         };

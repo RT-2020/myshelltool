@@ -15,7 +15,7 @@ use gpui_kit::{
         Sizable, WindowExt,
         button::ButtonVariants,
         dialog::DialogId,
-        input::{Input, InputEvent, InputState},
+        input::{InputEvent, InputState},
     },
     div,
     prelude::FluentBuilder,
@@ -25,6 +25,7 @@ use tokio::runtime::Handle;
 
 #[cfg(all(windows, debug_assertions, feature = "mcp-native-acceptance"))]
 mod acceptance;
+mod audit_table;
 mod file_transfer;
 mod scope_settings;
 mod service_sudo;
@@ -109,6 +110,14 @@ struct Scope {
     disk: Option<(String, u64, mcp::DiskCapacity)>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum McpAvailability {
+    Available,
+    Starting,
+    Checking,
+    Unavailable,
+}
+
 pub struct McpPanel {
     runtime: Handle,
     directory: PathBuf,
@@ -130,6 +139,7 @@ pub struct McpPanel {
     health: Option<bool>,
     probe: Option<Task<()>>,
     audit_search: Entity<InputState>,
+    audit_view: audit_table::AuditViewState,
     _audit_filter: Subscription,
     _file_access_focus: Subscription,
     disk_task: Option<Task<()>>,
@@ -164,9 +174,10 @@ impl McpPanel {
         })
         .detach();
         let audit_search =
-            cx.new(|cx| InputState::new(window, cx).placeholder("搜索结果或工具名称"));
-        let audit_filter = cx.subscribe(&audit_search, |_, _, event, cx| {
+            cx.new(|cx| InputState::new(window, cx).placeholder("搜索结果、操作或参数摘要"));
+        let audit_filter = cx.subscribe(&audit_search, |view, _, event, cx| {
             if matches!(event, InputEvent::Change) {
+                view.audit_view.reset_page();
                 cx.notify();
             }
         });
@@ -199,6 +210,7 @@ impl McpPanel {
             health: None,
             probe: None,
             audit_search,
+            audit_view: audit_table::AuditViewState::default(),
             _audit_filter: audit_filter,
             _file_access_focus: file_access_focus,
             disk_task: None,
@@ -260,9 +272,37 @@ impl McpPanel {
             let confirmation = panel.clone();
             let closing = panel.clone();
             let shown = shown.clone();
+            let header_panel = panel.clone();
             let theme = WorkspaceTheme::read(cx);
             workbench_dialog(dialog, px(560.), theme)
-                .title("MCP")
+                .title(
+                    div()
+                        .w_full()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            div()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .child("MCP 本机服务"),
+                        )
+                        .when(visible, |header| {
+                            header.child(
+                                pointer_button("mcp-close-panel")
+                                    .w(px(24.))
+                                    .h(px(24.))
+                                    .compact()
+                                    .ghost()
+                                    .icon(IconName::X)
+                                    .accessibility_label("关闭 MCP 面板")
+                                    .tooltip("关闭 MCP 面板")
+                                    .on_click(move |_, window, cx| {
+                                        header_panel
+                                            .update(cx, |panel, cx| panel.hide_dialog(window, cx));
+                                    }),
+                            )
+                        }),
+                )
                 .close_button(false)
                 .overlay_closable(true)
                 .on_ok(move |_, _, cx| !confirmation.read(cx).has_local_sudo_draft())
@@ -311,6 +351,47 @@ impl McpPanel {
 
     pub fn has_session_scope(&self) -> bool {
         self.scope.is_some()
+    }
+
+    pub fn availability(&self) -> McpAvailability {
+        match (&self.instance, self.health) {
+            (Some(_), Some(true)) => McpAvailability::Available,
+            (Some(_), None) => McpAvailability::Checking,
+            (Some(_), Some(false)) => McpAvailability::Unavailable,
+            (None, _) if self.pending.is_some() => McpAvailability::Starting,
+            (None, _) => McpAvailability::Unavailable,
+        }
+    }
+
+    pub fn start_auto(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.start(false, window, cx);
+    }
+
+    pub fn stop_for_shutdown(&mut self, cx: &mut Context<Self>) {
+        self.pending = None;
+        self.refresh = None;
+        self.probe = None;
+        self.approvals.clear();
+        self.clear_sudo();
+        self.revoke_file_access(cx);
+        self.request = None;
+        if let Some(scope) = &mut self.scope {
+            scope.selected = false;
+            scope.directory = None;
+            scope.disk = None;
+        }
+        self.disk_task = None;
+        self.health = None;
+        if let Some(instance) = self.instance.take() {
+            if tokio::runtime::Handle::try_current().is_err() {
+                let _ = self.runtime.block_on(async {
+                    let _ = tokio::time::timeout(Duration::from_secs(2), instance.stop()).await;
+                });
+            } else {
+                drop(instance);
+            }
+        }
+        cx.notify();
     }
 
     pub fn editor_scope(&self, client: FileClient) -> Option<crate::editor::McpEditorScope> {
@@ -1254,17 +1335,6 @@ impl Render for McpPanel {
         let theme = WorkspaceTheme::read(cx);
         let running = self.instance.is_some();
         let pending = self.pending.is_some();
-        let query = self
-            .audit_search
-            .read(cx)
-            .value()
-            .trim()
-            .to_ascii_lowercase();
-        let matching = self
-            .recent
-            .iter()
-            .filter(|record| audit_matches(record, &query))
-            .count();
         #[cfg(all(windows, debug_assertions, feature = "mcp-native-acceptance"))]
         let acceptance = self.acceptance_view(cx);
         #[cfg(not(all(windows, debug_assertions, feature = "mcp-native-acceptance")))]
@@ -1285,23 +1355,12 @@ impl Render for McpPanel {
             .when(!self.embedded, |panel| {
                 panel
                     .max_h((window.viewport_size().height - px(120.)).max(px(180.)))
-                    .p_3()
+                    .pr_1()
                     .overflow_y_scroll()
             })
             .bg(theme.panel)
             .text_color(theme.text)
             .text_size(px(13.))
-            .when(!self.embedded, |panel| panel.child(
-                div().flex().items_center().justify_between()
-                    .child(div().font_weight(FontWeight::SEMIBOLD).child("MCP 本机服务"))
-                    .child(
-                        pointer_button("mcp-close-panel")
-                            .small()
-                            .ghost()
-                            .label("关闭 MCP 面板")
-                            .on_click(cx.listener(|panel, _, window, cx| panel.hide_dialog(window, cx)))
-                    ),
-            ))
             // Keep active approval prompts above configuration and audit
             // sections so action buttons remain visible in default-sized windows.
             .children(self.request.as_ref().map(|prompt| {
@@ -1622,83 +1681,6 @@ impl Render for McpPanel {
                             ),
                     )
             }))
-            .child(settings_card(theme).child(
-                div()
-                    .flex()
-                    .items_center()
-                    .flex_wrap()
-                    .gap_2()
-                    .child(settings_heading("本机脱敏审计", IconName::ClipboardList, theme).flex_1())
-                    .child(
-                        pointer_button("mcp-export-audit")
-                            .small()
-                            .outline()
-                            .label("导出审计")
-                            .disabled_with_cursor(pending || self.recent.is_empty())
-                            .on_click(cx.listener(|view, _, window, cx| view.export(window, cx))),
-                    )
-                    .child(
-                        pointer_button("mcp-clear-audit")
-                            .small()
-                            .outline()
-                            .label("清理审计…")
-                            .disabled_with_cursor(
-                                !running
-                                    || pending
-                                    || self.recent.is_empty()
-                                    || self
-                                        .instance
-                                        .as_ref()
-                                        .is_some_and(|service| service.audit_issue().is_some()),
-                            )
-                            .on_click(
-                                cx.listener(|view, _, window, cx| view.clear_audit(window, cx)),
-                            ),
-                    ),
-                )
-                .child(
-                Input::new(&self.audit_search)
-                    .small()
-                    .aria_label("搜索审计"),
-                )
-                .child({
-                let summary =
-                    format!("匹配 {matching} 条，显示最近 30 条。导出和清理包含全部记录。");
-                div()
-                    .id("mcp-audit-summary")
-                    .role(Role::Status)
-                    .aria_label(summary.clone())
-                    .text_color(theme.muted)
-                    .child(summary)
-                })
-                .children(
-                self.recent
-                    .iter()
-                    .filter(|record| audit_matches(record, &query))
-                    .take(30)
-                    .map(|record| {
-                        let outcome_label = record.outcome_label();
-                        let event = match record.operation {
-                            Some(operation) => {
-                                format!("{outcome_label} · {}", operation.label())
-                            }
-                            None => outcome_label.to_owned(),
-                        };
-                        div()
-                            .border_t_1()
-                            .border_color(theme.border)
-                            .py_1()
-                            .child(event)
-                    }),
-                ),
-            )
+            .child(self.render_audit_card(cx))
     }
-}
-
-fn audit_matches(record: &McpAuditRecord, query: &str) -> bool {
-    query.is_empty()
-        || record.outcome_label().contains(query)
-        || record.operation.is_some_and(|operation| {
-            operation.name().contains(query) || operation.label().contains(query)
-        })
 }
