@@ -362,16 +362,19 @@ impl Desktop {
     }
 
     #[cfg(feature = "update")]
-    pub(super) fn idle_for_upgrade(&self, cx: &App) -> bool {
+    pub(super) fn idle_for_upgrade(&self, requesting_window: AnyWindowHandle, cx: &App) -> bool {
         let active = cx.windows();
         let peers = self.windows.borrow();
-        !active.is_empty()
+        active.contains(&requesting_window)
             && active.iter().all(|handle| {
                 peers
                     .iter()
                     .find(|peer| peer.handle == *handle)
                     .and_then(|peer| peer.view.upgrade())
-                    .is_some_and(|view| view.read(cx).idle_for_upgrade(cx))
+                    .is_some_and(|view| {
+                        view.read(cx)
+                            .idle_for_upgrade(*handle == requesting_window, cx)
+                    })
             })
             && self.opening_assets.borrow().is_empty()
     }

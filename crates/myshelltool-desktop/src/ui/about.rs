@@ -16,18 +16,18 @@ impl Desktop {
         let panel = cx.new(|cx| UpdatePanel::new(runtime, installed, isolated, cx));
         let desktop = Rc::downgrade(self);
         let subscription = cx.subscribe(&panel, move |panel, event, cx| {
-            let UpdatePanelEvent::InstallRequested(installer) = event;
+            let UpdatePanelEvent::InstallRequested { installer, window } = event;
             let Some(desktop) = desktop.upgrade() else {
                 return;
             };
             if desktop.upgrading.get()
                 || desktop.profile.is_some()
                 || !crate::installation::is_managed_install()
-                || !desktop.idle_for_upgrade(cx)
+                || !desktop.idle_for_upgrade(*window, cx)
             {
                 panel.update(cx, |panel, cx| {
                     panel.report_install_blocked(
-                        "无法更新。请先断开所有工作区的会话，结束传输并保存编辑修改，再重试。",
+                        "请断开所有工作区的会话，等待传输和同步结束，保存编辑与设置修改。关闭其他窗口的设置页后，再安装更新。",
                         cx,
                     )
                 });

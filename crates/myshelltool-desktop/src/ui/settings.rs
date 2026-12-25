@@ -4,7 +4,7 @@ use gpui_kit::component::Selectable;
 use gpui_kit::component::input::InputState;
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
-    AnyElement, AppContext, Context, Entity, FocusHandle, FontWeight, InteractiveElement,
+    AnyElement, App, AppContext, Context, Entity, FocusHandle, FontWeight, InteractiveElement,
     IntoElement, ParentElement, Pixels, Role, ScrollHandle, Size, StatefulInteractiveElement,
     Styled, Window, div, point, px,
 };
@@ -84,6 +84,25 @@ impl SettingsView {
         self.draft.is_some()
     }
 
+    pub(super) fn allows_upgrade(&self, requested_here: bool, cx: &App) -> bool {
+        if !self.is_open() {
+            return true;
+        }
+        if !requested_here || self.tab != SettingsTab::About {
+            return false;
+        }
+        let Some(baseline) = &self.baseline else {
+            return false;
+        };
+        // The terminal inputs keep their text separately until Save Settings.
+        self.draft.as_ref() == Some(baseline)
+            && self.font.read(cx).value() == baseline.terminal_font.as_deref().unwrap_or_default()
+            && self.size.read(cx).value() == baseline.terminal_font_size.to_string()
+            && self.line_height.read(cx).value()
+                == format_line_height(baseline.terminal_line_height_tenths)
+            && self.scrollback.read(cx).value() == baseline.scrollback_lines.to_string()
+    }
+
     #[cfg(test)]
     pub(super) fn scroll_offset_for_test(&self) -> Pixels {
         self.scroll.offset().y
@@ -126,8 +145,11 @@ impl Workbench {
             input.set_value(draft.terminal_font_size.to_string(), window, cx)
         });
         self.settings.line_height.update(cx, |input, cx| {
-            let tenths = draft.terminal_line_height_tenths;
-            input.set_value(format!("{}.{}", tenths / 10, tenths % 10), window, cx);
+            input.set_value(
+                format_line_height(draft.terminal_line_height_tenths),
+                window,
+                cx,
+            );
         });
         self.settings.scrollback.update(cx, |input, cx| {
             input.set_value(draft.scrollback_lines.to_string(), window, cx)
@@ -497,6 +519,10 @@ impl Workbench {
             )
     }
 }
+fn format_line_height(tenths: u8) -> String {
+    format!("{}.{}", tenths / 10, tenths % 10)
+}
+
 fn parse_line_height(value: &str) -> Result<u8, &'static str> {
     let error = "行间距须为 1.0 到 2.0，最多一位小数。";
     let value = value.trim();

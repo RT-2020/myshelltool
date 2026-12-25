@@ -198,6 +198,55 @@ fn scroll_settings(harness: &mut Harness, page: &str, delta: f32) {
 }
 
 #[test]
+#[cfg(feature = "update")]
+fn upgrade_accepts_the_requesting_about_page_and_preserves_settings_edits() {
+    let profile = Profile::new();
+    let mut harness = Harness::open(&profile);
+    let window = harness.window.into();
+    let can_install =
+        |harness: &Harness| harness.read(|view, cx| view.desktop.idle_for_upgrade(window, cx));
+
+    harness.click("设置");
+    assert!(can_install(&harness));
+    assert!(!harness.read(|view, cx| view.idle_for_upgrade(false, cx)));
+
+    harness.click_button_by_id("外观", "settings-appearance");
+    assert!(!can_install(&harness));
+    let size = harness
+        .window
+        .update(&mut harness.test, |_, window, _| {
+            window
+                .harness_input_center("字号（9–28）")
+                .expect("terminal font size")
+        })
+        .unwrap();
+    VisualTestContext::from_window(harness.window, &harness.test)
+        .simulate_click(size, Modifiers::default());
+    harness.keys("ctrl-a");
+    harness.keys("1 6");
+    harness.click_button_by_id("关于与更新", "settings-about");
+    assert!(!can_install(&harness));
+
+    harness.click_button_by_id("外观", "settings-appearance");
+    harness.click("保存设置");
+    assert!(can_install(&harness));
+    assert_eq!(
+        crate::preferences::load(&profile.path)
+            .unwrap()
+            .terminal_font_size,
+        16
+    );
+    harness.click("设置");
+    assert!(can_install(&harness));
+    harness.click_button_by_id("传输", "settings-transfer");
+    harness.click("传输并发 5");
+    harness.click_button_by_id("关于与更新", "settings-about");
+    assert!(!can_install(&harness));
+    harness.click("关闭设置");
+    assert!(can_install(&harness));
+}
+
+#[test]
 fn settings_tabs_keep_drafts_and_scroll_only_the_current_pane() {
     let profile = Profile::new();
     let mut harness = Harness::open(&profile);

@@ -15,7 +15,10 @@ use crate::update::{
 
 #[derive(Clone)]
 pub enum UpdatePanelEvent {
-    InstallRequested(Arc<StagedInstaller>),
+    InstallRequested {
+        installer: Arc<StagedInstaller>,
+        window: AnyWindowHandle,
+    },
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -234,13 +237,16 @@ impl UpdatePanel {
         );
         self.confirmation = Some(cx.spawn_in(window, async move |panel, cx| {
             let confirmed = matches!(answer.await, Ok(1));
-            let _ = panel.update_in(cx, |panel, _, cx| {
+            let _ = panel.update_in(cx, |panel, window, cx| {
                 panel.confirmation = None;
                 if let Some(installer) =
                     confirmed_installer(confirmed, panel.phase, panel.staged.as_ref(), staged)
                 {
                     panel.install_notice = None;
-                    cx.emit(UpdatePanelEvent::InstallRequested(installer));
+                    cx.emit(UpdatePanelEvent::InstallRequested {
+                        installer,
+                        window: window.window_handle(),
+                    });
                 }
                 cx.notify();
             });

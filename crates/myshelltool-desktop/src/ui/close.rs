@@ -33,7 +33,7 @@ impl Workbench {
                 .any(|session| !session.files.read(cx).can_detach_for_handoff())
     }
 
-    pub(super) fn idle_for_upgrade(&self, cx: &App) -> bool {
+    pub(super) fn idle_for_upgrade(&self, requested_here: bool, cx: &App) -> bool {
         #[cfg(feature = "sync")]
         if self
             .sync_panel
@@ -47,7 +47,7 @@ impl Workbench {
             && !self.editor.read(cx).has_unsaved(cx)
             && !self.asset_editor.is_open()
             && !self.asset_import.is_open()
-            && !self.settings.is_open()
+            && self.settings.allows_upgrade(requested_here, cx)
             && self.handoff.is_none()
             && !self.closing_drafts
             && self.closing_prompt.is_none()
