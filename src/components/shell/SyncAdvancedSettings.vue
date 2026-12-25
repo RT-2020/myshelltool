@@ -16,7 +16,7 @@
  * 子组件复用：SyncAutoSyncControl / SyncSecurityOptionsCard（设置行）、
  * PatConfigCard（账号，flat + hide-header）原样嵌入组卡片，不复制逻辑。
  */
-import { computed, ref } from 'vue';
+import { computed, ref, watch } from 'vue';
 import { storeToRefs } from 'pinia';
 import { ChevronDown, ChevronRight, Settings2, Copy, Check, KeyRound, MonitorSmartphone, Trash2 } from 'lucide-vue-next';
 import { useWorkbenchStore } from '@/stores/workbench';
@@ -47,6 +47,8 @@ const resetNewPassword = ref('');
 const confirmingClear = ref(false);
 /** 已展开的恢复密码明文：只在这个组件内短暂存在，不进 store、不落 localStorage。 */
 const revealed = ref('');
+watch([open, showRestore, gistId], () => { revealed.value = ''; });
+watch(recoveryPasswordSaved, saved => { if (!saved) revealed.value = ''; });
 
 /** 点「查看」才读一次；失败时 composable 已 toast，这里保持空白而不是假装有值。 */
 async function onReveal() {
@@ -73,7 +75,7 @@ async function copyGistId() {
 async function onResetPassword() {
   if (!resetOldPassword.value || resetNewPassword.value.length < 6) return;
   const ok = await store.syncResetMasterPassword(resetOldPassword.value, resetNewPassword.value);
-  if (ok === undefined) return; // store 失败返回 undefined，flashMessage 已通知
+  if (!ok) return;
   resetOldPassword.value = '';
   resetNewPassword.value = '';
   showReset.value = false;
@@ -87,6 +89,10 @@ async function onClearSync() {
 
 <template>
   <section class="adv" :class="{ 'is-open': open }">
+    <details class="recovery-guide">
+      <summary>换机恢复指引</summary>
+      <p class="note">在新电脑登录同一 GitHub 账号，选择「从已有备份恢复」。先从自动查找的列表选择备份，再输入原主密码。找不到时，可在下方「设置与高级」查看备份标识。</p>
+    </details>
     <button
       type="button"
       class="adv-head"
@@ -160,7 +166,7 @@ async function onClearSync() {
             <ChevronRight :size="13" class="chev" />
           </button>
           <div v-if="showRestore" class="expand-body">
-            <p class="note">在新电脑上：登录同一个 GitHub，点「从已有备份恢复」，填下面这两样即可取回全部资产。</p>
+            <p class="note">新电脑会自动查找备份。仅在列表中找不到时才需要手动填写 Gist ID。</p>
             <div class="restore-item">
               <span class="restore-label">Gist ID</span>
               <code class="restore-code">{{ gistId || '（未配置）' }}</code>
@@ -399,4 +405,10 @@ async function onClearSync() {
   word-break: break-all;
 }
 .restore-value { font-size: var(--text-xs); }
+.recovery-guide {
+  padding: var(--space-2) var(--space-3);
+  font-size: var(--text-sm);
+}
+.recovery-guide summary { cursor: pointer; color: var(--accent); }
+.recovery-guide .note { margin-top: var(--space-2); }
 </style>

@@ -357,6 +357,7 @@ pub async fn sync_oauth_poll(state: State<'_, AppState>) -> Result<OAuthPollResu
             &state.secret_store_dir,
             Box::new(crate::dpapi_codec::DpapiCodec),
         );
+        let _guard = state.sync_write_lock.lock().await;
         if let Err(e) = store.save("github-pat", &token) {
             // token 已换到手但落库失败：设备码已被消费，重试无意义 —— 如实报失败。
             log::error!("sync_oauth_poll token 落库失败: {e}");

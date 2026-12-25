@@ -52,6 +52,7 @@ pub use redact::redact_output;
 pub use remote_text::{is_lossy_remote_path, lossy_remote_path_error};
 // v1.3 Gist 同步引擎（载荷结构 + 加解密封装 + 冲突检测，纯逻辑无 HTTP）
 pub mod sync;
+pub mod window_layout;
 
 // v2.8 第四轮按域拆出（lib 根仅保留模块编排与再导出，1084→40 行）：
 // 资产域（ConnectionAsset/存储/校验/分组/原子写盘 write_atomic）

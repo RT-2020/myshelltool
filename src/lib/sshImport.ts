@@ -1,15 +1,5 @@
-/**
- * sshImport — OpenSSH config 导入流程域（v0.20，SSH P0-1）。
- *
- * 后端链路：`import_ssh_config_preview`（core::ssh_config 解析 + 冲突比对）
- * → 本模块组装 ConnectionAssetInput → 复用 assets store 的 saveAsset
- * （与手工建资产完全相同的 ID 生成/校验/凭据链路，不另写第二条保存路径）。
- *
- * store 只挂薄壳（importOpen 状态），重活在本模块——assets.ts 贴近 500 行
- * 硬上限，照 editorFlows/fileTransfers 的「store 持状态、lib 干重活」先例。
- */
+/** 同一份预览支持 OpenSSH 与 CSV。只传递连接元数据，不接收凭据或现有资产 ID。 */
 import type {
-  ConnectionAssetInput,
   SshImportCandidate,
   SshImportPreview
 } from '@/types/domain';
@@ -47,58 +37,16 @@ export function sanitizeProxyJump(proxyJump: string | null | undefined): {
   return { jumpHost: value, warning: null };
 }
 
-/** 候选 → 资产输入。auth_method 取 PrivateKey（有 IdentityFile 时）否则 Password。 */
-export function candidateToAssetInput(
-  candidate: SshImportCandidate,
-  group: string
-): ConnectionAssetInput {
-  const hasKey = Boolean(candidate.identityFile);
+export function metadataRow(candidate: SshImportCandidate, name: string, fallbackGroup: string) {
   const { jumpHost } = sanitizeProxyJump(candidate.proxyJump);
   return {
-    id: '',
-    name: candidate.alias,
+    originalName: candidate.alias,
+    name: name.trim(),
     host: candidate.host,
     port: candidate.port,
     username: candidate.username || '',
-    auth_method: hasKey ? 'PrivateKey' : 'Password',
-    private_key_path: candidate.identityFile || undefined,
-    jump_host: jumpHost,
-    group,
-    tags: []
+    identityFile: candidate.identityFile || null,
+    jumpHost: jumpHost ?? null,
+    group: candidate.group?.trim() || fallbackGroup.trim() || '导入'
   };
-}
-
-/** 导入上下文（assets store 注入 saveAsset + reload，保持本模块 store-agnostic）。 */
-export interface SshImportContext {
-  saveAsset(input: ConnectionAssetInput): Promise<unknown>;
-}
-
-export interface SshImportOutcome {
-  ok: number;
-  failed: { alias: string; error: string }[];
-  /** 非阻断警示（如链式/用户名形态的 ProxyJump 被跳过——资产已导入，字段丢弃） */
-  warnings: string[];
-}
-
-/** 逐条导入（顺序执行：saveAsset 内部有磁盘查重对账，并发会互相看到中间态）。 */
-export async function importCandidates(
-  ctx: SshImportContext,
-  candidates: SshImportCandidate[],
-  group: string
-): Promise<SshImportOutcome> {
-  const outcome: SshImportOutcome = { ok: 0, failed: [], warnings: [] };
-  for (const candidate of candidates) {
-    const { warning } = sanitizeProxyJump(candidate.proxyJump);
-    if (warning) outcome.warnings.push(`${candidate.alias}: ${warning}`);
-    try {
-      await ctx.saveAsset(candidateToAssetInput(candidate, group));
-      outcome.ok += 1;
-    } catch (error) {
-      outcome.failed.push({
-        alias: candidate.alias,
-        error: String(error instanceof Error ? error.message : error)
-      });
-    }
-  }
-  return outcome;
 }

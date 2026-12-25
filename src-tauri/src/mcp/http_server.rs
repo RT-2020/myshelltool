@@ -126,7 +126,14 @@ fn resolve_base_port() -> u16 {
 /// 最多重试 MAX_PORT_RETRIES 次。
 ///
 /// 返回 (listener, 实际绑定的 port)。失败返回最后一个错误。
-async fn bind_with_port_fallback() -> Result<(tokio::net::TcpListener, u16), std::io::Error> {
+async fn bind_with_port_fallback(isolated: bool) -> Result<(tokio::net::TcpListener, u16), std::io::Error> {
+    if isolated {
+        // 仅本机测试实例使用系统动态分配的独占回环端口，忽略日常实例的端口覆盖。
+        let listener = tokio::net::TcpListener::bind((DEFAULT_BIND_HOST, 0)).await?;
+        let port = listener.local_addr()?.port();
+        log::info!("测试实例已绑定独立回环端口 {port}");
+        return Ok((listener, port));
+    }
     let base_port = resolve_base_port();
     let mut last_err = None;
     for offset in 0..=MAX_PORT_RETRIES {
@@ -223,8 +230,9 @@ pub async fn run_http_server(
     data_dir: std::path::PathBuf,
     shutdown_token: CancellationToken,
     auth_token: Arc<RwLock<String>>,
+    isolated: bool,
 ) {
-    let (listener, port) = match bind_with_port_fallback().await {
+    let (listener, port) = match bind_with_port_fallback(isolated).await {
         Ok(v) => v,
         Err(e) => {
             log::error!("MCP HTTP server: failed to bind any port: {e}");

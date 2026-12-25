@@ -23,6 +23,7 @@ mod resource_monitor;
 mod ssh;
 mod sync;
 mod sync_credentials;
+mod startup_window;
 mod sync_oauth;
 // v0.20（SSH P0-1）：OpenSSH config 导入命令层（解析内核在 core::ssh_config）
 mod ssh_config_import;
@@ -36,6 +37,9 @@ use tokio::sync::Mutex as AsyncMutex;
 
 /// 应用级共享状态。
 pub struct AppState {
+    /// 同一进程所有窗口共享。远端请求只持有异步锁，本地快照和恢复提交由短时互斥保护。
+    pub sync_write_lock: AsyncMutex<()>,
+    pub local_write_lock: Mutex<()>,
     pub asset_store_path: PathBuf,
     pub secret_store_dir: PathBuf,
     pub ssh_sessions: Arc<AsyncMutex<ssh::SshSessionManager>>,
@@ -163,6 +167,7 @@ fn session_handoff_take(
 
 #[tauri::command]
 fn list_connection_assets(state: State<'_, AppState>) -> Result<ConnectionAssetList, String> {
+    let _guard = state.local_write_lock.lock().map_err(|_| "本机资产锁不可用")?;
     let store = myshelltool_core::load_connection_asset_store(&state.asset_store_path)?;
     Ok(ConnectionAssetList {
         source: "local asset store",
@@ -176,13 +181,23 @@ fn list_connection_assets(state: State<'_, AppState>) -> Result<ConnectionAssetL
 async fn save_connection_asset(
     state: State<'_, AppState>,
     asset: myshelltool_core::ConnectionAsset,
+    edit: Option<myshelltool_core::asset_edit::AssetEdit>,
 ) -> Result<ConnectionAssetList, String> {
-    let mut store = myshelltool_core::load_connection_asset_store(&state.asset_store_path)?;
+    let _guard = state.local_write_lock.lock().map_err(|_| "本机资产锁不可用")?;
     let asset_id = asset.id.clone();
-    myshelltool_core::upsert_connection_asset(&mut store, asset)?;
-    myshelltool_core::save_connection_asset_store(&state.asset_store_path, &store)?;
+    let store = if let Some(edit) = edit {
+        let secrets = myshelltool_core::SecretStore::new(&state.secret_store_dir, Box::new(dpapi_codec::DpapiCodec));
+        myshelltool_core::asset_edit::save(&state.asset_store_path, &secrets, asset, edit)?
+    } else {
+        // 兼容只提交资产元数据的旧调用。
+        let mut store = myshelltool_core::load_connection_asset_store(&state.asset_store_path)?;
+        myshelltool_core::upsert_connection_asset(&mut store, asset)?;
+        myshelltool_core::save_connection_asset_store(&state.asset_store_path, &store)?;
+        store
+    };
     // v0.20（B3）：主机/凭据字段可能已变——主动失效 MCP 会话池条目
     // （AuthSnapshot 比对是第二道防线，这里让失效即时发生）
+    drop(_guard);
     mcp::session_pool::invalidate_asset(&asset_id).await;
     Ok(ConnectionAssetList {
         source: "local asset store",
@@ -193,11 +208,23 @@ async fn save_connection_asset(
 }
 
 #[tauri::command]
-async fn delete_connection_asset(state: State<'_, AppState>, id: String) -> Result<ConnectionAssetList, String> {
-    let mut store = myshelltool_core::load_connection_asset_store(&state.asset_store_path)?;
-    myshelltool_core::remove_connection_asset(&mut store, &id)?;
-    myshelltool_core::save_connection_asset_store(&state.asset_store_path, &store)?;
+async fn delete_connection_asset(
+    state: State<'_, AppState>,
+    id: String,
+    previous: Option<myshelltool_core::ConnectionAsset>,
+) -> Result<ConnectionAssetList, String> {
+    let _guard = state.local_write_lock.lock().map_err(|_| "本机资产锁不可用")?;
+    let store = if let Some(previous) = previous {
+        let secrets = myshelltool_core::SecretStore::new(&state.secret_store_dir, Box::new(dpapi_codec::DpapiCodec));
+        myshelltool_core::asset_edit::delete(&state.asset_store_path, &secrets, &id, &previous)?
+    } else {
+        let mut store = myshelltool_core::load_connection_asset_store(&state.asset_store_path)?;
+        myshelltool_core::remove_connection_asset(&mut store, &id)?;
+        myshelltool_core::save_connection_asset_store(&state.asset_store_path, &store)?;
+        store
+    };
     // v0.20（B3）：资产删除即失效其 MCP 会话池条目（连接主动断开）
+    drop(_guard);
     mcp::session_pool::invalidate_asset(&id).await;
     Ok(ConnectionAssetList {
         source: "local asset store",
@@ -213,6 +240,7 @@ fn rename_asset_group(
     old_path: String,
     new_path: String,
 ) -> Result<ConnectionAssetList, String> {
+    let _guard = state.local_write_lock.lock().map_err(|_| "本机资产锁不可用")?;
     let mut store = myshelltool_core::load_connection_asset_store(&state.asset_store_path)?;
     myshelltool_core::rename_asset_group(&mut store, &old_path, &new_path)?;
     myshelltool_core::save_connection_asset_store(&state.asset_store_path, &store)?;
@@ -226,6 +254,7 @@ fn rename_asset_group(
 
 #[tauri::command]
 fn dissolve_asset_group(state: State<'_, AppState>, path: String) -> Result<ConnectionAssetList, String> {
+    let _guard = state.local_write_lock.lock().map_err(|_| "本机资产锁不可用")?;
     let mut store = myshelltool_core::load_connection_asset_store(&state.asset_store_path)?;
     myshelltool_core::dissolve_asset_group(&mut store, &path)?;
     myshelltool_core::save_connection_asset_store(&state.asset_store_path, &store)?;
@@ -239,6 +268,7 @@ fn dissolve_asset_group(state: State<'_, AppState>, path: String) -> Result<Conn
 
 #[tauri::command]
 fn create_asset_group(state: State<'_, AppState>, path: String) -> Result<ConnectionAssetList, String> {
+    let _guard = state.local_write_lock.lock().map_err(|_| "本机资产锁不可用")?;
     let mut store = myshelltool_core::load_connection_asset_store(&state.asset_store_path)?;
     myshelltool_core::ensure_asset_group(&mut store, &path)?;
     myshelltool_core::save_connection_asset_store(&state.asset_store_path, &store)?;
@@ -255,6 +285,7 @@ fn reorder_asset_groups(
     state: State<'_, AppState>,
     paths: Vec<String>,
 ) -> Result<ConnectionAssetList, String> {
+    let _guard = state.local_write_lock.lock().map_err(|_| "本机资产锁不可用")?;
     let mut store = myshelltool_core::load_connection_asset_store(&state.asset_store_path)?;
     myshelltool_core::reorder_asset_groups(&mut store, &paths)?;
     myshelltool_core::save_connection_asset_store(&state.asset_store_path, &store)?;
@@ -267,11 +298,13 @@ fn reorder_asset_groups(
 }
 
 #[tauri::command]
-fn save_credential(
+async fn save_credential(
     state: State<'_, AppState>,
     id: String,
     secret: String,
 ) -> Result<myshelltool_core::CredentialStatus, String> {
+    let _binding = if id == "github-pat" { Some(state.sync_write_lock.lock().await) } else { None };
+    let _guard = state.local_write_lock.lock().map_err(|_| "本机凭据锁不可用")?;
     let store = myshelltool_core::SecretStore::new(&state.secret_store_dir, Box::new(dpapi_codec::DpapiCodec));
     store.save(&id, &secret)?;
     store.get_status(&id)
@@ -287,7 +320,9 @@ fn get_credential_status(
 }
 
 #[tauri::command]
-fn delete_credential(state: State<'_, AppState>, id: String) -> Result<bool, String> {
+async fn delete_credential(state: State<'_, AppState>, id: String) -> Result<bool, String> {
+    let _binding = if id == "github-pat" { Some(state.sync_write_lock.lock().await) } else { None };
+    let _guard = state.local_write_lock.lock().map_err(|_| "本机凭据锁不可用")?;
     let store = myshelltool_core::SecretStore::new(&state.secret_store_dir, Box::new(dpapi_codec::DpapiCodec));
     store.delete(&id)
 }
@@ -343,8 +378,30 @@ fn get_diagnostic_info(state: State<'_, AppState>) -> DiagnosticInfo {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    let mut context = tauri::generate_context!();
+    // 显式测试实例在创建 WebView 之前分配独立标识。Tauri 按此标识解析 Roaming 与 Local 数据目录。
+    let args: Vec<_> = std::env::args_os().skip(1).collect();
+    let isolated = args.iter().any(|a| a.to_string_lossy().starts_with("--test-profile"));
+    if isolated {
+        let Some(profile) = args.get(1).and_then(|a| a.to_str()).filter(|p|
+            args.len() == 2 && args[0] == "--test-profile" && (1..=40).contains(&p.len())
+                && p.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        ) else {
+            eprintln!("测试配置名须为 1 到 40 位英数字或连字符");
+            return;
+        };
+        if std::env::var_os("WEBVIEW2_USER_DATA_FOLDER").is_some() {
+            eprintln!("检测到外部 WebView2 数据目录，无法保证隔离");
+            return;
+        }
+        let config = context.config_mut();
+        config.identifier.push_str(&format!(".test.{}", profile.to_ascii_lowercase()));
+        for window in &mut config.app.windows {
+            window.title = format!("[测试 {profile}] {}", window.title);
+        }
+    }
     tauri::Builder::default()
-        .setup(|app| {
+        .setup(move |app| {
             let app_data_dir = app.path().app_data_dir()?;
             let log_path = app_data_dir.join("logs").join("myshelltool.log");
             let logger = file_logger::FileLogger::new(&log_path).expect("failed to create log file");
@@ -367,7 +424,7 @@ pub fn run() {
             // v2：MCP 数据目录与拦截等级配置。data_dir 统一从 mcp_data_dir(&app_data_dir)
             // 取（环境变量优先），让 endpoint / mcp-config.json / mcp-execution-log.json
             // 与 mcp_status 命令读到的目录一致。配置 load 失败（损坏/不存在）→ 默认 Minimal。
-            let mcp_dir = mcp_data_dir(&app_data_dir);
+            let mcp_dir = if isolated { app_data_dir.clone() } else { mcp_data_dir(&app_data_dir) };
             let mcp_config: Arc<tokio::sync::RwLock<mcp::config::McpConfig>> = Arc::new(
                 tokio::sync::RwLock::new(mcp::config::load_mcp_config(
                     &mcp::config::mcp_config_path(&mcp_dir),
@@ -387,6 +444,8 @@ pub fn run() {
                         .unwrap_or_else(mcp::http_server::generate_token),
                 ));
             app.manage(AppState {
+                sync_write_lock: AsyncMutex::new(()),
+                local_write_lock: Mutex::new(()),
                 asset_store_path: app_data_dir.join("connection-assets.json"),
                 secret_store_dir: app_data_dir.join("credentials"),
                 ssh_sessions: ssh_mgr.clone(),
@@ -428,10 +487,10 @@ pub fn run() {
                 mcp_dir,
                 mcp_shutdown,
                 mcp_auth_token,
+                isolated,
             ));
             if let Some(window) = app.get_webview_window("main") {
-                let _ = window.show();
-                let _ = window.set_focus();
+                startup_window::show_when_ready(window);
             }
             Ok(())
         })
@@ -463,8 +522,9 @@ pub fn run() {
             list_connection_assets,
             // v0.20（N3）：自助诊断（issue 模板引导粘贴）
             get_diagnostic_info,
-            // v0.20（SSH P0-1）：OpenSSH config 导入预览（导入执行复用 save_connection_asset）
+            // OpenSSH / CSV 预览与整批元数据导入
             ssh_config_import::import_ssh_config_preview,
+            ssh_config_import::import_connection_metadata,
             save_connection_asset,
             delete_connection_asset,
             rename_asset_group,
@@ -555,7 +615,7 @@ pub fn run() {
             // 网关运行状态（状态文件 + 心跳新鲜度，跨进程只读）
             gateway_cmd::gateway_status
         ])
-        .run(tauri::generate_context!())
+        .run(context)
         .expect("failed to run myshelltool");
 }
 

@@ -28,6 +28,7 @@ const { syncLoading, githubPatConfigured } = storeToRefs(store);
 const { generate } = useSyncRecoveryPassword();
 const { copy } = useClipboard();
 
+const pendingRestore = ref<{ token: string; assets: number; groups: number } | null>(null);
 const password = ref('');
 const passwordConfirm = ref('');
 const gistId = ref('');
@@ -47,6 +48,8 @@ const canSubmit = computed(() => {
   }
   return password.value.length >= 6 && !mismatch.value;
 });
+
+watch([password, gistId, restoring], () => { pendingRestore.value = null; });
 
 function toggleRestoring() {
   restoring.value = !restoring.value;
@@ -93,8 +96,13 @@ async function copyGenerated() {
 }
 
 async function onSubmit() {
-  if (!canSubmit.value) return;
-  const result = await store.syncSetup(password.value, restoring.value ? gistId.value.trim() : '');
+  if (!canSubmit.value || syncLoading.value) return;
+  const result = await store.syncSetup(password.value, restoring.value ? gistId.value.trim() : '', pendingRestore.value?.token);
+  pendingRestore.value = null;
+  if (result?.kind === 'ConfirmRestore') {
+    pendingRestore.value = result;
+    return;
+  }
   if (!result) return; // 失败：store 已 announce/flash
   password.value = '';
   passwordConfirm.value = '';
@@ -126,7 +134,7 @@ async function onSubmit() {
       <span class="field-label">
         {{ restoring ? '原主密码' : '主密码' }} <em v-if="!restoring" class="req">至少 6 位</em>
       </span>
-      <AppInput v-model="password" type="password" placeholder="主密码" @keyup.enter="onSubmit" />
+      <AppInput v-model="password" type="password" placeholder="主密码" @keyup.enter="!pendingRestore && onSubmit()" />
     </label>
 
     <template v-if="!restoring">
@@ -155,9 +163,13 @@ async function onSubmit() {
       </div>
     </template>
 
+    <p v-if="pendingRestore" role="alert" class="error-inline">
+      恢复将替换本机 {{ pendingRestore.assets }} 个连接、{{ pendingRestore.groups }} 个分组及关联凭据。请先确认无需保留本机改动。
+    </p>
     <div class="actions">
-      <AppButton variant="primary" size="sm" :disabled="!canSubmit || syncLoading" data-sync-setup @click="onSubmit">
-        {{ restoring ? '从云端恢复' : '创建备份' }}
+      <AppButton v-if="pendingRestore" size="sm" :disabled="syncLoading" @click="pendingRestore = null">取消覆盖</AppButton>
+      <AppButton :variant="pendingRestore ? 'danger' : 'primary'" size="sm" :disabled="!canSubmit || syncLoading" data-sync-setup @click="onSubmit">
+        {{ pendingRestore ? '确认覆盖本机并恢复' : restoring ? '从云端恢复' : '创建备份' }}
       </AppButton>
       <button type="button" class="link-btn" @click="toggleRestoring">
         <ArrowLeft v-if="restoring" :size="12" />{{ restoring ? '改为创建新备份' : '从已有备份恢复' }}

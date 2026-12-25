@@ -40,6 +40,7 @@ export interface CredentialSubmitInput {
 }
 
 export interface ModalSubmitStore {
+  connectSelected(): Promise<unknown>;
   saveAsset(input: ConnectionAssetInput, credential: CredentialSubmitInput | { password: string; clearPassphrase: boolean }): Promise<unknown>;
   deleteAsset(id: string): Promise<unknown>;
   renameGroup(oldPath: string, newPath: string): Promise<unknown>;
@@ -128,8 +129,8 @@ export async function dispatchModalSubmit(ctx: ModalSubmitContext, type: ModalSt
         return;
       }
       ctx.assetFormError.value = '';
-      await run(() =>
-        store.saveAsset(
+      await run(async () => {
+        await store.saveAsset(
           // 表单态（port/auth_method 可能被输入控件回传 string）按 saveAsset 入参契约断言透传，与迁移前运行时行为一致
           {
             ...ctx.editingAsset,
@@ -150,8 +151,9 @@ export async function dispatchModalSubmit(ctx: ModalSubmitContext, type: ModalSt
             clearPassphrase: ctx.editingCredential.clearPassphrase,
             clearPrivateKey: ctx.editingCredential.clearPrivateKey
           }
-        )
-      );
+        );
+        if (modal.payload?.quickConnect) await store.connectSelected();
+      });
       return;
     case 'confirmDelete':
       // confirmDelete 弹窗打开时必有 asset（payload 契约），断言仅类型层收窄

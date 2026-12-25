@@ -455,6 +455,12 @@
 }
 
 .sb-quick svg { color: var(--app-muted); }
+.sb-quick:focus-within { box-shadow: var(--focus-ring); }
+.sb-quick-error {
+  color: var(--danger);
+  font-size: var(--text-xs);
+  margin: var(--space-1) 0 0;
+}
 .sb-quick-input {
   flex: 1;
   min-width: 0;

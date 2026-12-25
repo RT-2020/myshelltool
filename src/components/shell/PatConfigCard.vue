@@ -42,12 +42,15 @@ const confirmDeleteToken = ref(false);
 
 function onConfirmDeleteToken() {
   confirmDeleteToken.value = false;
-  store.deleteToken();
+  void store.deleteToken().then(() => store.syncCheckRemoteUpdates({ announce: false }));
 }
 
 function saveToken() {
   store.saveToken(tokenInput.value).then(saved => {
-    if (saved) tokenInput.value = '';
+    if (saved) {
+      tokenInput.value = '';
+      void store.syncCheckRemoteUpdates({ announce: false });
+    }
   });
 }
 

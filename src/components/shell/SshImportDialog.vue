@@ -1,17 +1,6 @@
 <script setup lang="ts">
-/**
- * SshImportDialog — OpenSSH config 导入（v0.20，SSH P0-1）。
- *
- * 定位：替换 FinalShell 的第一公里——用户手里几十台的 ~/.ssh/config 一键入库。
- * 流程：打开即预览（默认 ~/.ssh/config）→ 冲突标记（同 host:port:username 已
- * 存在，默认不勾选）→ 勾选 + 选目标分组 → 逐条复用 saveAsset（与手工建资产
- * 同链路）→ 汇报结果。
- *
- * 挂载形态：App.vue 根级 overlay（AppModal），不走 GlobalModals/modal 系统
- * ——GlobalModals 贴 500 行硬上限（RATCHET），新弹窗不往里塞；入口在侧栏
- * 资产右键菜单（useSidebarContextMenu）。
- */
-import { computed, onMounted, ref } from 'vue';
+/** App 根级独立向导。文件选择、预览和逐项改名状态由此组件持有。 */
+import { computed, ref, watch } from 'vue';
 import { storeToRefs } from 'pinia';
 import { FolderOpen, RefreshCw } from 'lucide-vue-next';
 import { useAssetsStore } from '@/stores/assets';
@@ -19,7 +8,7 @@ import { useWorkbenchStore } from '@/stores/workbench';
 import { invokeBackend } from '@/services/backend';
 import { errorMessage } from '@/lib/errorMessage';
 import {
-  importCandidates,
+  metadataRow, sanitizeProxyJump,
   previewSshConfig
 } from '@/lib/sshImport';
 import type { SshImportPreview } from '@/types/domain';
@@ -36,41 +25,80 @@ const loading = ref(false);
 const importing = ref(false);
 const errorText = ref('');
 const selected = ref<Set<number>>(new Set());
+const names = ref<string[]>([]);
+const source = ref<string>();
+let generation = 0;
+// 每次编辑只统计一次。未勾选的行不锁定名称，取消勾选后同名项可以重新选择。
+const existingNames = computed(() => new Set(assets.value.map(a => a.name.trim().toLowerCase())));
+const selectedNames = computed(() => {
+  const counts = new Map<string, number>();
+  for (const index of selected.value) {
+    const name = names.value[index]?.trim().toLowerCase();
+    if (name) counts.set(name, (counts.get(name) ?? 0) + 1);
+  }
+  return counts;
+});
+
+function invalid(i: number) {
+  const item = preview.value?.candidates[i];
+  const name = names.value[i]?.trim().toLowerCase();
+  if (!item || !name) return '请输入名称';
+  if ((item.conflictReason || item.conflictExistingId) && name === item.alias.trim().toLowerCase()) return '改名后可新增';
+  if (existingNames.value.has(name)) return '名称已存在';
+  if ((selectedNames.value.get(name) ?? 0) > (selected.value.has(i) ? 1 : 0)) return '批次内重名';
+  return '';
+}
+const hasInvalid = computed(() => [...selected.value].some(i => invalid(i)));
 
 async function runPreview(path?: string) {
+  const request = ++generation;
+  source.value = path;
+  selected.value = new Set();
+  names.value = [];
   loading.value = true;
   errorText.value = '';
   preview.value = null;
   try {
     const result = await previewSshConfig(path);
+    if (request !== generation) return;
     preview.value = result;
+    names.value = result.candidates.map(item => item.alias);
     // 默认勾选：无冲突项全选（多数用户一次全导入）
     selected.value = new Set(
       result.candidates
-        .map((c, idx) => (c.conflictExistingId ? -1 : idx))
+        .map((c, idx) => (c.conflictExistingId || c.conflictReason ? -1 : idx))
         .filter(i => i >= 0)
     );
   } catch (error) {
-    errorText.value = errorMessage(error);
+    if (request === generation) errorText.value = errorMessage(error);
   } finally {
-    loading.value = false;
+    if (request === generation) loading.value = false;
   }
 }
 
 async function onPickFile() {
+  const request = ++generation;
+  try {
+    await pickFile(request);
+  } catch (error) {
+    if (request === generation) errorText.value = errorMessage(error);
+  }
+}
+
+async function pickFile(request: number) {
   // config 文件常无扩展名：过滤器给「所有文件」+ 常见命名
   const picked = await invokeBackend<string | null>('plugin:dialog|open', {
     options: {
-      title: '选择 OpenSSH config 文件',
+      title: '选择 OpenSSH config 或 UTF-8 CSV 文件',
       multiple: false,
       directory: false,
       filters: [
-        { name: 'SSH config', extensions: ['config', 'conf'] },
+        { name: '连接配置', extensions: ['config', 'conf', 'csv'] },
         { name: '所有文件', extensions: ['*'] }
       ]
     }
   });
-  if (picked) await runPreview(picked);
+  if (picked && request === generation) await runPreview(picked);
 }
 
 function toggle(idx: number) {
@@ -91,78 +119,65 @@ const groupOptions = computed(() => {
 });
 
 async function onImport() {
-  if (!preview.value || selected.value.size === 0 || importing.value) return;
+  const list = preview.value?.candidates;
+  if (!list || !selected.value.size || importing.value || hasInvalid.value) return;
   importing.value = true;
+  errorText.value = '';
   try {
-    const picks = [...selected.value].map(i => preview.value!.candidates[i]);
-    const outcome = await importCandidates(
-      { saveAsset: input => assetsStore.saveAsset(input) },
-      picks,
-      importGroup.value
+    const rows = list.flatMap((item, i) =>
+      selected.value.has(i) ? [metadataRow(item, names.value[i], importGroup.value)] : []
     );
-    if (outcome.failed.length === 0) {
-      if (outcome.warnings.length > 0) {
-        store.announce(
-          `已导入 ${outcome.ok} 台主机（${outcome.warnings.length} 条警示——${outcome.warnings[0]}${outcome.warnings.length > 1 ? ' 等' : ''}）`,
-          { level: 'warn' }
-        );
-      } else {
-        store.announce(`已导入 ${outcome.ok} 台主机`, { level: 'success' });
-      }
-      assetsStore.closeImportDialog();
-    } else {
-      store.announce(
-        `导入完成：成功 ${outcome.ok} 台，失败 ${outcome.failed.length} 台（${outcome.failed[0].alias}: ${outcome.failed[0].error}）`,
-        { level: 'error' }
-      );
-      // 失败不清空对话框：用户可重试或换文件
-    }
+    await assetsStore.importMetadata(rows);
+    store.announce('已新增 ' + rows.length + ' 个连接', { level: 'success' });
+    assetsStore.closeImportDialog();
   } catch (error) {
-    store.announce('导入失败：' + errorMessage(error), { level: 'error' });
+    errorText.value = errorMessage(error);
   } finally {
     importing.value = false;
   }
 }
 
-onMounted(() => {
-  if (preview.value === null && !loading.value) void runPreview();
-});
+watch(() => assetsStore.importDialogOpen, open => {
+  if (open) void runPreview();
+  else { generation++; preview.value = null; names.value = []; selected.value.clear(); }
+}, { immediate: true });
 </script>
 
 <template>
   <AppModal
     :open="assetsStore.importDialogOpen"
-    title="从 OpenSSH config 导入"
+    title="导入 OpenSSH config 或 CSV"
     width="640px"
-    @close="assetsStore.closeImportDialog()"
+    @close="!importing && assetsStore.closeImportDialog()"
   >
     <div class="import-stack">
       <p class="muted intro">
-        解析 <code>~/.ssh/config</code>（或指定文件）的 Host 块生成候选资产；
-        IdentityFile 映射为私钥路径认证，ProxyJump 保留待跳板功能启用。
+        默认读取 <code>~/.ssh/config</code>。CSV 使用 UTF-8，可含 BOM。必填 host、username，可选 name、port、group。
+        分组列为空时使用下方分组。仅导入元数据，忽略其他列，不导入密码或密钥内容。
       </p>
 
       <div class="toolbar-row">
-        <AppButton variant="ghost" size="sm" :loading="loading" @click="runPreview()">
+        <AppButton variant="ghost" size="sm" :loading="loading" :disabled="importing" @click="runPreview(source)">
           <RefreshCw v-if="!loading" :size="12" />重新解析
         </AppButton>
-        <AppButton variant="ghost" size="sm" @click="onPickFile">
+        <AppButton variant="ghost" size="sm" :disabled="loading || importing" @click="onPickFile">
           <FolderOpen :size="12" />选择文件…
         </AppButton>
         <span v-if="preview" class="muted num source-path" :title="preview.sourcePath">{{ preview.sourcePath }}</span>
       </div>
 
-      <p v-if="errorText" class="error-text">{{ errorText }}</p>
+      <p v-for="(warning,i) in preview?.warnings" :key="i" class="error-text">{{ warning }}</p>
+      <p v-if="errorText" class="error-text" role="alert">{{ errorText }}</p>
       <p v-else-if="loading" class="muted">正在解析…</p>
       <p v-else-if="preview && preview.candidates.length === 0" class="muted">
-        未解析到可导入的 Host 块。
+        未找到有效的连接记录。
       </p>
 
       <template v-if="preview && preview.candidates.length > 0">
         <div class="list-head">
           <span class="muted">共 {{ preview.candidates.length }} 台 · 已选 {{ selected.size }} 台（冲突项默认跳过）</span>
           <label class="setting-field group-field">
-            <span class="muted field-label">导入到分组</span>
+            <span class="muted field-label">默认分组</span>
             <AppCombobox
               :model-value="importGroup"
               :options="groupOptions"
@@ -175,32 +190,38 @@ onMounted(() => {
         <ul class="cand-list">
           <li
             v-for="(c, idx) in preview.candidates"
-            :key="c.alias + idx"
-            :class="{ 'is-conflict': c.conflictExistingId, 'is-checked': selected.has(idx) }"
+            :key="idx"
+            :class="{ 'is-conflict': c.conflictReason || c.conflictExistingId, 'is-checked': selected.has(idx) }"
           >
-            <label class="cand-row">
+            <div class="cand-row">
               <input
                 type="checkbox"
+                :aria-label="'选择 ' + c.alias"
+                :disabled="importing || (!selected.has(idx) && !!invalid(idx))"
                 :checked="selected.has(idx)"
                 @change="toggle(idx)"
               />
-              <span class="cand-name" :title="c.alias">{{ c.alias }}</span>
+              <input v-model="names[idx]" class="cand-name" :disabled="importing" :aria-label="'连接名称 ' + (idx + 1)" />
               <span class="cand-host num">{{ c.host }}:{{ c.port }}</span>
               <span class="cand-user muted">{{ c.username || '(本机用户名)' }}</span>
               <span class="cand-auth muted">{{ c.identityFile ? '私钥' : '密码' }}</span>
               <span v-if="c.proxyJump" class="muted" :title="`ProxyJump: ${c.proxyJump}`">跳板</span>
-              <span v-if="c.conflictExistingId" class="conflict-badge" :title="`与现有资产「${c.conflictExistingName}」同主机`">已存在</span>
-            </label>
+              <span class="cand-user muted">{{ c.group || importGroup }}</span>
+            </div>
+            <p v-if="c.conflictReason || invalid(idx)" class="row-note">
+              {{ c.conflictReason }} {{ invalid(idx) || '已改名，勾选后另存为新连接' }}
+            </p>
+            <p v-if="sanitizeProxyJump(c.proxyJump).warning" class="row-note">{{ sanitizeProxyJump(c.proxyJump).warning }}</p>
           </li>
         </ul>
       </template>
     </div>
 
     <template #footer>
-      <AppButton variant="ghost" @click="assetsStore.closeImportDialog()">取消</AppButton>
+      <AppButton variant="ghost" :disabled="importing" @click="assetsStore.closeImportDialog()">取消</AppButton>
       <AppButton
         variant="primary"
-        :disabled="selected.size === 0 || importing || loading"
+        :disabled="selected.size === 0 || importing || loading || hasInvalid"
         :loading="importing"
         @click="onImport"
       >
@@ -246,6 +267,7 @@ onMounted(() => {
 }
 
 .list-head {
+  flex-wrap: wrap;
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -271,16 +293,21 @@ onMounted(() => {
 }
 .cand-list li + li { border-top: 1px solid var(--app-border-soft); }
 .cand-row {
+  flex-wrap: wrap;
   display: flex;
   align-items: center;
   gap: var(--space-2);
-  padding: 4px var(--space-2);
-  cursor: pointer;
+  padding: var(--space-1) var(--space-2);
 }
 .cand-row:hover { background: var(--app-hover); }
 .is-checked { background: var(--app-panel-2); }
 .cand-name {
-  flex: 0 0 30%;
+  flex: 1 1 30%;
+  font: inherit;
+  padding: var(--space-1);
+  background: var(--app-control);
+  border: 1px solid var(--app-border);
+  border-radius: var(--radius-sm);
   min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -288,16 +315,14 @@ onMounted(() => {
   font-weight: 600;
   color: var(--app-strong);
 }
-.cand-host { flex: 0 0 auto; font-size: var(--text-xs); }
-.cand-user, .cand-auth { flex: 0 0 auto; font-size: var(--text-xs); }
-.conflict-badge {
-  flex-shrink: 0;
-  margin-left: auto;
-  font-size: var(--text-xs);
-  padding: 1px 6px;
-  border-radius: var(--radius-pill);
-  background: var(--app-hover);
+.cand-host { min-width: 0; overflow-wrap: anywhere; flex: 1 1 auto; font-size: var(--text-xs); }
+.cand-user, .cand-auth { min-width: 0; overflow-wrap: anywhere; font-size: var(--text-xs); }
+.row-note {
+  margin: 0;
+  padding: var(--space-1) var(--space-2);
   color: var(--warn);
+  font-size: var(--text-xs);
+  overflow-wrap: anywhere;
 }
-.is-conflict .cand-name { color: var(--app-muted); }
+.cand-name:focus-visible { outline: none; box-shadow: var(--focus-ring); }
 </style>

@@ -65,7 +65,7 @@ export function applyTerminalFontSizeAll() {
     try {
       session.term.options.fontSize = ac().terminalFontSize.value;
       if (session.term.rows > 0) session.term.refresh(0, session.term.rows - 1);
-      session.fit.fit();
+      if (session.termDiv.clientWidth && session.termDiv.clientHeight) session.fit.fit();
     } catch { /* 字号已写入 options，fit 失败只影响当前帧测量 */ }
   }
 }
@@ -95,7 +95,7 @@ export function applyTerminalLineHeightAll() {
     try {
       session.term.options.lineHeight = ac().terminalLineHeight.value;
       if (session.term.rows > 0) session.term.refresh(0, session.term.rows - 1);
-      session.fit.fit();
+      if (session.termDiv.clientWidth && session.termDiv.clientHeight) session.fit.fit();
     } catch { /* 字号已写入 options，fit 失败只影响当前帧测量 */ }
   }
 }

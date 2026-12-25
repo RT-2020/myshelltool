@@ -211,6 +211,12 @@ export const useSessionsStore = defineStore('sessions', () => {
     // 统一清理：取消自动重连定时器 + 标记手动关闭，防止 closed 事件/重连回调竞态
     session.autoReconnect?.cancel();
     session.manualDisconnect = true;
+    session.resizeObserver?.disconnect();
+    session.resizeObserver = null;
+    if (session.unlisten) {
+      void session.unlisten().catch(() => null);
+      session.unlisten = null;
+    }
     try { session.searchResultsDisposable?.dispose(); } catch (_) { /* noop */ }
     try { session.search?.clearDecorations(); } catch (_) { /* noop */ }
     const idx = sessions.value.indexOf(session);
@@ -231,18 +237,11 @@ export const useSessionsStore = defineStore('sessions', () => {
   async function disconnectSession(sessionId: string) {
     const session = sessions.value.find(item => item.sessionId === sessionId);
     if (!session) return;
-    // 用户主动断开：先标记 manualDisconnect，后端 closed 事件到达时不再触发自动重连
-    session.manualDisconnect = true;
-    session.autoReconnect?.cancel();
-    await invokeBackend('ssh_disconnect', { sessionId }).catch(() => null);
-    if (typeof session.unlisten === 'function') session.unlisten().catch(() => null);
-    if (session.resizeObserver) session.resizeObserver.disconnect();
-    try { session.searchResultsDisposable?.dispose(); } catch (_) { /* noop */ }
-    try { session.term.dispose(); } catch { /* 已 dispose 的 xterm 重复 dispose 抛错，销毁流程继续 */ }
-    session.termDiv?.remove();
-    sessions.value = sessions.value.filter(item => item.sessionId !== sessionId);
-    activeSessionId.value = sessions.value.at(-1)?.sessionId || null;
-    showOnlyActiveTerminal();
+    // 先同步移除。还在握手的会话由 attachSessionStream 收到响应时关闭真实连接。
+    removeSessionEntry(session);
+    if (!sessionId.startsWith('pending-')) {
+      await invokeBackend('ssh_disconnect', { sessionId }).catch(() => null);
+    }
     // 通知文件面板清空该资产的目录（不再停留已关闭资产的旧列表）
     try {
       workbenchBridge?.onSessionClosed?.(session.asset?.id);
@@ -273,7 +272,8 @@ export const useSessionsStore = defineStore('sessions', () => {
   async function reconnectSession(sessionId: string) {
     const session = sessions.value.find(item => item.sessionId === sessionId);
     if (!session) return;
-    session.autoReconnect?.cancel();
+    if (session.status === 'connecting' || session.manualDisconnect) return;
+    session.autoReconnect?.reset();
     session.manualDisconnect = false; // 重连是主动行为，不算用户断开
     const ok = await attachSessionStream(session);
     if (ok) session.reconnectAttempt = 0;
@@ -304,36 +304,23 @@ export const useSessionsStore = defineStore('sessions', () => {
       wb().modal = { type: 'assetEditor', asset };
       return;
     }
-    if (asset.auth_method === 'PrivateKey' && !asset.private_key_path) {
-      announce('该连接未配置私钥路径：请编辑连接');
+    if (asset.auth_method === 'PrivateKey' && !asset.private_key_credential_id?.trim() && !asset.private_key_path?.trim()) {
+      announce('该连接未配置托管私钥或文件路径，请编辑连接');
       wb().modal = { type: 'assetEditor', asset };
       return;
     }
-    await ensureHostKeyListeners();
-    wb().setTab('terminal');
-    announce('正在连接：' + asset.name);
     connectingAssetIds.add(asset.id);
     try {
+      await ensureHostKeyListeners();
+      wb().setTab('terminal');
+      announce('正在连接：' + asset.name);
       await ensureTerminalModules();
+      if (!hasTerminalContainer()) throw new Error('终端容器尚未就绪');
+      const session = await createTerminalForAsset(asset);
+      session.term.writeln('\x1b[36mmyshelltool SSH\x1b[0m - connecting to ' + asset.host + '...\r\n');
+      if (await attachSessionStream(session)) session.autoReconnect?.markConnected();
     } catch (error) {
-      announce('终端模块加载失败：' + errorMessage(error));
-      connectingAssetIds.delete(asset.id);
-      return;
-    }
-    if (!hasTerminalContainer()) {
-      connectingAssetIds.delete(asset.id);
-      throw new Error('terminal container is not mounted');
-    }
-
-    const session = await createTerminalForAsset(asset);
-    session.term.writeln('\x1b[36mmyshelltool SSH\x1b[0m - connecting to ' + asset.host + '...\r\n');
-
-    try {
-      const ok = await attachSessionStream(session);
-      if (!ok) return; // 失败已置 status='error' + connectError，错误卡片展示
-      // v2.6：首次连接成功同样启动稳定窗口——建连后立刻被关的服务器不该被当成
-      // 「稳定连接」（否则用户看到一次成功提示后立刻又断，重连计数也不准）。
-      session.autoReconnect?.markConnected();
+      announce('终端初始化失败：' + errorMessage(error), { level: 'error' });
     } finally {
       connectingAssetIds.delete(asset.id);
     }
@@ -344,11 +331,7 @@ export const useSessionsStore = defineStore('sessions', () => {
   async function cancelConnect(sessionId: string) {
     const session = sessions.value.find(item => item.sessionId === sessionId);
     if (!session || session.status !== 'connecting') return;
-    session.manualDisconnect = true;
-    session.autoReconnect?.cancel();
-    const realId = String(session.sessionId).startsWith('pending-') ? null : session.sessionId;
-    if (realId) await invokeBackend('ssh_disconnect', { sessionId: realId }).catch(() => null);
-    removeSessionEntry(session);
+    await disconnectSession(sessionId);
     announce('已取消连接', { level: 'info' });
   }
 
@@ -391,6 +374,7 @@ export const useSessionsStore = defineStore('sessions', () => {
     hostKeyPrompt,
     keyboardPrompt,
     setModal: modal => { wb().modal = modal; },
+    modalType: () => wb().modal.type,
     selectedAsset: () => wb().selectedAsset,
     announce
   });

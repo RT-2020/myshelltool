@@ -312,7 +312,7 @@ pub fn session_key_for_payload(
     Ok((key, salt))
 }
 
-/// Tauri 客户端按修订号判定同步决策。原生客户端用 SyncState::relation 核对内容。
+/// 冲突检测：根据本地状态 + 远端载荷判定同步决策。
 ///
 /// - `local_has_changes`：本地资产自上次同步后是否改过（调用方判断，如比较 mtime/hash）
 /// - `remote`：远端拉到的载荷（None = 远端为空/不存在）
@@ -328,9 +328,11 @@ pub fn decide(local_has_changes: bool, remote: Option<&SyncPayload>, state: &Syn
             }
         }
         Some(remote_payload) => {
-            let remote_changed = match state.local_rev {
-                None => true, // 本地从没同步过，远端有数据 = 远端是新的
-                Some(local_rev) => remote_payload.remote_rev > local_rev,
+            let remote_changed = match state.relation(remote_payload) {
+                RemoteRelation::Diverged | RemoteRelation::Rewound => return SyncDecision::Conflict,
+                RemoteRelation::Unknown if state.local_rev.is_some() => return SyncDecision::Conflict,
+                RemoteRelation::Unknown | RemoteRelation::Newer => true,
+                RemoteRelation::Equal => false,
             };
             match (local_has_changes, remote_changed) {
                 (false, false) => SyncDecision::NoChange,
@@ -416,11 +418,12 @@ mod tests {
     #[test]
     fn decide_push_local_when_only_local_changed() {
         // 本地改了，远端 rev == 本地记录（远端没变）
+        let remote = pack_vault(&sample_vault(), TEST_PW, 5).expect("pack_vault"); // rev=5 == 5
         let state = SyncState {
             local_rev: Some(5),
+            last_synced_payload_hash: Some(remote.content_hash()),
             ..Default::default()
         };
-        let remote = pack_vault(&sample_vault(), TEST_PW, 5).expect("pack_vault"); // rev=5 == 5
         let decision = decide(true, Some(&remote), &state);
         assert_eq!(decision, SyncDecision::PushLocal);
     }
@@ -439,11 +442,12 @@ mod tests {
 
     #[test]
     fn decide_no_change_when_neither_changed() {
+        let remote = pack_vault(&sample_vault(), TEST_PW, 5).expect("pack_vault");
         let state = SyncState {
             local_rev: Some(5),
+            last_synced_payload_hash: Some(remote.content_hash()),
             ..Default::default()
         };
-        let remote = pack_vault(&sample_vault(), TEST_PW, 5).expect("pack_vault");
         let decision = decide(false, Some(&remote), &state);
         assert_eq!(decision, SyncDecision::NoChange);
     }
@@ -461,17 +465,20 @@ mod tests {
     fn same_rev_replacement_rollback_and_legacy_require_review() {
         let mut payload = pack_vault(&sample_vault(), TEST_PW, 5).unwrap();
         let mut state: SyncState = serde_json::from_str(r#"{"local_rev":5}"#).unwrap();
-        assert_eq!(state.relation(&payload), RemoteRelation::Unknown);
         assert!(state.check_write_base(&payload, "a").is_err());
+        assert_eq!(decide(false, Some(&payload), &state), SyncDecision::Conflict);
         state.record(&payload, "a".into(), "local".into(), "now".into());
         assert!(state.check_write_base(&payload, "a").is_ok());
         assert!(state.check_write_base(&payload, "b").is_err());
         payload = pack_vault(&sample_vault(), TEST_PW, 5).unwrap();
         assert_eq!(state.relation(&payload), RemoteRelation::Diverged);
         assert!(state.check_write_base(&payload, "a").is_err());
+        for dirty in [true, false] {
+            assert_eq!(decide(dirty, Some(&payload), &state), SyncDecision::Conflict);
+        }
         payload.remote_rev = 4;
         assert_eq!(state.relation(&payload), RemoteRelation::Rewound);
-        assert!(state.check_write_base(&payload, "a").is_err());
+        assert_eq!(decide(false, Some(&payload), &state), SyncDecision::Conflict);
         payload.remote_rev = 6;
         assert_eq!(state.relation(&payload), RemoteRelation::Newer);
         assert!(state.check_write_base(&payload, "a").is_err());

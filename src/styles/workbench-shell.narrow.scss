@@ -5,7 +5,7 @@
 //   窄档   1024–1279    本文件降档（标题栏/状态栏收紧）
 //   紧凑档 860–1023     本文件 + 自动折右栏（composable）
 //   极限档 <860         本文件 + 折右栏 + 侧栏收 44px rail（composable）
-// 窗口最小尺寸契约：800×600（tauri.conf.json minWidth/minHeight）。
+// 小工作区可低于常规 800×600，最小尺寸由 startup_window 约束。
 //
 // 级联约束：本文件必须经 main.scss 在 workbench-shell.scss 之后加载——
 // 降档规则与原规则同优先级，靠后加载取胜（勿改成 !important）。
@@ -22,4 +22,17 @@
 
   // 状态栏消息随视口收紧，给右侧传输/同步/MCP 徽标让位（原固定 480px）
   .statusbar .sb-item.status-text { max-width: min(480px, 40vw); }
+}
+
+@media (max-width: 799.5px) {
+  .titlebar {
+    grid-template-columns: auto minmax(0, 1fr) auto;
+    gap: var(--space-2);
+    padding-inline: var(--space-2);
+  }
+  .tb-center { width: 100%; min-width: 0; }
+  .tb-search { max-width: 100%; min-width: 0; }
+  .tb-search kbd, .tb-name { display: none; }
+  .tb-right { gap: var(--space-1); }
+  .statusbar .sb-item.status-text { min-width: 0; overflow: hidden; }
 }

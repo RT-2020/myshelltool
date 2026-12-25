@@ -178,6 +178,7 @@ function closeModal() {
 // ctx 在 setup 组装一次：成员是 refs/reactive 对象，取值始终最新。
 const submitCtx: ModalSubmitContext = {
   store: {
+    connectSelected: () => store.connectSelected(),
     saveAsset: (input, credential) => store.saveAsset(input as never, credential as never),
     deleteAsset: id => store.deleteAsset(id),
     renameGroup: (a, b) => store.renameGroup(a, b),
@@ -297,6 +298,9 @@ useModalDismiss(
         >×</button>
       </div>
       <div class="modal-body" id="modalBody" data-modal-body>
+        <p v-if="view.type === 'assetEditor' && view.payload?.quickConnect" class="muted" data-quick-save>
+          确认后会保存连接资产并连接。{{ store.syncAutoSyncEnabled ? '本机已开启自动同步，保存后会推送到云端。' : '取消不会保存。' }}
+        </p>
         <!-- assetEditor（表单体抽到 AssetEditorContent；校验/保存在 submitModal） -->
         <AssetEditorContent
           v-if="view.type === 'assetEditor'"
@@ -519,7 +523,7 @@ useModalDismiss(
         <button v-else-if="view.type === 'mcpPanel' || view.type === 'settings' || view.type === 'gatewayWizard'" class="btn primary" id="modalPrimary" :disabled="submitting" @click="submitModal">关闭</button>
         <button v-else-if="isKnownViewType" class="btn primary" :class="{ 'is-loading': submitting }" id="modalPrimary" :disabled="submitting" @click="submitModal">
           <span class="btn-spinner-wrap" aria-hidden="true"><span class="btn-spinner"></span></span>
-          <span class="btn-label">确认</span>
+          <span class="btn-label">{{ view.type === 'assetEditor' && view.payload?.quickConnect ? '保存并连接' : '确认' }}</span>
         </button>
         <button v-else class="btn primary" id="modalPrimary" @click="closeModal">关闭</button>
       </div>

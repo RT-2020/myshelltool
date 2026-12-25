@@ -35,9 +35,9 @@
         "minHeight": 600,
         "decorations": false,
         "resizable": true,
-        "center": true,
-        "visible": true,
-        "focus": true
+        "center": false,
+        "visible": false,
+        "focus": false
       }
     ]
   },

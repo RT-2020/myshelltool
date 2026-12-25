@@ -2,12 +2,15 @@
 //! 从 ssh.rs 按域拆出（architecture-log Target 1），零逻辑变更。
 
 use super::*;
+use tokio_util::sync::CancellationToken;
 
 pub struct SshClient {
     app: AppHandle,
     host_port: String,
     known_hosts_path: PathBuf,
     pending: PendingDecisions,
+    attempt_id: Option<String>,
+    handshake_cancelled: CancellationToken,
 }
 
 #[async_trait]
@@ -50,6 +53,9 @@ impl client::Handler for SshClient {
             info!("check_server_key: {} not in known_hosts, prompting user", self.host_port);
         }
 
+        if self.handshake_cancelled.is_cancelled() {
+            return Ok(false);
+        }
         let request_id = uuid::Uuid::new_v4().to_string();
         let (tx, rx) = oneshot::channel();
         {
@@ -64,6 +70,7 @@ impl client::Handler for SshClient {
         let is_changed = known.contains_key(&self.host_port);
         let event = HostKeyVerifyEvent {
             request_id: request_id.clone(),
+            attempt_id: self.attempt_id.clone(),
             host_port: self.host_port.clone(),
             key_type: key_type.clone(),
             fingerprint,
@@ -74,28 +81,19 @@ impl client::Handler for SshClient {
                 "check_server_key: {} emit ssh-host-key-verify failed: {}",
                 self.host_port, e
             );
+            self.pending.lock().await.remove(&request_id);
             return Ok(false);
         }
 
-        let accepted = match tokio::time::timeout(std::time::Duration::from_secs(60), rx).await {
-            Ok(Ok(v)) => v,
-            Ok(Err(_)) => {
-                warn!(
-                    "check_server_key: {} oneshot channel closed (frontend dropped)",
-                    self.host_port
-                );
-                return Ok(false);
-            }
-            Err(_) => {
-                warn!(
-                    "check_server_key: {} timeout (60s) waiting for user response",
-                    self.host_port
-                );
-                let mut map = self.pending.lock().await;
-                map.remove(&request_id);
-                return Ok(false);
-            }
+        let accepted = tokio::select! {
+            biased;
+            _ = self.handshake_cancelled.cancelled() => false,
+            response = tokio::time::timeout(std::time::Duration::from_secs(60), rx) => {
+                matches!(response, Ok(Ok(true)))
+            },
         };
+        self.pending.lock().await.remove(&request_id);
+        let accepted = accepted && !self.handshake_cancelled.is_cancelled();
 
         if accepted {
             info!("check_server_key: {} user accepted, saving to known_hosts", self.host_port);
@@ -118,6 +116,7 @@ impl client::Handler for SshClient {
 #[derive(Debug, Clone, Serialize)]
 struct HostKeyVerifyEvent {
     request_id: String,
+    attempt_id: Option<String>,
     host_port: String,
     key_type: String,
     fingerprint: String,
@@ -206,6 +205,7 @@ pub fn expand_home_path(path: &str) -> Result<String, String> {
 #[tauri::command]
 pub async fn ssh_connect(
     state: State<'_, AppState>,
+    attempt_id: Option<String>,
     host: String,
     port: u16,
     username: String,
@@ -237,6 +237,7 @@ pub async fn ssh_connect(
         jump_host,
         connect_timeout_secs,
         keepalive_interval_secs,
+        attempt_id,
     )
     .await
     {
@@ -481,6 +482,7 @@ async fn connect_authenticated(
     connect_timeout_secs: Option<u32>,
     // v0.20（SSH P1）：keepalive 间隔秒（None = 默认 30）。
     keepalive_interval_secs: Option<u32>,
+    attempt_id: Option<String>,
 ) -> Result<client::Handle<SshClient>, String> {
     let config = build_client_config_with(keepalive_interval_secs);
 
@@ -496,11 +498,16 @@ async fn connect_authenticated(
     };
 
     let known_hosts_for_jump = known_hosts_path.clone();
+    // russh 在独立任务内等待主机密钥确认。建连失败时也要结束这个等待。
+    let cancellation = CancellationToken::new();
+    let cancel_on_failure = cancellation.clone().drop_guard();
     let handler = SshClient {
         app: app.clone(),
         host_port: format!("{host}:{port}"),
         known_hosts_path,
         pending,
+        attempt_id,
+        handshake_cancelled: cancellation,
     };
     // v0.20（SSH P0-2）：带跳板时目标握手跑在跳板的 direct-tcpip 流上（同 headless 路径）
     let mut handle = match jump_host.as_deref().map(str::trim).filter(|j| !j.is_empty()) {
@@ -531,6 +538,7 @@ async fn connect_authenticated(
         }
     };
 
+    cancel_on_failure.disarm();
     info!("SSH TCP connected to {host}:{port}");
 
     let resolved_password: Option<String> = if auth_method.as_deref() == Some("PrivateKey") {
@@ -627,22 +635,13 @@ async fn connect_authenticated(
         // 优先从 SecretStore 读取托管在本地安全保管箱中的私钥内容
         let key_str = if let Some(ref cred_id) = private_key_credential_id {
             let store = myshelltool_core::SecretStore::new(&secret_store_dir, Box::new(crate::dpapi_codec::DpapiCodec));
-            match store.read(cred_id) {
-                Ok(Some(content)) if !content.trim().is_empty() => content,
-                _ => {
-                    let key_path = private_key_path.as_deref().unwrap_or("~/.ssh/id_ed25519");
-                    let expanded = expand_home_path(key_path)?;
-                    let key_data = std::fs::read(&expanded)
-                        .map_err(|e| format!("Failed to read key file '{}': {e}", expanded))?;
-                    String::from_utf8_lossy(&key_data).to_string()
-                }
-            }
+            store.read(cred_id)
+                .map_err(|_| "托管私钥读取失败，请检查本机凭据")?
+                .filter(|key| !key.trim().is_empty())
+                .ok_or("托管私钥不存在，请重新导入")?
         } else {
-            let key_path = private_key_path.as_deref().unwrap_or("~/.ssh/id_ed25519");
-            let expanded = expand_home_path(key_path)?;
-            let key_data = std::fs::read(&expanded)
-                .map_err(|e| format!("Failed to read key file '{}': {e}", expanded))?;
-            String::from_utf8_lossy(&key_data).to_string()
+            let path = private_key_path.as_deref().filter(|p| !p.trim().is_empty()).ok_or("未配置私钥路径")?;
+            std::fs::read_to_string(expand_home_path(path)?).map_err(|_| "无法读取所选私钥文件")?
         };
 
         let key_pair = russh::keys::decode_secret_key(&key_str, resolved_passphrase.as_deref())

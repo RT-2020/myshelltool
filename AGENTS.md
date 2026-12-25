@@ -13,7 +13,6 @@
 >   | 增改 IPC 命令/事件、数据模型、持久化格式 | [`docs/IPC契约与数据模型.md`](./docs/IPC契约与数据模型.md) |
 >   | 改某模块前查历史坑与回归防线 | [`docs/已知边界与修复史.md`](./docs/已知边界与修复史.md) |
 >   | 工程质量反模式完整实证 | [`docs/llm-engineering-guidelines.md`](./docs/llm-engineering-guidelines.md) |
->   | 文件大小基线 / 架构漂移记忆 | [`docs/architecture-log.md`](./docs/architecture-log.md) |
 >   | 界面设计方案 / 改样式或新增界面时的方向、token 用法与拍板事项 | [`docs/设计/README.md`](./docs/设计/README.md) |
 > - **工具派生文件只引用本文件、不复制内容**：`.github/copilot-instructions.md` 如此；Cursor / Copilot 原生读 AGENTS.md，无需 `.cursor/rules` 式镜像目录（已删除）。**Claude Code 亦直接读本文件，故禁止新增 `CLAUDE.md`**——官方默认 `Project instructions = claude-md-or-agents-md`，仓库里存在 `CLAUDE.md` 时**只读它、不读 AGENTS.md**（原 `CLAUDE.md` 已按此删除，勿重建；Claude 专属红线见 §10）。
 >
@@ -27,7 +26,7 @@
 
 ## 质量红线（硬约束，违反必须整改）
 
-> 完整说明与本项目反模式实证见 [`docs/llm-engineering-guidelines.md`](./docs/llm-engineering-guidelines.md)。历史架构演进记录见 [`docs/architecture-log.md`](./docs/architecture-log.md)；已取消机械行数门禁，按职责内聚度自行评估拆分。
+> 完整说明与本项目反模式实证见 [`docs/llm-engineering-guidelines.md`](./docs/llm-engineering-guidelines.md)；已取消机械行数门禁，按职责内聚度自行评估拆分。
 
 **禁止事项**：
 - ❌ 重复造轮子，也禁止错误合并：写新逻辑/样式/正则前必须先搜（grep/Grep/Explore），但复用按全局判据 4 判定——契约一致**且**变更驱动一致才算等价，「长得像」不算，不得为通过检索强行合并；项目高频复用点：`ui/index.ts`、`workbench.ts` re-export、`backend.ts` normalize*。
@@ -79,7 +78,7 @@ myshelltool/
 ├── crates/myshelltool-core/ # 共享核心库（无 Tauri 依赖，可独立 cargo test）：资产/凭据持久化、加密、
 │                            #   危险命令分类、脱敏、proc 解析、shell 分段
 ├── crates/myshelltool-desktop/ # 原生 Windows 客户端（GPUI Kit），独立 Cargo 构建、打包和测试
-├── tests/                   # Playwright UI 测试五套
+├── tests/                   # Playwright UI 测试六套
 ├── scripts/                 # fact-guards 事实门禁 / bump-version / gen-changelog
 └── docs/                    # 按需参考层（见顶部指针表；子目录 访谈/ 规格/ 计划/ 为访谈规划类技能的产物落点，
 │                            #   文档类目录与新增文档一律中文命名——工具链固定目录 src/ tests/ 等除外）
@@ -134,7 +133,7 @@ npm run tauri:build  # 完整桌面安装包（Windows NSIS），beforeBuildComm
 
 # —— 测试 ——
 npm run test:core    # Rust core 单元测试：cargo test --manifest-path crates/myshelltool-core/Cargo.toml
-npm run test:ui      # UI 五套：smoke / host-key / file-loading / **ipc-flows** / **editor**（后两类 mock
+npm run test:ui      # UI 六套：smoke / host-key / file-loading / **ipc-flows** / **editor** / **stability**（后三类 mock
                      #   window.__TAURI__ 驱动真实 store 流；editor 覆盖 打开→保存参数→校验拦截→冲突→关 tab；需先 npm run dev）
 
 # —— 静态检查（各自单跑）——
@@ -146,6 +145,8 @@ npm run type-check   # vue-tsc --build，strict 全量；build 亦含此步
 # —— 后端单独验证 ——
 cd src-tauri && cargo build       # 验证 Rust 编译
 cd src-tauri && cargo check       # 更快的类型检查
+# Windows 隔离回归，在 src-tauri 下执行。默认跳过需要另行授权的真实 Gist 写入。
+cargo test --locked --test sync_commands --test sync_transport --test import_metadata
 ```
 
 **改完代码必须跑的验证（开发闭环）**：
@@ -184,11 +185,13 @@ cd src-tauri && cargo check       # 更快的类型检查
 
 - **上传/下载均可取消**（`transfer_cancels` 共用旗标通道）：`sftp_upload_cancel` / `sftp_download_cancel`；取消态是 cancelled 不是 error（后端前缀 `[download:cancelled]`）。
 - **上传是服务端流式**：`sftp_upload_from_file` 直读本机路径，字节不经 IPC；入口全为路径型（本地面板 / 原生对话框 / OS 拖入）。**拖入窗口任意区域都会触发上传**（含终端区）。
-- **自适应布局**：≥800×600 全宽自适应、无整体缩放；断点 <1280 / <1024 / <860。**改断点或折叠机制前必读** `useAdaptiveLayout.ts` 与 `usePanelResize.applyCssVars` 注释（折叠必须走 store action，断点值在 `narrow.scss` 与 composable 两处保持一致）。
+- **自适应布局**：默认最小 800×600，首次显示前由 `startup_window.rs` 按目标工作区约束外框与最小尺寸，无整体缩放；断点 <1280 / <1024 / <860。**改断点或折叠机制前必读** `useAdaptiveLayout.ts` 与 `usePanelResize.applyCssVars` 注释（折叠必须走 store action，断点值在 `narrow.scss` 与 composable 两处保持一致）。
 - **冲突三选 + 目录整传 + 并发传输**：确认队列 `lib/fileOverwrite.ts`；目录递归**前端编排** `lib/dirTransfer.ts`（深度 ≤16、文件 ≤2000）；同目标互斥 `lib/transferConcurrency.ts`（并发 1~5，默认 3）。`sftp_stat`/`fs_local_stat` 三态契约 `Ok(null)`=明确不存在、`Err`=无法确认，**新 mock 必须配 spec**否则误弹冲突窗挂死。
 - **远程转发走专用连接**：每条 remote 隧道一条独立 SSH 连接；host key 必须已被 GUI 信任（known_hosts 精确匹配，后台不弹窗）；凭据必须已存库（`private_key_credential_id` 托管私钥形态不支持）；`tunnel-traffic-*`/`tunnel-error-*` 前端无监听（存量缺口）。
 - **ProxyJump 链式（上限 4 跳）**：链由资产 `jump_host` 嵌套表达；每跳用自己的 `connect_timeout_secs`；**中间任一跳断则下游全断**；不支持 `user@host`/IPv6 字面量/逗号链；握手无超时为延续边界。详见 docs「ProxyJump」节。
 - **MCP 端口与 token**：release 恒 41235 / debug 默认 41500（`MYSHELLTOOL_MCP_PORT` 可覆盖）；入口有 token 鉴权（`core::mcp_auth`）；**token 跨重启复用**，只有手动「重置 token」才需在 MCP 面板重新复制配置。dev 与正式版共享 `app_data_dir`。
+- **隔离测试**。仅使用 `--test-profile <独立名称>` 运行测试实例，分别核对应用数据、WebView2 目录及系统分配的回环端口。测试模式忽略日常 MCP 目录和端口覆盖。真实 Gist 测试须先明确授权并核对归属。
+- **同步写入**。已有备份用内置 Git 按修订提交，禁止回退到无条件 PATCH。恢复预检、回滚和内容指纹见 `core::sync`。
 - **MCP 会话复用**（GUI → 池 → 新建三层）：`tools.rs::exec_on_asset` 优先复用 GUI 同主机会话（`sessionSource=gui`），否则走 `mcp/session_pool.rs`。
 - **MCP transport 会话跨重启恢复**：`FileSessionStore`（`mcp-sessions.json`，最近 16 条）挂在 `StreamableHttpServerConfig.session_store`，rmcp 自动 restore。**升级 rmcp 3.x 前必读** docs 同节的适配要点清单。
 - **CSP 已启用**：`script-src 'self'`（**禁 eval**，新依赖用 `new Function` 会被静默拦截）；`connect-src` 必须含 `ipc:` 与 `http://ipc.localhost`（**缺则 invoke 全挂**）。**CSP 只在 Tauri shell 生效，浏览器 dev 页复现不了**；新增外联资源须同步登记，无消费面的授权不写。
@@ -198,7 +201,7 @@ cd src-tauri && cargo check       # 更快的类型检查
 - **网关模式**：同一 exe 经 `--gateway` 在 Tauri 之前分流（**改启动链前必读 `gateway_cli.rs`**）。挂载数据泵与 `bind_addr_matches` 在 `tunnel.rs` 与 `gateway mount.rs` **两处各自维护**（改判据两边同步）；relay 必须 `--network host`；**DPAPI 账号一致性**（导入与服务须同一 Windows 用户）。方案见 [`docs/计划/网关模式-实施计划.md`](./docs/计划/网关模式-实施计划.md)、部署见 [`docs/网关模式部署指南.md`](./docs/网关模式部署指南.md)。
 - **资产 id 消歧只改 `id`**、不动 `credential_id` 引用（凭据共用面未消除，暂不做）。
 - **`sanitize_credential_id` 是删除式清洗**、不同 id 可碰撞（改规则需迁移既有凭据文件）。
-- **Windows 工具链坑**：`cargo build` 偶被 windres 阻断 → `cargo check` 兜底；src-tauri 测试二进制缺 Tauri runtime DLL → 用 `cargo check --tests` 验编译，**安全判据测试必须放 core 真跑**。
+- **Windows 工具链坑**：`cargo build` 偶被 windres 阻断 → `cargo check` 兜底。GNU 下独立集成测试通过 `build.rs` 链接 Common Controls v6 清单，可按 §5 运行。其他测试二进制缺 Tauri runtime DLL 时用 `cargo check --tests` 验编译，**安全判据测试必须放 core 真跑**。
 - **改前端后必须先 `npm run build` 再编译 Rust**（`frontendDist` 在 Rust build script 阶段打进二进制）；调试期用 `npm run tauri:dev`。
 
 ## 10. Git / 提交

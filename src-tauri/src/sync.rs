@@ -14,7 +14,7 @@
 
 use std::path::PathBuf;
 
-use myshelltool_core::sync::{self, SyncDecision, SyncPayload, SyncState};
+use myshelltool_core::sync::{self, RemoteRelation, SyncDecision, SyncPayload, SyncState};
 use serde::{Deserialize, Serialize};
 use tauri::State;
 
@@ -36,10 +36,11 @@ fn sync_state_path(state: &AppState) -> Result<PathBuf, String> {
 
 fn load_sync_state(state: &AppState) -> Result<SyncState, String> {
     let path = sync_state_path(state)?;
-    if !path.exists() {
-        return Ok(SyncState::default());
-    }
-    let json = std::fs::read_to_string(&path).map_err(|e| format!("读 sync-state.json: {e}"))?;
+    let json = match std::fs::read_to_string(&path) {
+        Ok(json) => json,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(SyncState::default()),
+        Err(_) => return Err("无法读取本机同步配置，已保留原文件".into()),
+    };
     if json.trim().is_empty() {
         // v2.6：**存在但为空 = 损坏**，不再当「首次运行」静默清零。旧实现把 0 字节
         // 文件折叠成默认值，于是 gist_id / last_synced_at / auto_sync_enabled 全部
@@ -73,8 +74,6 @@ fn read_github_pat(state: &AppState) -> Result<String, String> {
         .ok_or_else(|| "未配置 GitHub PAT（请先在设置中配置）".to_string())
 }
 
-/// 会话密钥 credential id（v1.6 自动同步）。
-
 // ─── Tauri 命令 ───
 
 #[derive(Debug, Clone, Serialize)]
@@ -104,6 +103,7 @@ pub struct SyncStatusResult {
 
 #[tauri::command]
 pub async fn sync_status(state: State<'_, AppState>) -> Result<SyncStatusResult, String> {
+    let _guard = local_guard(&state)?;
     let sync_state = load_sync_state(&state)?;
     let pat_configured = {
         let store = myshelltool_core::SecretStore::new(
@@ -112,15 +112,7 @@ pub async fn sync_status(state: State<'_, AppState>) -> Result<SyncStatusResult,
         );
         store.get_status("github-pat")?.exists
     };
-    let gist_id_masked = sync_state.gist_id.as_ref().map(|id| {
-        // 按字符切片（同 mask_gist_id）：字节切片遇多字节 id 会 panic
-        if id.chars().count() <= 6 {
-            id.clone()
-        } else {
-            let tail: String = id.chars().skip(id.chars().count() - 6).collect();
-            format!("...{tail}")
-        }
-    });
+    let gist_id_masked = sync_state.gist_id.as_deref().map(mask_gist_id);
     Ok(SyncStatusResult {
         configured: sync_state.gist_id.is_some(),
         last_synced_at: sync_state.last_synced_at.clone(),
@@ -142,6 +134,7 @@ pub async fn sync_set_credentials_enabled(
     state: State<'_, AppState>,
     enabled: bool,
 ) -> Result<bool, String> {
+    let _write = state.sync_write_lock.lock().await;
     let mut sync_state = load_sync_state(&state)?;
     sync_state.sync_credentials = enabled;
     save_sync_state(&state, &sync_state)?;
@@ -154,64 +147,74 @@ pub async fn sync_set_credentials_enabled(
 pub enum SyncSetupResult {
     /// 首次设置成功（创建了新 Gist 并推送）。
     Created { gist_id_masked: String },
+    ConfirmRestore {
+        token: String,
+        assets: usize,
+        groups: usize,
+    },
     /// 拉取到已有 Gist 数据（用户填了 gist_id），返回解密后的资产 JSON 供前端确认导入。
     PulledRemote { assets_json: String },
     /// 已存在同步配置，无需重复 setup。
     AlreadyConfigured { gist_id_masked: String },
 }
 
-/// 首次设置同步：验证主密码 + PAT，创建/拉取 Gist。
-///
-/// - `gist_id` 为空：创建新 Gist，推送当前本地资产（加密）。
-/// - `gist_id` 非空：拉取已有 Gist，解密返回资产（换机器场景）。
-///
-/// **成功后顺手记住本机密钥**（DPAPI，`remember_session_key`）：主密码只在这一次（或换机时）
-/// 输入，此后 push/pull 与自动同步都免密 —— 「登录一次就能用」的关键。
-
-#[derive(Debug, Clone, Serialize)]
+/// 保留旧字段供旧前端读取。新前端依赖明确状态，不能把 has_updates=false 当作一致。
+#[derive(Debug, Serialize)]
 pub struct RemoteUpdateStatus {
-    /// 远端是否比本地记录的 rev 更新。
+    pub status: &'static str,
     pub has_updates: bool,
-    /// 本地记录的 rev（上次同步时的远端 rev）。
     pub local_rev: Option<u64>,
-    /// 远端当前 rev。
     pub remote_rev: Option<u64>,
+    pub revision: Option<String>,
+    pub gist_id: Option<String>,
 }
 
-/// v1.6 启动时探测远端是否有更新（轻量：只读远端 rev，不解密内容）。
-///
-/// 用会话密钥？—— **不需要**。探测只比较 remote_rev vs local_rev，
-/// 不涉及加解密（remote_rev 是明文元数据）。所以无需会话密钥也能探测。
-/// 失败（网络/PAT 错误）返回 has_updates=false，不阻塞启动。
 #[tauri::command]
-pub async fn sync_check_remote_updates(state: State<'_, AppState>) -> Result<RemoteUpdateStatus, String> {
-    let sync_state = load_sync_state(&state)?;
-    let gist_id = match sync_state.gist_id.clone() {
-        Some(id) => id,
-        None => return Ok(RemoteUpdateStatus { has_updates: false, local_rev: None, remote_rev: None }),
+pub async fn sync_check_remote_updates(
+    state: State<'_, AppState>,
+) -> Result<RemoteUpdateStatus, String> {
+    let saved = load_sync_state(&state)?;
+    let mut check = RemoteUpdateStatus {
+        status: "unconfigured",
+        has_updates: false,
+        local_rev: saved.local_rev,
+        remote_rev: None,
+        revision: None,
+        gist_id: saved.gist_id.clone(),
     };
-    let pat = read_github_pat(&state)?;
-
-    let remote_raw = gist_get(&pat, &gist_id).await?;
-    let remote_rev = match remote_raw {
-        Some((content, _)) => {
-            let payload: SyncPayload = serde_json::from_str(&content)
-                .map_err(|e| format!("Gist 内容非合法载荷: {e}"))?;
-            Some(payload.remote_rev)
+    let Some(id) = saved.gist_id.as_deref() else {
+        return Ok(check);
+    };
+    let pat = match read_github_pat(&state) {
+        Ok(value) => value,
+        Err(_) => {
+            check.status = "unauthorized";
+            return Ok(check);
         }
-        None => None, // Gist 被删
     };
-
-    let has_updates = match (sync_state.local_rev, remote_rev) {
-        (Some(local), Some(remote)) => remote > local,
-        _ => false,
+    check.status = match read_backup(&pat, id).await {
+        Err(ReadError::Missing) => "missing",
+        Err(ReadError::Invalid) => "invalid",
+        Err(ReadError::Unauthorized) => "unauthorized",
+        Err(ReadError::Unavailable) => "unavailable",
+        Ok(remote) => {
+            check.remote_rev = Some(remote.payload.remote_rev);
+            check.revision = Some(remote.revision.clone());
+            match saved.relation(&remote.payload) {
+                RemoteRelation::Newer => "newer",
+                RemoteRelation::Diverged => "diverged",
+                RemoteRelation::Rewound => "rewound",
+                RemoteRelation::Equal
+                    if saved.last_synced_revision.as_ref() == Some(&remote.revision) =>
+                {
+                    "equal"
+                }
+                RemoteRelation::Unknown | RemoteRelation::Equal => "unverified",
+            }
+        }
     };
-
-    Ok(RemoteUpdateStatus {
-        has_updates,
-        local_rev: sync_state.local_rev,
-        remote_rev,
-    })
+    check.has_updates = matches!(check.status, "newer" | "diverged");
+    Ok(check)
 }
 
 /// 列出当前 GitHub 账号下的备份候选（换机恢复免填 Gist ID）。
@@ -219,7 +222,9 @@ pub async fn sync_check_remote_updates(state: State<'_, AppState>) -> Result<Rem
 /// 纯元数据发现：按文件名标记过滤（见 gist_list），不读 Gist 内容、不触碰加密
 /// 载荷。PAT 未配置 → Err 引导先登录；401（token 失效）由 gist_list 给出重登指引。
 #[tauri::command]
-pub async fn sync_discover_gists(state: State<'_, AppState>) -> Result<Vec<DiscoveredGist>, String> {
+pub async fn sync_discover_gists(
+    state: State<'_, AppState>,
+) -> Result<Vec<DiscoveredGist>, String> {
     let pat = read_github_pat(&state)?;
     gist_list(&pat).await
 }
@@ -227,44 +232,39 @@ pub async fn sync_discover_gists(state: State<'_, AppState>) -> Result<Vec<Disco
 // ─── 辅助 ───
 
 fn mask_gist_id(id: &str) -> String {
-    if id.len() <= 6 {
-        id.to_string()
-    } else {
-        format!("...{}", &id[id.len() - 6..])
-    }
+    let tail = id
+        .chars()
+        .skip(id.chars().count().saturating_sub(6))
+        .collect::<String>();
+    format!("...{tail}")
 }
 
-/// 粗略判定本地资产是否在上次同步后变更过：比较文件 mtime vs last_synced_at。
-///
-/// **已知局限**（列为 follow-up，根治需改用 content hash 比较）：
-/// - 秒级粒度：同一秒内"保存→立即 pull"可能漏报（mtime 截到秒）
-/// - 钟差：last_synced_at 已统一记本地完成时刻（与 mtime 同钟域），不存在
-///   跨钟比较；但系统时钟被 NTP 回拨时仍可能短暂误判
-/// - rsync -p / 备份还原保留旧 mtime 会漏报
-///
-/// **保守原则**：任何不确定（从没同步/时间解析失败/mtime 读失败）都返回 true
-///（视为有变更），避免 pull 静默覆盖本地未保存的修改。
-fn has_local_changes_since_last_sync(state: &AppState, sync_state: &SyncState) -> bool {
-    let last_synced = match &sync_state.last_synced_at {
-        Some(t) => t,
-        None => return true, // 从没同步过，视为有变更
-    };
-    let last_synced_time = match chrono::DateTime::parse_from_rfc3339(last_synced) {
-        Ok(t) => t.with_timezone(&chrono::Utc),
-        Err(_) => return true, // 时间解析失败，保守视为有变更
-    };
-    // mtime 读失败 → 保守判有变更（u64::MAX > 任何 sync_secs）。
-    // 原版 unwrap_or(0) 会永远判"无变更"导致 pull 静默覆盖，是 masking fallback。
-    let file_mtime = std::fs::metadata(&state.asset_store_path)
-        .ok()
-        .and_then(|m| m.modified().ok())
-        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-        .map(|d| d.as_secs())
-        .unwrap_or(u64::MAX);
-    let sync_secs = last_synced_time.timestamp().max(0) as u64;
-    file_mtime > sync_secs
+fn local_guard(state: &AppState) -> Result<std::sync::MutexGuard<'_, ()>, String> {
+    state
+        .local_write_lock
+        .lock()
+        .map_err(|_| "本机资产锁不可用".into())
 }
 
+fn secret_store(state: &AppState) -> myshelltool_core::SecretStore {
+    myshelltool_core::SecretStore::new(
+        &state.secret_store_dir,
+        Box::new(crate::dpapi_codec::DpapiCodec),
+    )
+}
+
+fn local_snapshot(
+    state: &AppState,
+) -> Result<(myshelltool_core::ConnectionAssetStore, String), String> {
+    let assets = serde_json::from_str(&read_local_assets(state)?)
+        .map_err(|_| "无法解析本机资产，已停止同步")?;
+    let hash = sync::local_fingerprint(&assets, &secret_store(state))?;
+    Ok((assets, hash))
+}
+
+fn has_local_changes_since_last_sync(state: &AppState, saved: &SyncState) -> bool {
+    !matches!(local_snapshot(state), Ok((_, hash)) if saved.last_synced_local_hash.as_ref() == Some(&hash))
+}
 
 /// 读本地资产 JSON。
 ///
@@ -291,8 +291,12 @@ fn read_local_assets(state: &AppState) -> Result<String, String> {
 mod gist;
 mod ops;
 mod secrets;
+mod transport;
 
 // glob 再导出：tauri generate_handler 的隐藏宏（__cmd__X）随 glob 可见
-pub use gist::*;
+pub use gist::DiscoveredGist;
+use gist::{
+    gist_create, gist_list, read_backup, valid_gist_id, write_backup, ReadError, RemoteBackup,
+};
 pub use ops::*;
 pub use secrets::*;

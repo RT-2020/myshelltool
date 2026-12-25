@@ -224,7 +224,7 @@ async function copyDiagnostics() {
       <!-- ④ 同步（复用 SyncPanelContent + PatConfigCard，零 props 自包含） -->
       <section v-if="visitedTabs.includes('sync')" v-show="activeTab === 'sync'" class="stack tab-pane">
         <header class="page-title"><RefreshCw :size="15" />同步</header>
-        <SyncPanelContent />
+        <SyncPanelContent :active="activeTab === 'sync'" />
       </section>
 
       <!-- ⑤ MCP（复用 McpPanelContent，零 props 自包含） -->
@@ -388,6 +388,16 @@ async function copyDiagnostics() {
 @keyframes settings-pane-in {
   from { opacity: 0; transform: translateY(4px); }
   to { opacity: 1; transform: translateY(0); }
+}
+
+@media (max-width: 799.5px), (max-height: 599.5px) {
+  .settings-nav {
+    width: min(136px, 30vw);
+    overflow-y: auto;
+    padding: var(--space-2);
+  }
+  .settings-content { padding: var(--space-2); }
+  .nav-item { flex-shrink: 0; }
 }
 </style>
 

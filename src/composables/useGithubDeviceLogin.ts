@@ -245,7 +245,7 @@ export function useGithubDeviceLogin() {
       console.warn('[sync-oauth] refreshGithubPatStatus failed');
     }
     try {
-      await syncStore.refreshStatus();
+      await syncStore.checkRemoteUpdates({ announce: false });
     } catch {
       // 同上：sync_status 拉取失败可忽略，面板下次打开会重拉
       // eslint-disable-next-line no-console

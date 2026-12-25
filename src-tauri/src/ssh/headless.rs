@@ -99,12 +99,7 @@ fn read_key_file(key_path: &str) -> Result<String, String> {
 
 /// 解析私钥内容：SecretStore 托管优先（private_key_credential_id），文件路径兜底。
 ///
-/// 与 GUI（session.rs）的差异：GUI 在凭据读取失败时**静默**回退到默认路径
-/// ~/.ssh/id_ed25519（人看到弹窗错误能自行排查）；headless 是 AI 驱动链路，
-/// 报错必须区分三态——「凭据不存在 / 凭据解密失败 / 私钥解析失败（在上游
-/// decode_secret_key 报出）」，且不猜默认路径：配了凭据引用而凭据不可用、
-/// 又没显式配置文件路径时，直接报凭据侧错误，而不是去读一个多半不存在的
-/// 默认文件再报「读文件失败」（那是误导性归因）。
+/// 仅在配置了显式路径时才回退。GUI 有托管引用时要求对应凭据可读。
 fn resolve_private_key_content(params: &HeadlessConnectParams) -> Result<String, String> {
     let cred_id = match params.private_key_credential_id.as_deref() {
         Some(id) if !id.is_empty() => id,

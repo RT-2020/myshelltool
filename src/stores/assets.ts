@@ -1,3 +1,4 @@
+import type { metadataRow } from '@/lib/sshImport';
 import { buildGroupTree } from '@/lib/assetGroupTree';
 import { defineStore } from 'pinia';
 import { computed, ref } from 'vue';
@@ -54,6 +55,7 @@ export const useAssetsStore = defineStore('assets', () => {
   // 显式声明的分组路径（含空分组）。后端 ConnectionAssetStore.groups 同步而来。
   // asset.group 仅存路径字符串，无 asset 的分组刷新后丢失，故用独立列表持久化。
   const declaredGroups = ref<string[]>([]);
+  let listRevision = 0;
 
   // ============================================================
   // 跨 store 桥接（lazy）
@@ -74,6 +76,8 @@ export const useAssetsStore = defineStore('assets', () => {
    * 本窗口不依赖事件（本地已更新），失败也只是其它窗口稍后刷新才看到。
    */
   function broadcastAssetsChanged() {
+    // 本窗口写入也会使此前发出的跨窗回读过期，包括仅调整分组顺序的操作。
+    listRevision++;
     void emitCrossWindow(CROSS_WINDOW_EVENTS.ASSETS_CHANGED, { count: assets.value.length });
   }
 
@@ -177,73 +181,38 @@ export const useAssetsStore = defineStore('assets', () => {
     return dedupeId(slugify(name || host || 'asset'), new Set(takenIds ?? assets.value.map(item => item.id)));
   }
 
-  async function saveAsset(input: ConnectionAssetInput, credentials: AssetSaveCredentials = {}) {
-    const previous = assets.value.find(asset => asset.id === input.id);
-    // 新建路径（input.id 为空）：生成 id 前先与磁盘真实列表对账——只信 assets.value 会在
-    // 列表过期时（外部改写了 connection-assets.json）造出磁盘上已存在的 id，随即被
-    // save_connection_asset 以 upsert 静默覆盖。不用 reloadAssets()：它会连带改写
-    // selectedAssetId / declaredGroups / assetSource。拉取失败降级为内存查重并记 warn。
+  // 使用后端原始记录复核旧值，避免 UI 默认分组和时间文案改变比较结果。
+  function previousAsset(id: string) {
+    const previous = assetSource.value.assets?.find(item => item.id === id);
+    if (!previous) throw new Error('连接已变化，请刷新资产后重试');
+    // 其他窗口可能在编辑器或删除确认框停留期间更新了本机列表。
+    const opened = wb().modal.asset;
+    // 连接成功只在界面刷新上次连接时间，不应使刚打开的编辑器失效。
+    if (opened?.id === id && JSON.stringify(normalizeAsset({ ...opened, last_connected: previous.last_connected })) !== JSON.stringify(normalizeAsset(previous))) {
+      throw new Error('连接在打开弹窗后已变化，请关闭弹窗并核对最新内容');
+    }
+    return previous;
+  }
+
+  async function saveAsset(input: ConnectionAssetInput, credentials: AssetSaveCredentials = {}, idBase?: string) {
+    const previous = input.id ? previousAsset(input.id) : null;
     let id = input.id;
     if (!id) {
-      let diskIds: Set<string> | undefined;
-      try {
-        const disk = await invokeBackend<AssetListResult>('list_connection_assets');
-        // 查重依据 = 磁盘 ∪ 内存：磁盘可能被外部改写，内存可能含尚未落盘的项
-        diskIds = new Set([...normalizeAssetList(disk.assets), ...assets.value].map(asset => asset.id));
-      } catch (error) {
-        console.warn('[assets] 新建资产前拉取磁盘资产列表失败，降级为按内存列表查重：', error);
-      }
-      id = uniqueAssetId(input.name, input.host, diskIds);
+      // 检查失败不能降级成仅在内存中查重。真正的插入条件由后端在写锁内复核。
+      const disk = await invokeBackend<AssetListResult>('list_connection_assets');
+      if (!Array.isArray(disk.assets)) throw new Error('无法核对本机连接，已停止保存');
+      const diskIds = new Set([...normalizeAssetList(disk.assets), ...assets.value].map(asset => asset.id));
+      id = uniqueAssetId(idBase || input.name, input.host, diskIds);
     }
     const item = normalizeAsset({
       ...input,
       id,
       last_connected: previous?.last_connected || '从未'
     });
-
-    if (credentials.password) {
-      await invokeBackend('save_credential', { id: credentialIdFor(id, 'password'), secret: credentials.password });
-      item.credential_id = credentialIdFor(id, 'password');
-    } else if (credentials.clearPassword) {
-      // 编辑器「清除已存密码」：保存时删除凭据并置空引用（否则旧密码永远无法移除）
-      try {
-        await invokeBackend('delete_credential', { id: credentialIdFor(id, 'password') });
-      } catch {
-        // 凭据可能已不存在（被外部清理），删除失败不阻断保存
-      }
-      item.credential_id = null;
-    } else if (previous?.credential_id) {
-      item.credential_id = previous.credential_id;
-    }
-    if (credentials.passphrase) {
-      await invokeBackend('save_credential', { id: credentialIdFor(id, 'passphrase'), secret: credentials.passphrase });
-      item.passphrase_credential_id = credentialIdFor(id, 'passphrase');
-    } else if (credentials.clearPassphrase) {
-      // 同上：换用无口令私钥时需能清掉残留的 passphrase
-      try {
-        await invokeBackend('delete_credential', { id: credentialIdFor(id, 'passphrase') });
-      } catch {
-        // 凭据可能已不存在（被外部清理），删除失败不阻断保存
-      }
-      item.passphrase_credential_id = null;
-    } else if (previous?.passphrase_credential_id) {
-      item.passphrase_credential_id = previous.passphrase_credential_id;
-    }
-    if (credentials.privateKey) {
-      await invokeBackend('save_credential', { id: credentialIdFor(id, 'private_key'), secret: credentials.privateKey });
-      item.private_key_credential_id = credentialIdFor(id, 'private_key');
-    } else if (credentials.clearPrivateKey) {
-      try {
-        await invokeBackend('delete_credential', { id: credentialIdFor(id, 'private_key') });
-      } catch {
-        // 凭据可能已不存在，忽略
-      }
-      item.private_key_credential_id = null;
-    } else if (previous?.private_key_credential_id) {
-      item.private_key_credential_id = previous.private_key_credential_id;
-    }
-
-    const result = await invokeBackend<AssetListResult>('save_connection_asset', { asset: item });
+    const result = await invokeBackend<AssetListResult>('save_connection_asset', {
+      asset: item,
+      edit: { previous, credentials }
+    });
     assets.value = normalizeAssetList(result.assets);
     declaredGroups.value = result.groups || [];
     assetSource.value = { ...result, count: result.count ?? result.assets?.length ?? assets.value.length };
@@ -255,20 +224,13 @@ export const useAssetsStore = defineStore('assets', () => {
   }
 
   // ------------------------------------------------------------
-  // 删除连接资产 + 容错清理关联凭据（password / passphrase / private_key）。
+  // 删除与凭据清理在同一次后端操作中完成，失败保留原资产和凭据。
   // ------------------------------------------------------------
   async function deleteAsset(id: string) {
     const target = assets.value.find(asset => asset.id === id);
-    // 清理关联凭据：密码 / passphrase / 托管私钥可能不存在，try/catch 容错
-    for (const kind of ['password', 'passphrase', 'private_key']) {
-      const credId = credentialIdFor(id, kind);
-      try {
-        await invokeBackend('delete_credential', { id: credId });
-      } catch {
-        // 凭据可能从未存储，忽略
-      }
-    }
-    const result = await invokeBackend<AssetListResult>('delete_connection_asset', { id });
+    const result = await invokeBackend<AssetListResult>('delete_connection_asset', {
+      id, previous: previousAsset(id)
+    });
     assets.value = normalizeAssetList(result.assets);
     declaredGroups.value = result.groups || [];
     assetSource.value = { ...result, count: result.count ?? result.assets?.length ?? assets.value.length };
@@ -294,7 +256,11 @@ export const useAssetsStore = defineStore('assets', () => {
   // 不直接 import（AGENTS.md §4.2 禁止循环 import）。
   // ------------------------------------------------------------
   async function reloadAssets({ broadcast = true }: { broadcast?: boolean } = {}) {
+    // 同步命令返回时已经落盘。本窗口读盘失败也不能阻止其他窗口刷新。
+    if (broadcast) broadcastAssetsChanged();
+    const revision = ++listRevision;
     const result = await invokeBackend<AssetListResult>('list_connection_assets');
+    if (revision !== listRevision) return false;
     assets.value = normalizeAssetList(result.assets);
     declaredGroups.value = result.groups || [];
     assetSource.value = { ...result, count: result.count ?? result.assets?.length ?? assets.value.length };
@@ -303,9 +269,7 @@ export const useAssetsStore = defineStore('assets', () => {
     if (!selectedAssetId.value || !assets.value.some(asset => asset.id === selectedAssetId.value)) {
       selectedAssetId.value = assets.value[0]?.id || null;
     }
-    // 事件驱动的跨窗口回读必须 broadcast:false（否则 A reload → 广播 → B reload →
-    // 再广播的无限回环）；本窗口主动拉取（sync）保留广播，让其它窗口跟上。
-    if (broadcast) broadcastAssetsChanged();
+    return true;
   }
 
   // ------------------------------------------------------------
@@ -313,19 +277,24 @@ export const useAssetsStore = defineStore('assets', () => {
   // 重置 last_connected。直接落库，不开编辑器。
   // ------------------------------------------------------------
   async function duplicateAsset(asset: NormalizedConnectionAsset) {
-    const newId = uniqueAssetId(asset.name + '-copy', asset.host);
-    await saveAsset(
-      {
-        ...asset,
-        id: newId,
-        name: asset.name + ' (副本)',
-        credential_id: null,
-        passphrase_credential_id: null,
-        private_key_credential_id: null,
-        last_connected: '从未'
-      },
-      {} // 无凭据
-    );
+    try {
+      await saveAsset(
+        {
+          ...asset,
+          id: undefined,
+          name: asset.name + ' (副本)',
+          credential_id: null,
+          passphrase_credential_id: null,
+          private_key_credential_id: null,
+          last_connected: '从未'
+        },
+        {},
+        asset.name + '-copy'
+      );
+    } catch (error) {
+      announce('复制连接失败：' + errorMessage(error));
+      return;
+    }
     // 副本不带凭据（credential 三字段显式置空）——提示里说清，避免用户
     // 拿副本直连才发现没有密码/私钥（真机验收 2026-09-23 的困惑反馈）。
     announce('已复制连接资产：' + asset.name + ' (副本，不含密码/私钥等凭据，连接前请编辑补充)');
@@ -433,6 +402,16 @@ export const useAssetsStore = defineStore('assets', () => {
   // v0.20（SSH P0-1）：OpenSSH config 导入对话框开关。
   // 预览/导入流程在 lib/sshImport.ts（store 只持状态——450+ 行贴线纪律）。
   // ============================================================
+  async function importMetadata(rows: ReturnType<typeof metadataRow>[]) {
+    const result = await invokeBackend<AssetListResult>('import_connection_metadata', { rows });
+    assets.value = normalizeAssetList(result.assets);
+    declaredGroups.value = result.groups || [];
+    assetSource.value = { ...result, count: assets.value.length };
+    if (!selectedAssetId.value && assets.value.length) selectAsset(assets.value[0].id, false);
+    broadcastAssetsChanged();
+    maybeAutoPush();
+  }
+
   const importDialogOpen = ref(false);
   function openImportDialog() {
     importDialogOpen.value = true;
@@ -448,7 +427,7 @@ export const useAssetsStore = defineStore('assets', () => {
     selectedAssetId,
     githubPatConfigured,
     declaredGroups,
-    importDialogOpen,
+    importDialogOpen, importMetadata,
     // computed
     selectedAsset,
     groupedAssets,

@@ -26,7 +26,7 @@ export interface AutoReconnectController {
    * 连接/重连成功后调用：启动「稳定窗口」，窗口内不再断开才把重连计数归零
    * （v2.6：`ssh_connect` 成功 ≠ 会话能维持，建连即断的服务器曾导致无限重连）。
    */
-  markConnected(): number;
+  markConnected(onStable?: () => void): number;
 }
 
 /**
@@ -48,6 +48,7 @@ export interface SessionEntry {
   oscTitle: string;
   connectError: string | null;
   manualDisconnect: boolean;
+  connectAttemptId?: string;
   reconnectAttempt: number;
   reconnectTotal: number;
   searchOpts: { caseSensitive: boolean; regex: boolean; wholeWord: boolean };

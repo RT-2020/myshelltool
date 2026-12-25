@@ -19,16 +19,19 @@ const SSH_TARGET_RE = /^ssh\s+([^\s@]+)@(\[[^\]]+\]|[^\s:@]+)(?::(\d+))?$/;
  * 括号形式返回去方括号的纯 IPv6 地址（russh 连接需要裸地址）。
  */
 export function parseSshTarget(input: string): SshTarget | null {
+  const result = validateSshTarget(input);
+  return typeof result === 'string' ? null : result;
+}
+
+export function validateSshTarget(input: string): SshTarget | string {
   const match = input.trim().match(SSH_TARGET_RE);
-  if (!match) return null;
+  if (!match) return '请输入 ssh user@host[:port]';
   const rawHost = match[2];
   const host = rawHost.startsWith('[') && rawHost.endsWith(']')
     ? rawHost.slice(1, -1)
     : rawHost;
-  // 端口值域校验：`:0` / `:99999` / 超长数字串在 IPC 层才炸，这里显式失败
-  // 走既有「格式错误」提示路径。
   const port = match[3] !== undefined ? Number(match[3]) : 22;
-  if (!Number.isInteger(port) || port < 1 || port > 65535) return null;
+  if (!Number.isInteger(port) || port < 1 || port > 65535) return '端口应为 1 到 65535 之间的整数';
   return {
     username: match[1],
     host,

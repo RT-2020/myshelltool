@@ -1,6 +1,12 @@
 {
-  "generatedAt": "2026-11-25T08:52:49.016Z",
+  "generatedAt": "2026-12-25T07:41:06.492Z",
   "entries": [
+    {
+      "version": "0.21.5",
+      "tag": "v0.21.5",
+      "date": "2026-12-17",
+      "notes": "## v0.21.5\n\n_区间: v0.21.4 → v0.21.5_\n\n### ✨ 新功能\n- **resource-monitor**: 重构图表渲染并修复悬停准星与浮标遮挡\n- **ui**: implement full design system P1/P2 adjustments\n\n### 🐛 修复\n- **ui**: 统一圆角层级并修正右键菜单焦点\n- **terminal**: adjust terminal search input width and font size\n\n### 📚 文档\n- **readme**: 版本演进同步 v0.21.5\n\n### 🔧 杂项\n- **release**: bump myshelltool to v0.21.5\n- **governance**: remove 500-line file size limit gate\n"
+    },
     {
       "version": "0.21.4",
       "tag": "v0.21.4",

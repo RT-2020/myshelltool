@@ -16,11 +16,10 @@ const assetsStore = useAssetsStore();
 <template>
   <div class="stack">
     <section class="block">
-      <header class="block-head"><HardDriveDownload :size="12" />从 OpenSSH config 导入</header>
+      <header class="block-head"><HardDriveDownload :size="12" />从 OpenSSH config 或 CSV 导入</header>
       <p class="muted">
-        解析 <code>~/.ssh/config</code>（或指定文件）的 Host 块，一键批量创建资产：
-        预览全部主机、标记与现有资产冲突项、自选导入分组。IdentityFile 映射为
-        私钥路径认证；密码类主机导入后首次连接时输入并保存。
+        预览主机、端口、用户名和目标分组。重复项默认跳过，改名后可另存为新连接。
+        只导入连接元数据，密码和私钥内容不会导入。
       </p>
       <AppButton variant="primary" size="sm" @click="assetsStore.openImportDialog()">
         <Server :size="12" />打开导入向导…

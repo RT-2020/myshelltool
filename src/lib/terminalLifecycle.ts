@@ -93,6 +93,7 @@ export function showOnlyActiveTerminal() {
         requestAnimationFrame(() => {
           // xterm fit()/focus() 在元素不可见或已 dispose 时抛错，属可忽略：
           // 这里只做「布局稳定后测量」，抛错时下一帧/下一次 resize 会再测。
+          if (session.manualDisconnect || ctx.activeSessionId.value !== session.sessionId) return;
           try { session.fit.fit(); } catch { /* 见上：测量失败无副作用，后续 resize 会重测 */ }
           try { session.term.focus(); } catch { /* 同上：不可见时 focus 失败无副作用 */ }
         });
@@ -102,8 +103,7 @@ export function showOnlyActiveTerminal() {
 }
 
 export function attachResizeObserver(session: SessionEntry) {
-  const ctx = lc(); // 保留统一取法（当前实现未用 ctx，签名语义不因拆分漂移）
-  void ctx;
+  const ctx = lc();
   if (typeof ResizeObserver === 'undefined') return;
   // 关键：不要在 RO 回调里裸调 fit()（xterm 重绘 → 容器子像素抖动 → RO 再触发
   // → fit → onResize → ssh_resize → 服务器重绘 → UI 乱跳的循环）。用 rAF 合并
@@ -113,6 +113,9 @@ export function attachResizeObserver(session: SessionEntry) {
   let lastRows = -1;
   const runFit = () => {
     rafId = 0;
+    // 标签隐藏也会触发 ResizeObserver。隐藏时 fit 会把缓冲区重排到最小列数，待重新激活再测量。
+    if (session.manualDisconnect || ctx.activeSessionId.value !== session.sessionId
+      || !session.termDiv.clientWidth || !session.termDiv.clientHeight) return;
     try {
       session.fit.fit();
     } catch { /* 元素不可见时 fit() 抛错，尺寸保持上次值即可，不阻断后续 resize 逻辑 */ }
@@ -195,7 +198,7 @@ export async function createTerminalForAsset(asset: NormalizedConnectionAsset, o
   // reactive() 让本地 session 引用本身成为代理，所有属性变更都可靠触发更新。
   // term/fit/search 已 markRaw，reactive 不会再深代理它们。
   const session = reactive<SessionEntry>({
-    sessionId: 'pending-' + asset.id + '-' + Date.now(),
+    sessionId: 'pending-' + crypto.randomUUID(),
     asset,
     term,
     fit,
@@ -251,7 +254,7 @@ export async function createTerminalForAsset(asset: NormalizedConnectionAsset, o
   ));
   // 搜索计数订阅：findNext/findPrevious 结果变化时更新 session.searchMatch
   session.searchResultsDisposable = search.onDidChangeResults(({ resultIndex, resultCount }) => {
-    session.searchMatch = { index: resultIndex, total: resultCount };
+    session.searchMatch = { index: resultIndex + 1, total: resultCount };
   });
 
   ctx.sessions.value.push(session);
@@ -261,14 +264,14 @@ export async function createTerminalForAsset(asset: NormalizedConnectionAsset, o
   // 输入/尺寸/观察器与连接状态无关，创建即挂；重连复用同一 session 无需重挂
   term.onData(data => {
     const encoder = new TextEncoder();
-    // catch null：pending- 占位 id 期间（重连中）键入会失败，静默丢弃
+    if (session.status !== 'connected' || session.manualDisconnect) return;
     invokeBackend('ssh_write', { sessionId: session.sessionId, data: Array.from(encoder.encode(data)) }).catch(() => null);
   });
   term.onResize(({ cols, rows }) => {
     // 守卫：fit() 在元素 0 尺寸（隐藏/未布局）时会算出 0 或异常值，
     // 不能把 0×0 PTY 发给服务器（会导致服务器重置光标、整屏重绘 → UI 跳动）。
     // 与连接处的守卫（见 attachSessionStream 的 cols/rows 计算）保持一致。
-    if (!cols || !rows || cols <= 0 || rows <= 0) return;
+    if (!cols || !rows || cols <= 0 || rows <= 0 || session.status !== 'connected' || session.manualDisconnect) return;
     invokeBackend('ssh_resize', { sessionId: session.sessionId, cols, rows }).catch(() => null);
   });
   attachResizeObserver(session);

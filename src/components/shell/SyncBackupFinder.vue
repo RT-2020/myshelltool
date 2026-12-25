@@ -46,13 +46,16 @@ function sortByUpdatedDesc(list: SyncGistCandidate[]): SyncGistCandidate[] {
 
 async function find() {
   if (finding.value) return;
+  selectedId.value = '';
+  candidates.value = [];
+  emit('select', manualId.value.trim());
   finding.value = true;
   errorText.value = '';
   try {
     const list = await invokeBackend<SyncGistCandidate[]>('sync_discover_gists');
     candidates.value = sortByUpdatedDesc(list);
     searched.value = true;
-    if (candidates.value.length) {
+    if (candidates.value.length && !manualId.value.trim()) {
       selectedId.value = candidates.value[0].gist_id; // 默认最新一份
       emit('select', selectedId.value);
     }
@@ -73,6 +76,7 @@ watch(githubPatConfigured, v => {
 });
 
 function onPick(id: string) {
+  manualId.value = '';
   selectedId.value = id;
   emit('select', id);
 }

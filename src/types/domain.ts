@@ -136,6 +136,7 @@ export interface SshConnectResult {
 /** ssh-host-key-verify 事件 payload（HostKeyVerifyEvent，serde 默认 snake_case）。 */
 export interface HostKeyVerifyPayload {
   request_id: string;
+  attempt_id?: string | null;
   host_port?: string | null;
   key_type?: string | null;
   fingerprint?: string | null;
@@ -228,6 +229,8 @@ export interface McpProbeResult {
 
 /** import_ssh_config_preview 返回的单个候选（camelCase 由 Rust serde 保证）。 */
 export interface SshImportCandidate {
+  group?: string | null;
+  conflictReason?: string | null;
   alias: string;
   host: string;
   port: number;
@@ -243,6 +246,7 @@ export interface SshImportCandidate {
 export interface SshImportPreview {
   sourcePath: string;
   candidates: SshImportCandidate[];
+  warnings?: string[];
 }
 
 export interface McpStatusResult {
@@ -327,6 +331,7 @@ export interface SyncStatusResult {
 
 /** sync_setup 返回（serde tag="kind"）。 */
 export type SyncSetupResult =
+  | { kind: 'ConfirmRestore'; token: string; assets: number; groups: number }
   | { kind: 'Created'; gist_id_masked?: string }
   | { kind: 'PulledRemote'; assets_json?: string }
   | { kind: 'AlreadyConfigured'; gist_id_masked?: string };
@@ -349,10 +354,16 @@ export type SyncPullResult =
       credentials_failed?: number;
     }
   | { decision: 'LocalNewer' }
-  | { decision: 'Conflict'; local_json?: string; remote_json?: string; remote_rev?: number };
+  | { decision: 'Conflict'; local_json: string; remote_json: string; remote_rev: number; revision: string; conflict_id: string };
 
 /** sync_check_remote_updates 返回。 */
+export type RemoteCheckState = 'idle' | 'checking' | 'local_error' | 'unconfigured' | 'unverified' | 'equal'
+  | 'newer' | 'missing' | 'unauthorized' | 'unavailable' | 'invalid' | 'rewound' | 'diverged';
+
 export interface RemoteUpdateStatus {
+  status: RemoteCheckState;
+  gist_id?: string | null;
+  revision?: string | null;
   has_updates: boolean;
   local_rev?: number | null;
   remote_rev?: number | null;
@@ -366,6 +377,8 @@ export interface SyncGistCandidate {
 
 /** sync store 的冲突暂存（pull 返回 Conflict 时存双方 JSON，字段宽松可选：透传给 IPC）。 */
 export interface SyncConflictStash {
+  conflictId: string;
+  revision: string;
   localJson?: string;
   remoteJson?: string;
   remoteRev?: number;

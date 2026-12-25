@@ -48,6 +48,7 @@ export function useAutoReconnect({
     onAttempt?.({ attempt: attemptCount, total: DELAYS.length, delay });
     timer = setTimeout(() => {
       if (cancelled) return;
+      timer = null;
       reconnectFn(attemptCount);
     }, delay);
   }
@@ -57,11 +58,12 @@ export function useAutoReconnect({
    * 窗口内又断了（`schedule` 会清掉窗口）→ 计数保留，退避继续往后走。
    * 返回窗口长度，调用方可据此给用户提示（如「20 秒后确认恢复」）。
    */
-  function markConnected(): number {
+  function markConnected(onStable?: () => void): number {
     if (stabilityTimer) clearTimeout(stabilityTimer);
     stabilityTimer = setTimeout(() => {
       stabilityTimer = null;
       attemptCount = 0;
+      onStable?.();
     }, stabilityWindowMs);
     return stabilityWindowMs;
   }

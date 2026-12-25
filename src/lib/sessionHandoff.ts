@@ -124,6 +124,7 @@ interface DetachSessionLocalArgs {
 // 中在「主窗口已确认接管」之后才调用。返回移交的 session（未找到为 null）。
 async function detachSessionLocal({ sessionsStore, workbenchStore, session }: DetachSessionLocalArgs): Promise<HandoffSessionEntry> {
   await session.unlisten?.();
+  session.unlisten = null;
   sessionsStore.removeSessionEntry(session);
   if (!sessionsStore.sessions.some(item => item.asset?.id === session.asset?.id)) {
     try { workbenchStore?.onSessionClosed?.(session.asset?.id); } catch { /* noop */ }

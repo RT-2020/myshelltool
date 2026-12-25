@@ -88,7 +88,12 @@ const diffSummaryText = computed(() => {
     if (!localById.has(id)) remoteOnly += 1;
   }
   if (localOnly === 0 && remoteOnly === 0 && changed === 0) {
-    return '连接条目 id 与内容一致，仅分组顺序或时间戳存在差异。';
+    const groups = new Set(localData.groups ?? []);
+    const remoteGroups = new Set(remoteData.groups ?? []);
+    const different = [...groups].filter(item => !remoteGroups.has(item)).length
+      + [...remoteGroups].filter(item => !groups.has(item)).length;
+    return different ? '两端有 ' + different + ' 个分组名称不同，含空分组。'
+      : '连接条目相同，请核对分组顺序和凭据。';
   }
   return `差异对比：仅本地 ${localOnly} 个 · 仅远端 ${remoteOnly} 个 · 同 id 内容不同 ${changed} 个`;
 });
@@ -100,7 +105,7 @@ const diffSummaryText = computed(() => {
       <AlertTriangle :size="12" />检测到同步冲突
     </header>
     <p class="block-note muted">
-      本地和远端都有变更，请选择保留哪一份。<strong>未选中的一方将被永久覆盖。</strong>
+      本机和云端需要核对，请选择保留哪一份。<strong>未选中的一方将被永久覆盖。</strong>
     </p>
     <div class="conflict-options">
       <div class="option-card">
@@ -126,7 +131,7 @@ const diffSummaryText = computed(() => {
       <AppButton variant="danger" size="sm"
         :disabled="(!opPassword && !syncAutoSyncEnabled) || syncLoading"
         @click="onResolve('remote')">用远端覆盖本地</AppButton>
-      <AppButton variant="ghost" size="sm" @click="onDismiss">取消</AppButton>
+      <AppButton variant="ghost" size="sm" :disabled="syncLoading" @click="onDismiss">取消</AppButton>
     </div>
   </section>
 </template>

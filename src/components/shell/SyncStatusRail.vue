@@ -19,12 +19,14 @@ import { computed } from 'vue';
 import { storeToRefs } from 'pinia';
 import { ArrowLeft, ArrowRight, Cloud, HardDrive, Lock, TriangleAlert } from 'lucide-vue-next';
 import { useWorkbenchStore } from '@/stores/workbench';
+import AppButton from '@/components/ui/AppButton.vue';
+import type { RemoteCheckState } from '@/types/domain';
 import { useSyncStore } from '@/stores/sync';
 
 const store = useWorkbenchStore();
 const { syncConfigured, syncLoading, syncCredentialsEnabled } = storeToRefs(store);
 const syncStore = useSyncStore();
-const { localHasChanges, remoteHasUpdates, lastSyncedAt, gistIdMasked, status } =
+const { localHasChanges, remoteHasUpdates, remoteCheck, lastSyncedAt, gistIdMasked, status } =
   storeToRefs(syncStore);
 
 /** 资产台数（读数用；拿不到就只显示"本机"）。 */
@@ -48,16 +50,27 @@ const gistTail = computed(() => (gistIdMasked.value || '').replace(/^\.+/, ''));
 
 type Tone = 'ok' | 'pending' | 'danger' | 'idle';
 
-/**
- * 状态词与色调。**优先级刻意如此**：异常 > 待办方向 > 稳定。
- * 每个分支都必须能被用户翻译成"下一步做什么"，否则不该出现在这里。
- *
- * `hint` 只在"按钮本身说不清下一步"时给（未配置/冲突/进行中）；
- * 已同步、有待推送这类状态，状态词 + 主按钮已经说完了 —— 再解释一遍是噪音。
- */
+const checks: Partial<Record<RemoteCheckState, [Tone, string, string]>> = {
+  idle: ['idle', '尚未核对云端', '可手动检查云端版本。'],
+  checking: ['pending', '正在检查云端', '正在核对本机记录与云端修订。'],
+  local_error: ['danger', '无法读取本机同步配置', '请检查本机数据目录后重试。'],
+  unverified: ['pending', '需要核对备份', '请先拉取，确认两端内容后再推送。'],
+  missing: ['danger', '找不到备份', '请核对 GitHub 账号和备份访问权限。'],
+  unauthorized: ['danger', 'GitHub 授权不可用', '请在设置与高级中重新登录。'],
+  unavailable: ['danger', '无法连接云端', '请检查网络后重试。'],
+  invalid: ['danger', '备份格式异常', '无法确认备份内容，请检查备份来源。'],
+  rewound: ['danger', '云端版本回退', '请先拉取并核对差异。'],
+  diverged: ['danger', '相同版本的内容不同', '请拉取并比较两端改动。']
+};
+
 const state = computed<{ tone: Tone; label: string; hint: string | null }>(() => {
   if (syncLoading.value) {
     return { tone: 'pending', label: '同步中', hint: '正在与 GitHub 通信，完成后这里会更新。' };
+  }
+  const check = checks[remoteCheck.value];
+  if (check && (syncConfigured.value || ['checking', 'local_error'].includes(remoteCheck.value))) {
+    const [tone, label, help] = check;
+    return { tone, label, hint: (localHasChanges.value ? '本机有改动待推送。' : '') + help };
   }
   if (!syncConfigured.value) {
     return status.value?.pat_configured
@@ -73,7 +86,9 @@ const state = computed<{ tone: Tone; label: string; hint: string | null }>(() =>
   if (remoteHasUpdates.value) {
     return { tone: 'pending', label: '云端有新版本', hint: null };
   }
-  return { tone: 'ok', label: '已同步', hint: null };
+  return remoteCheck.value === 'equal'
+    ? { tone: 'ok', label: '云端版本一致', hint: '版本检查未验证解密和恢复。' }
+    : { tone: 'pending', label: '尚未核对云端', hint: null };
 });
 
 /** 进行中的方向（驱动唯一动效）：推送=向外，拉取=向内。 */
@@ -131,12 +146,18 @@ const movingDirection = computed<'out' | 'in' | null>(() => {
     <div class="readout">
       <span class="state" :class="`tone-${state.tone}`">
         <span class="dot" aria-hidden="true" />
-        <span class="state-label num">{{ state.label }}</span>
+        <span class="state-label num" role="status">{{ state.label }}</span>
       </span>
       <span v-if="syncConfigured" class="last num">
         <TriangleAlert v-if="state.tone === 'danger'" :size="11" />
-        上次同步 {{ lastSyncShort }}
+        上次成功同步 {{ lastSyncShort }}
       </span>
+      <AppButton
+        v-if="syncConfigured || remoteCheck === 'local_error'"
+        data-sync-check size="sm" variant="subtle"
+        :disabled="syncLoading || remoteCheck === 'checking'"
+        @click="syncStore.checkRemoteUpdates({ announce: false })"
+      >{{ state.tone === 'danger' ? '重新检查' : '检查云端' }}</AppButton>
     </div>
     <p v-if="state.hint" class="hint">{{ state.hint }}</p>
   </section>
@@ -223,6 +244,7 @@ const movingDirection = computed<'out' | 'in' | null>(() => {
 // ─── 状态读数 ───
 .readout {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
   gap: var(--space-2);

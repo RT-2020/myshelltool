@@ -29,7 +29,9 @@ const needsPassword = computed(() => !syncAutoSyncEnabled.value);
 
 /** 该由谁当主操作：见文件头注释。 */
 const primaryAction = computed<'push' | 'pull' | null>(() => {
-  if (localHasChanges.value && !remoteHasUpdates.value) return 'push';
+  if (syncStore.remoteCheck === 'checking') return null;
+  if (localHasChanges.value && syncStore.canPush) return 'push';
+  if (['unverified', 'rewound', 'diverged'].includes(syncStore.remoteCheck)) return 'pull';
   if (remoteHasUpdates.value || localHasChanges.value) return 'pull';
   return null;
 });
@@ -75,14 +77,14 @@ function onPasswordEnter() {
       />
     </label>
     <p v-if="needsPassword" class="pw-hint">
-      输一次即可，之后这台电脑免密。
+      成功推送或恢复后，本机将尝试启用免密同步。
     </p>
 
     <div class="row">
       <AppButton
         :variant="primaryAction === 'push' ? 'primary' : 'subtle'"
         size="sm"
-        :disabled="syncLoading"
+        :disabled="!syncStore.canPush"
         data-sync-push
         @click="onPush"
       >

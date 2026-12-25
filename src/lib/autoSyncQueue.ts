@@ -1,11 +1,8 @@
 /**
  * autoSyncQueue — 自动同步串行推送队列（从 stores/sync.ts 按域拆出）。
  *
- * 串行化的理由（并发 = 静默丢远端保存）：并发 push 会让后端各自 load_sync_state
- * 算出**同一个 new_rev**（后端 sync 无 CAS，Gist PATCH 也无），晚到的旧载荷覆盖
- * 新载荷 → 远端少一次保存，而本地 local_rev/last_synced_at 已记为「已同步」，
- * 换机器也看不出冲突。因此自动 push 绝不并发：在途时只置 pending 标记，当前
- * push 结束后重放一次（合并多次资产写为一次 push）。
+ * 合并同一窗口在途的保存请求。跨窗口串行与跨设备修订校验由后端负责。
+ * 提交未确认时不自动重试，等待用户核对远端状态。
  *
  * 绑定式 context（先例 lib/terminalLifecycle）：sync store setup 时 bind 一次；
  * lib 不反向 import Pinia。
@@ -17,8 +14,8 @@ import type { NotifyOptions } from '@/types/domain';
 export interface AutoSyncQueueContext {
   /** push 成功后刷新 sync_status（store action 透传）。 */
   refreshStatus(): Promise<void>;
-  /** 清除「远端有更新」徽章（store ref 写入透传）。 */
-  clearRemoteUpdates(): void;
+  canContinue(): boolean;
+  recheck(): Promise<void>;
   /** 结果播报（store 的 workbench bridge 透传；桥未注入时 undefined 即不播）。 */
   announce?(message: string, opts?: NotifyOptions): unknown;
 }
@@ -53,25 +50,21 @@ export function enqueueAutoPush() {
   autoPushInFlight = true;
   void (async () => {
     try {
-      let rerun = true;
-      // 合并多次资产写为一次 push
-      let anySuccess = false;
-      while (rerun) {
-        rerun = false;
+      do {
+        autoPushPending = false;
+        if (!qc().canContinue()) return;
         try {
           await invokeBackend('sync_push', { masterPassword: '' });
-          anySuccess = true;
           await qc().refreshStatus();
-          qc().clearRemoteUpdates();
         } catch (error) {
-          qc().announce?.('自动同步失败：' + errorMessage(error) + '（请到同步面板处理）', { level: 'error' });
+          qc().announce?.('自动同步未完成：' + errorMessage(error) + '（请到同步面板处理）', { level: 'error' });
+          return; // 在途结果不明时禁止重放合并队列。
         }
-        if (autoPushPending) { autoPushPending = false; rerun = true; }
-      }
-      if (anySuccess) {
-        qc().announce?.('✓ 资产已自动同步到云端', { level: 'success' });
-      }
+      } while (autoPushPending);
+      qc().announce?.('已推送本次资产改动', { level: 'success' });
     } finally {
+      autoPushPending = false;
+      void qc().recheck();
       autoPushInFlight = false;
     }
   })();

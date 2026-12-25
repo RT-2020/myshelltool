@@ -12,7 +12,7 @@
     "build": "node scripts/gen-changelog-history.mjs && npm run lint:facts && npm run check:ipc && npm run lint:components && npm run type-check && vite build",
     "preview": "vite preview --host 127.0.0.1",
     "test:core": "cargo test --manifest-path crates/myshelltool-core/Cargo.toml",
-    "test:ui": "node tests/ui-smoke.mjs && node tests/ui-host-key.mjs && node tests/ui-file-loading.mjs && node tests/ui-ipc-flows.mjs && node tests/ui-editor.mjs",
+    "test:ui": "node tests/ui-smoke.mjs && node tests/ui-host-key.mjs && node tests/ui-file-loading.mjs && node tests/ui-ipc-flows.mjs && node tests/ui-editor.mjs && node tests/ui-stability.mjs",
     "tauri:build": "tauri build",
     "tauri:dev": "tauri dev"
   },

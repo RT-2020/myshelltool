@@ -74,6 +74,16 @@ fn main() {
 
     tauri_build::try_build(attrs).expect("failed to run build script");
 
+    // Tauri 仅把 Common Controls v6 清单链接到 bins。GNU 集成测试同样会引用
+    // TaskDialogIndirect；缺少该清单时进程在进入测试前即以 0xc0000139 退出。
+    if needs_windres {
+        let out = std::path::PathBuf::from(std::env::var_os("OUT_DIR").expect("missing OUT_DIR"));
+        let resource = out.join("libresource.a");
+        if resource.is_file() {
+            println!("cargo:rustc-link-arg-tests={}", resource.display());
+        }
+    }
+
     // best-effort 清理：windres 已在上面的 try_build 内同步读完图标（tauri-build 的
     // WindowsResource::compile），此处删除临时副本。删除失败不影响本次构建产物
     //（文件在 %TEMP%，系统会回收），故不 panic，但打印原因——不静默吞错。

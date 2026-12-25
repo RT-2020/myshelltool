@@ -153,7 +153,7 @@ function rowSummary(asset: NormalizedConnectionAsset): string {
           :style="{ 'padding-inline-start': 8 + clampedDepth * 12 + 'px' }"
           @click="sidebar.onSelectAsset(asset.id)"
           @dblclick="sidebar.onConnectAsset(asset.id)"
-          @keydown="sidebar.onAssetKeydown($event, asset)"
+          @keydown.self="sidebar.onAssetKeydown($event, asset)"
           @contextmenu.prevent="sidebar.onAssetContextMenu($event, asset)"
           @dragstart="sidebar.onAssetDragStart($event, asset)"
           @dragend="sidebar.onAssetDragEnd($event)"

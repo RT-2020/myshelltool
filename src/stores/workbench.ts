@@ -147,13 +147,12 @@ export const useWorkbenchStore = defineStore('workbench', () => {
     // 资产窗口）跳过以上与 mcp 审批监听——避免双窗口审批弹窗竞争，sessions/files 照常。
     if (!assetMode) {
       mcpStore.refresh();
-      syncStore.refreshStatus();
-      syncStore.checkRemoteUpdates().catch(() => null);
+      void syncStore.checkRemoteUpdates();
     }
     await Promise.all([
       sessionsStore.setupEventListeners(),
       filesStore.setupEventListeners(),
-      installCrossWindowSync(uiStore, assetsStore, announce, assetMode),
+      installCrossWindowSync(uiStore, assetsStore, announce, assetMode, syncStore.onExternalAssetsChanged),
       ...(assetMode ? [] : [mcpStore.setupEventListeners()])
     ]);
   }
@@ -240,8 +239,7 @@ export const useWorkbenchStore = defineStore('workbench', () => {
     tunnelsStore: () => tunnelsStore,
     sessionsStore: () => sessionsStore,
     assets: () => assetsStore.assets,
-    selectAsset,
-    saveAsset: assetsStore.saveAsset
+    selectAsset
   });
 
   // v1.3：sync store 拉取/冲突解决后需重载资产内存态（后端已改写

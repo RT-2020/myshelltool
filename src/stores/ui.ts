@@ -2,9 +2,7 @@ import { defineStore } from 'pinia';
 import { computed, ref } from 'vue';
 import { createToastQueue } from '@/lib/toastQueue';
 import type {
-  AssetSaveCredentials,
   BackendStatusState,
-  ConnectionAssetInput,
   ModalState,
   NormalizedConnectionAsset,
   NotifyOptions,
@@ -12,10 +10,7 @@ import type {
   SearchSuggestion,
   ToastItem
 } from '@/types/domain';
-import {
-  normalizeAsset,
-  slugify
-} from '../services/backend';
+import { normalizeAsset } from '../services/backend';
 import {
   applyTheme,
   readSystemPrefersDark,
@@ -126,7 +121,6 @@ interface UiWorkbenchBridge {
   sessionsStore(): UiSessionsStoreLike | null;
   assets(): NormalizedConnectionAsset[] | null;
   selectAsset(id: string, announceSelection?: boolean): unknown;
-  saveAsset(input: ConnectionAssetInput, credentials?: AssetSaveCredentials): Promise<unknown>;
 }
 
 /**
@@ -387,14 +381,21 @@ export const useUiStore = defineStore('ui', () => {
     }
     if (suggestion.kind === 'quick-connect') {
       closeGlobalSearch();
-      // id 必须区分同 host 不同 username/port 的目标：否则 saveAsset 走「编辑」
-      // 分支互相改写名称/用户名，且 previous.credential_id 会把前一个用户的
-      // 密码凭据沿给后一个（连接用错凭据）。port 缺省/22 不入 id。
-      const tempId = slugify(
-        `${suggestion.username}-${suggestion.host}${suggestion.port && suggestion.port !== 22 ? `-${suggestion.port}` : ''}`
-      );
+      // 已有且唯一的直连目标可直接连接。新目标复用编辑器，确认前不写入资产或触发自动同步。
+      const matches = workbenchBridge?.assets()?.filter(asset =>
+        asset.host === suggestion.host && asset.port === suggestion.port
+        && asset.username === suggestion.username && !asset.jump_host
+      ) ?? [];
+      if (matches.length > 1) {
+        announce('有多个连接符合目标，请在资产栏选择要使用的连接');
+        return;
+      }
+      if (matches.length && workbenchBridge) {
+        workbenchBridge.selectAsset(matches[0].id, false);
+        await workbenchBridge.sessionsStore()?.connectSelected();
+        return;
+      }
       const item = normalizeAsset({
-        id: tempId,
         name: `${suggestion.username}@${suggestion.host}`,
         host: suggestion.host,
         port: suggestion.port,
@@ -403,17 +404,11 @@ export const useUiStore = defineStore('ui', () => {
         group: '快速连接',
         tags: ['quick']
       });
-      if (workbenchBridge) {
-        if (typeof workbenchBridge.saveAsset === 'function') {
-          await workbenchBridge.saveAsset(item);
-        }
-        if (typeof workbenchBridge.sessionsStore === 'function') {
-          const sessionsStore = workbenchBridge.sessionsStore();
-          if (sessionsStore && typeof sessionsStore.connectSelected === 'function') {
-            await sessionsStore.connectSelected();
-          }
-        }
-      }
+      modal.value = {
+        type: 'assetEditor',
+        asset: { ...item, id: '' },
+        payload: { quickConnect: true }
+      };
     }
   }
 

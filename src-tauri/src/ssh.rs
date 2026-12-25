@@ -363,10 +363,7 @@ pub async fn ssh_confirm_host_key(
     let mgr = state.ssh_sessions.lock().await;
     let mut pending = mgr.pending_host_decisions.lock().await;
     match pending.remove(&request_id) {
-        Some(tx) => {
-            let _ = tx.send(accepted);
-            Ok(())
-        }
+        Some(tx) => tx.send(accepted).map_err(|_| "主机密钥确认已过期，请重新连接".into()),
         None => Err(format!(
             "ssh_confirm_host_key: request_id {request_id} not found (可能已超时或不存在)"
         )),

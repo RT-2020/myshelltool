@@ -31,6 +31,7 @@ export interface SessionEventsContext {
   hostKeyPrompt: Ref<HostKeyVerifyPayload | null>;
   keyboardPrompt: Ref<KeyboardInteractivePayload | null>;
   setModal(modal: ModalState): void;
+  modalType(): ModalState['type'];
   selectedAsset(): NormalizedConnectionAsset | null;
   announce(message: string, opts?: NotifyOptions): void;
 }
@@ -77,11 +78,7 @@ export function bindSessionEventsContext(ctx: SessionEventsContext): void {
       _ensureHostKeyListeners();
     }
 
-    // hostKeyPrompt 58s 自动清理（v0.20 修复：必须**早于**后端 60s 超时——
-    // 原为 65s（60s+5s 缓冲），但缓冲加在了后端之后，制造出 60~65s 的
-    // 「弹窗仍可点、确认必失败」窗口（真机验收 2026-09-23 实测踩中）。
-    // 改为 58s：超时即关窗并提示重连，用户在弹窗可点期间确认必然有效。
-    // CRITICAL Critic 改进 2：watcher + hostKeyTimeout 闭包必须随 sshConfirmHostKey 一起迁移
+    // 本机超时稍早于后端的 60 秒。TCP 握手可能有更短的超时，由下方的会话状态监听处理。
     watch(ctx.hostKeyPrompt, prompt => {
       if (hostKeyTimeout) {
         clearTimeout(hostKeyTimeout);
@@ -89,14 +86,19 @@ export function bindSessionEventsContext(ctx: SessionEventsContext): void {
       }
       if (prompt) {
         hostKeyTimeout = setTimeout(() => {
-          if (ctx.hostKeyPrompt.value) {
-            ctx.hostKeyPrompt.value = null;
-            ctx.setModal({ type: null, asset: null });
-            ctx.announce('主机密钥验证超时（58秒未响应，连接已被中止），请重新连接', { level: 'warn' });
+          if (ctx.hostKeyPrompt.value?.request_id === prompt.request_id) {
+            void resolveHostKeyPrompt(prompt.request_id, false);
+            ctx.announce('主机密钥验证超时，请重新连接', { level: 'warn' });
           }
         }, 58000);
       }
     });
+    watch(() => {
+      const prompt = ctx.hostKeyPrompt.value;
+      return prompt && !hostKeySession(prompt) ? prompt.request_id : null;
+    }, requestId => {
+      if (requestId) void resolveHostKeyPrompt(requestId, false);
+    }, { flush: 'sync' });
   });
 }
 
@@ -115,30 +117,35 @@ export function ownsConnectPrompt(hostPort?: string | null) {
     // keyboard 事件 payload 无 host 字段，无法精确路由：本窗口有 connecting
     // 会话即认领。残留边界：两窗口同时 connecting（尤其同一 host）时无法区分
     // 归属，可能双弹框——已知边界，暂不修。
-    return ec().sessions.value.some(s => s.status === 'connecting');
+    return ec().sessions.value.some(s => s.status === 'connecting' && !s.manualDisconnect);
   }
-  // host key 事件按主机路由：payload.host_port 形如 "host:port"（Rust
-  // HostKeyVerifyEvent 无 rename_all，序列化字段名即 host_port）。优先
-  // host:port 全等（asset.port 经 normalizeAsset 默认 22），回退去端口
-  // 等值比较。
-  return ec().sessions.value.some(s => {
-    if (s.status !== 'connecting') return false;
-    const a = s.asset;
-    if (!a?.host) return false;
-    if (a.port && hostPort === `${a.host}:${a.port}`) return true;
-    return String(hostPort).replace(/:\d+$/, '') === a.host;
-  });
+  return ec().sessions.value.some(s => s.status === 'connecting' && !s.manualDisconnect
+    && hostPort === `${s.asset.host}:${s.asset.port}`);
+}
+
+function hostKeySession(prompt: HostKeyVerifyPayload) {
+  const candidates = ec().sessions.value.filter(s => s.status === 'connecting'
+    && !s.manualDisconnect && prompt.host_port === `${s.asset.host}:${s.asset.port}`
+    && (prompt.attempt_id ? s.connectAttemptId === prompt.attempt_id : !s.connectAttemptId));
+  return candidates.length === 1 ? candidates[0] : undefined;
 }
 
 // host key / keyboard 共用 handler：ensureHostKeyListeners 与
 // setupEventListeners 两个注册点引用同一份，路由守卫只写一处。
 export function onHostKeyVerifyEvent(event: TauriEvent) {
   const payload = (event?.payload || null) as HostKeyVerifyPayload | null;
-  if (!ownsConnectPrompt(payload?.host_port)) return;
+  if (!payload?.request_id) return;
+  const owner = hostKeySession(payload);
+  if (!owner) return;
+  const previous = ec().hostKeyPrompt.value;
+  if (previous) {
+    if (previous.request_id !== payload.request_id) {
+      void invokeBackend('ssh_confirm_host_key', { requestId: payload.request_id, accepted: false }).catch(() => null);
+    }
+    return;
+  }
   ec().hostKeyPrompt.value = payload;
-  // 展示用资产：host key 事件只来自真实会话的连接（回落分支已删），用本窗口
-  // 选中资产（多窗口下 connecting 会话即本窗口发起，归属一致）。
-  ec().setModal({ type: 'hostKeyVerify', asset: ec().selectedAsset() });
+  ec().setModal({ type: 'hostKeyVerify', asset: owner.asset });
 }
 
 export function onKeyboardInteractiveEvent(event: TauriEvent) {
@@ -198,13 +205,17 @@ export async function disposeEventListeners() {
 // Host key / keyboard resolve
 // ============================================================
 export async function resolveHostKeyPrompt(requestId: string, accepted: boolean) {
+  const ctx = ec();
+  const prompt = ctx.hostKeyPrompt.value;
+  if (prompt?.request_id !== requestId) return;
+  const accept = accepted && Boolean(hostKeySession(prompt));
+  ctx.hostKeyPrompt.value = null;
+  if (ctx.modalType() === 'hostKeyVerify') ctx.setModal({ type: null, asset: null });
   try {
-    await invokeBackend('ssh_confirm_host_key', { requestId, accepted });
+    await invokeBackend('ssh_confirm_host_key', { requestId, accepted: accept });
   } catch (error) {
-    ec().announce('主机密钥响应失败：' + errorMessage(error));
+    if (accepted) ctx.announce('主机密钥响应失败：' + errorMessage(error));
   }
-  ec().hostKeyPrompt.value = null;
-  if (!accepted) ec().setModal({ type: null, asset: null });
 }
 
 export async function resolveKeyboardPrompt(requestId: string, responses: string[]) {

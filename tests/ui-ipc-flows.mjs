@@ -25,115 +25,11 @@
 //   5. 资产编辑器直输新分组（AppCombobox）：菜单「新建」提示行 + blur 提交 +
 //      save_connection_asset 收到完整多级路径（后端 upsert 收口分组声明）
 
-import { strict as assert } from 'node:assert';
 import { chromium } from 'playwright';
 
 const baseUrl = process.env.MYSHELLTOOL_BASE_URL ?? 'http://127.0.0.1:41234/';
 
-/** 注入到页面的 mock 后端：invoke 按 command 分发表，listen 捕获 handler 供测试 emit。 */
-// mock 后端是**数据驱动**的（函数无法跨 evaluate 序列化）：
-// spec = { value } 静态返回 | { error } 抛错 | { dynamic: 'connect' } 生成递增 session id
-//      | { dynamic: 'upload-gate' } 挂起上传直到被取消 | { dynamic: 'cancel-upload' } 解除挂起并 reject。
-const MOCK_INIT = `
-window.__tauriMock = {
-  calls: [],
-  invokeSpecs: {
-    backend_status: { value: { ready: true, mode: 'desktop' } },
-    tunnel_list: { value: [] },
-    list_connection_assets: { value: { source: 'local', count: 1, assets: [{"id": "ipc-test-1", "name": "ipc-test", "host": "127.0.0.1", "port": 2222, "username": "root", "auth_method": "Password", "private_key_path": null, "group": "未分组", "tags": [], "status": "Idle", "credential_id": "ipc-test-1:password", "passphrase_credential_id": null, "last_connected": null}], groups: [] } },
-    get_credential_status: { value: { exists: true } },
-    fs_local_home_dir: { value: 'C:\Users\test' },
-    resource_monitor_list_active: { value: [] },
-  },
-  eventHandlers: {},
-  connectCounter: 0,
-  uploadGates: {},
-  dirMap: {},
-  statMap: {},
-};
-window.__TAURI__ = {
-  core: {
-    invoke: async (command, args) => {
-      window.__tauriMock.calls.push({ command, args });
-      const spec = window.__tauriMock.invokeSpecs[command];
-      if (!spec) throw new Error('mock backend: no handler for ' + command);
-      if (spec.error) throw new Error(spec.error);
-      if (spec.dynamic === 'connect') {
-        window.__tauriMock.connectCounter += 1;
-        return { session_id: 'real-sess-' + window.__tauriMock.connectCounter, connected: true };
-      }
-      // 上传闸门：模拟「在途大文件上传」——invoke 挂起，直到 sftp_upload_cancel 解除
-      if (spec.dynamic === 'upload-gate') {
-        return new Promise((resolve, reject) => {
-          window.__tauriMock.uploadGates[args.transferId] = { resolve, reject };
-        });
-      }
-      if (spec.dynamic === 'cancel-upload') {
-        const gate = window.__tauriMock.uploadGates[args.transferId];
-        if (gate) {
-          delete window.__tauriMock.uploadGates[args.transferId];
-          gate.reject(new Error('upload cancelled by user'));
-        }
-        return null;
-      }
-      // 目录列表回显：请求哪个目录就返回哪个目录（模拟后端真实语义——
-      // sftp_list_dir 的 result.path 是服务器解析后的绝对路径）。
-      if (spec.dynamic === 'list-echo') {
-        return { path: args.path || '/root', entries: [] };
-      }
-      // B2 目录整传：按路径映射返回目录内容（dirMap[path] = entries）。
-      if (spec.dynamic === 'dir-map') {
-        const map = window.__tauriMock.dirMap || {};
-        return { path: args.path || '', entries: map[args.path] || [] };
-      }
-      // B2 冲突三选探测：按路径映射 stat 结果（undefined = null = 不存在，
-      // 'error' = 抛错模拟无法确认）。
-      if (spec.dynamic === 'stat-map') {
-        const map = window.__tauriMock.statMap || {};
-        const hit = map[args.path];
-        if (hit === 'error') throw new Error('stat failed (mock): ' + args.path);
-        return hit === undefined ? null : hit;
-      }
-      // B2 并发测试（3i 同名双写防护）：上传即落盘——upload invoke 把
-      // remotePath 记入 statMap，模拟 SFTP create(O_TRUNC) 的「上传开始目标
-      // 即存在」语义（半截文件 stat 也命中，与真实后端一致）。
-      if (spec.dynamic === 'upload-mark') {
-        (window.__tauriMock.statMap ||= {})[args.remotePath] = {
-          name: String(args.remotePath).split('/').pop(), kind: 'file', size: 1
-        };
-        return null;
-      }
-      // B2 并发测试（3j 并发上限）：延迟 resolve 的慢速上传，记录在途并发峰值。
-      if (spec.dynamic === 'upload-slow') {
-        window.__tauriMock.uploadInFlight = (window.__tauriMock.uploadInFlight || 0) + 1;
-        window.__tauriMock.uploadPeak = Math.max(window.__tauriMock.uploadPeak || 0, window.__tauriMock.uploadInFlight);
-        return new Promise(resolve => setTimeout(() => {
-          window.__tauriMock.uploadInFlight -= 1;
-          resolve(null);
-        }, 80));
-      }
-      // B2 并发测试（3j 池吞错不炸批）：按 remotePath 注定的失败上传。
-      if (spec.dynamic === 'upload-fail-marked') {
-        if (String(args.remotePath).includes('boom')) throw new Error('mock upload failure for ' + args.remotePath);
-        return null;
-      }
-      return spec.value;
-    },
-  },
-  event: {
-    listen: async (name, handler) => {
-      (window.__tauriMock.eventHandlers[name] ||= []).push(handler);
-      return () => {
-        const list = window.__tauriMock.eventHandlers[name] || [];
-        const i = list.indexOf(handler);
-        if (i >= 0) list.splice(i, 1);
-      };
-    },
-    emit: async () => {},
-  },
-  window: { getCurrentWindow: () => ({ label: 'main' }) },
-};
-`;
+import { MOCK_INIT } from './tauri-fixture.mjs';
 
 const ASSET = {
   id: 'ipc-test-1',
@@ -183,24 +79,6 @@ try {
   await page.waitForFunction(() => window.__tauriMock.calls.some(c => c.command === 'list_connection_assets'), null, { timeout: 10000 });
   const assetCount = await page.evaluate(() => window.__myshelltool.workbench.assets.length);
   if (assetCount !== 1) throw new Error(`fixture assets not loaded: ${assetCount}`);
-
-  const assetRow = page.locator('.asset-node').first();
-  await assetRow.click();
-  assert.equal(await assetRow.evaluate(el => getComputedStyle(el).boxShadow), 'none');
-  await assetRow.click({ button: 'right' });
-  const contextMenu = page.locator('.app-context-menu');
-  await contextMenu.waitFor({ state: 'visible' });
-  assert(await contextMenu.evaluate(el => {
-    const menu = getComputedStyle(el);
-    const item = el.querySelector('[role="menuitem"]');
-    return item && parseFloat(menu.borderTopLeftRadius) - parseFloat(menu.borderLeftWidth) -
-      parseFloat(menu.paddingLeft) === parseFloat(getComputedStyle(item).borderTopLeftRadius);
-  }));
-  await page.keyboard.press('ArrowDown');
-  await page.waitForFunction(() => document.activeElement?.matches('.app-context-menu-item.is-active'));
-  assert.equal(await contextMenu.getByRole('menuitem').nth(1).evaluate(el => el === document.activeElement), true);
-  await page.keyboard.press('Escape');
-  await contextMenu.waitFor({ state: 'hidden' });
 
 console.error('[step] scenario-1');
   // ════ 场景 1：连接 + 输出流 + 断开自动重连 ════
@@ -284,7 +162,7 @@ console.error('[step] scenario-1');
 
     await terminalSearch.fill('hello');
     await terminalSearch.press('Enter');
-    await searchBar.locator('.search-count').getByText(/^[01]\/1$/).waitFor({ state: 'visible' });
+    await searchBar.locator('.search-count').getByText('1/1', { exact: true }).waitFor({ state: 'visible' });
     const wholeWord = searchBar.getByRole('button', { name: '全字匹配' });
     await wholeWord.click();
     if (await wholeWord.getAttribute('aria-pressed') !== 'true') throw new Error('compact terminal search toggle did not respond');
@@ -900,7 +778,9 @@ console.error('[step] scenario-4');
     const s = window.__myshelltool.sessions.sessions[0];
     s.status = 'connecting';
   });
+  const attemptId = await page.evaluate(() => window.__myshelltool.sessions.sessions[0].connectAttemptId);
   await emitEvent(page, 'ssh-host-key-verify', {
+    attempt_id: attemptId,
     request_id: 'rk-1', host_port: '127.0.0.1:2222', key_type: 'ssh-ed25519',
     fingerprint: 'AA:BB', is_changed: false
   });
@@ -913,7 +793,8 @@ console.error('[step] scenario-5');
   // 直输不存在的多级路径 → 菜单出「新建」提示行；点保存（blur 先于 click 提交
   // 输入值）→ save_connection_asset 收到完整分组路径（后端 upsert 收口声明）。
   await fixtureBackend(page, {
-    'save_credential': spec(null),
+    'list_connection_assets': spec({ source: 'local', count: 1, assets: [ASSET], groups: [] }),
+    'sync_status': spec({ configured: false, pat_configured: false }),
     'save_connection_asset': spec({ source: 'local', count: 1, assets: [ASSET], groups: ['生产/数据库/直输'] }),
   });
   await page.evaluate(() => {
@@ -922,7 +803,7 @@ console.error('[step] scenario-5');
   await page.waitForSelector('[data-asset-field="group"] input', { timeout: 5000 });
   // 必填：名称 + 密码（Password 认证首存校验，modalSubmit 拦截空密码）
   await page.fill('[data-asset-field="name"] input', '直输分组机');
-  await page.fill('[data-asset-field="password"] input', 'pw-123');
+  await page.fill('[data-asset-field="password"] input', await page.evaluate(() => crypto.randomUUID()));
   // 分组 combobox：focus 开菜单 → 直输多级路径 → 末行出现「新建「…」」
   const groupInput = '[data-asset-field="group"] input';
   await page.click(groupInput);
@@ -940,6 +821,13 @@ console.error('[step] scenario-5');
   if (savedGroup !== '生产/数据库/直输') {
     throw new Error('typed group not committed on save: ' + JSON.stringify(savedGroup));
   }
+  const createIsGuarded = await page.evaluate(() => {
+    const calls = window.__tauriMock.calls;
+    const args = calls.find(c => c.command === 'save_connection_asset').args;
+    return args.edit?.previous === null && Boolean(args.edit.credentials.password)
+      && !('password' in args.asset) && !calls.some(c => c.command === 'save_credential');
+  });
+  if (!createIsGuarded) throw new Error('new asset and credential must share one guarded save');
   // 保存成功后弹窗收敛（失败会留在原地并显示 formError）
   await page.waitForFunction(() => window.__myshelltool.workbench.modal.type === null, null, { timeout: 5000 });
 

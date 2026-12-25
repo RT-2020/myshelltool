@@ -23,7 +23,7 @@ export interface CrossWindowSyncUiStore {
 
 export interface CrossWindowSyncAssetsStore {
   assets: Array<{ id?: string }>;
-  reloadAssets(options?: { broadcast?: boolean }): Promise<void>;
+  reloadAssets(options?: { broadcast?: boolean }): Promise<boolean>;
 }
 
 export type CrossWindowSyncAnnounce = (message: string, options?: { level?: string }) => unknown;
@@ -44,7 +44,8 @@ export async function installCrossWindowSync(
   ui: CrossWindowSyncUiStore,
   assets: CrossWindowSyncAssetsStore,
   announce: CrossWindowSyncAnnounce,
-  assetMode: boolean
+  assetMode: boolean,
+  onExternalAssetsChanged: () => void
 ): Promise<void> {
   const myAssetId = assetMode ? assetWindowId() : null;
 
@@ -56,9 +57,12 @@ export async function installCrossWindowSync(
 
   const assetsUn = await listenBackendEvent(CROSS_WINDOW_EVENTS.ASSETS_CHANGED, event => {
     if (isCrossWindowEventFromSelf(event.payload)) return;
+    // 先让旧确认失效，不等待列表回读。资产窗口不负责云端检查。
+    if (!assetMode) onExternalAssetsChanged();
     assets
       .reloadAssets({ broadcast: false })
-      .then(() => {
+      .then(applied => {
+        if (!applied) return;
         // 资产窗口：本资产已被删除 → 壳组件走关窗流程（在途传输/未保存编辑器
         // 守卫仍生效，不静默销毁丢数据）。
         if (assetMode && myAssetId && !assets.assets.some(asset => asset.id === myAssetId)) {

@@ -53,25 +53,30 @@ export async function attachSessionStream(session: SessionEntry) {
     : null;
   if (freshAsset) session.asset = freshAsset;
   const asset = session.asset;
-  // 清理上一次连接的监听（重连时旧 ssh-output-/ssh-closed- 监听必须先解绑）。
-  // unlisten 已 async 化：await 完成，rejection 吞掉不阻断重连。
-  if (typeof session.unlisten === 'function') {
-    try { await session.unlisten().catch(() => null); } catch (_) { /* noop */ }
-    session.unlisten = null;
-  }
-  const prevRealId = String(session.sessionId).startsWith('pending-') ? null : session.sessionId;
-  // 覆盖 sessionId 前记录旧值：重连场景 activeSessionId 仍指向旧 id，成功后需
-  // 据此恢复激活态，否则 activeSession 严格 find 落空 → 终端区空白/错误卡片消失。
-  const previousSessionId = session.sessionId;
-  session.sessionId = 'pending-' + asset.id + '-' + Date.now();
-  if (prevRealId) await invokeBackend('ssh_disconnect', { sessionId: prevRealId }).catch(() => null);
+  // 首连保留创建时的占位 ID。每次重连先同步更新活动 ID，避免等待、失败和取消时找不到标签。
+  const previous = session.sessionId;
+  const prevRealId = previous.startsWith('pending-') ? null : previous;
+  const pending = prevRealId ? 'pending-' + crypto.randomUUID() : previous;
+  session.sessionId = pending;
+  // 失败后手动重试可能沿用同一个占位标签。每次握手都需要独立的验证标识。
+  const attemptId = crypto.randomUUID();
+  session.connectAttemptId = attemptId;
+  if (ctx.activeSessionId.value === previous) ctx.activeSessionId.value = pending;
   session.status = 'connecting';
   session.connectError = null;
+  const attached = () => !session.manualDisconnect && ctx.sessions.value.includes(session);
+  const current = () => attached() && session.sessionId === pending && session.connectAttemptId === attemptId;
+  const unlisten = session.unlisten;
+  session.unlisten = null;
+  if (unlisten) await unlisten().catch(() => null);
+  if (prevRealId) await invokeBackend('ssh_disconnect', { sessionId: prevRealId }).catch(() => null);
+  if (!current()) return false;
   const cols = session.term.cols && session.term.cols > 0 ? session.term.cols : 80;
   const rows = session.term.rows && session.term.rows > 0 ? session.term.rows : 24;
   let realSessionId: string | null = null;
   try {
     const result = await invokeBackend<SshConnectResult>('ssh_connect', {
+      attemptId,
       host: asset.host,
       port: asset.port,
       username: asset.username,
@@ -88,6 +93,10 @@ export async function attachSessionStream(session: SessionEntry) {
       cols,
       rows
     });
+    if (!current()) {
+      if (result.connected) await invokeBackend('ssh_disconnect', { sessionId: result.session_id }).catch(() => null);
+      return false;
+    }
     if (!result.connected) {
       // 失败保留 session：status='error' + connectError，错误卡片展示后可重试/编辑/关闭
       session.status = 'error';
@@ -97,17 +106,12 @@ export async function attachSessionStream(session: SessionEntry) {
       return false;
     }
     realSessionId = result.session_id;
-    // 竞态守卫：连接期间会话可能已被 cancelConnect/removeSessionEntry 移除，
-    // 成功后立即断开新会话，避免后端遗留孤儿 SSH 会话（无监听器可清理）。
-    if (!ctx.sessions.value.includes(session)) {
-      await invokeBackend('ssh_disconnect', { sessionId: realSessionId }).catch(() => null);
-      return false;
-    }
-    const wasActive = ctx.activeSessionId.value === previousSessionId;
+    const wasActive = ctx.activeSessionId.value === pending;
     session.sessionId = realSessionId;
     if (wasActive) ctx.activeSessionId.value = realSessionId;
     session.status = 'connected';
     await registerSessionStream(session);
+    if (!attached() || session.sessionId !== realSessionId || session.status !== 'connected') return false;
     ctx.showOnlyActiveTerminal();
     // 通知文件面板：该资产已连接，空态时自动加载远程目录
     try {
@@ -126,7 +130,9 @@ export async function attachSessionStream(session: SessionEntry) {
     ctx.announce('已连接：' + asset.name, { level: 'success' });
     return true;
   } catch (error) {
+    if (!attached() || session.connectAttemptId !== attemptId || session.sessionId !== (realSessionId ?? pending)) return false;
     if (realSessionId) await invokeBackend('ssh_disconnect', { sessionId: realSessionId }).catch(() => null);
+    if (!attached()) return false;
     session.status = 'error';
     session.connectError = errorMessage(error);
     session.term.writeln('\x1b[31mError: ' + errorMessage(error) + '\x1b[0m\r\n');
@@ -141,7 +147,7 @@ export async function registerSessionStream(session: SessionEntry) {
   const ctx = sc();
   const { asset, term } = session;
   const realSessionId = session.sessionId;
-  const decoder = new TextDecoder('utf-8', { stream: true } as unknown as TextDecoderOptions);
+  const decoder = new TextDecoder('utf-8');
   session.decoder = decoder;
   const oscParser = createOscParser(
     title => { session.oscTitle = title; },
@@ -152,16 +158,21 @@ export async function registerSessionStream(session: SessionEntry) {
       } catch (_) { /* noop */ }
     }
   );
+  const current = () => !session.manualDisconnect && session.sessionId === realSessionId && ctx.sessions.value.includes(session);
   const outputUnlisten = await listenBackendEvent('ssh-output-' + realSessionId, event => {
+    if (!current()) return;
     const data = event.payload as number[] | null | undefined;
     if (data && data.length > 0) {
-      const text = decoder.decode(new Uint8Array(data));
+      const text = decoder.decode(new Uint8Array(data), { stream: true });
       oscParser.feed(text);
       term.write(text);
     }
   });
   const closedUnlisten = await listenBackendEvent('ssh-closed-' + realSessionId, event => {
+    if (!current() || session.status !== 'connected') return;
     const reason = typeof event.payload === 'string' && event.payload ? event.payload : 'unknown';
+    const tail = decoder.decode();
+    if (tail) term.write(tail);
     session.status = 'disconnected';
     term.writeln('\r\n\x1b[31m[myshelltool] 远程连接已关闭 (' + reason + ')。\x1b[0m');
     ctx.announce('远程连接已关闭：' + asset.name + '（' + reason + '）', { level: 'warn' });
@@ -170,7 +181,14 @@ export async function registerSessionStream(session: SessionEntry) {
       ctx.onSessionClosed(asset.id);
     } catch (_) { /* noop */ }
     scheduleSessionReconnect(session, reason);
+  }).catch(async error => {
+    await outputUnlisten();
+    throw error;
   });
+  if (!current()) {
+    await Promise.allSettled([outputUnlisten(), closedUnlisten()]);
+    return;
+  }
   // 组合句柄 async 化：跨窗口迁移路径需 await 两个 unlisten 完成后再移除
   // session（防旧窗口残留监听造成双写）；现有调用方不 await 也不破坏。
   session.unlisten = async () => {
@@ -194,17 +212,16 @@ export function scheduleSessionReconnect(session: SessionEntry, reason: string) 
       // 服务器（nologin / shell 立即退出 / 建连后数秒断网）会让「成功→清零→又断」
       // 无限循环（1s 一次登录风暴）。改为启动稳定窗口：窗口内不再断开才归零，
       // 窗口内又断则计数保留、退避继续往后走，4 次后如实报「请手动重连」。
-      const windowMs = autoReconnect.markConnected();
-      session.reconnectAttempt = 0;
-      ctx.announce('已恢复连接：' + session.asset.name, { level: 'success' });
-      // 稳定窗口结束后再确认一次（用户能据此区分「真的稳了」与「又掉了」）
-      setTimeout(() => {
-        if (session.manualDisconnect || !ctx.sessions.value.includes(session)) return;
-        if (session.status === 'connected') {
+      const connectedId = session.sessionId;
+      autoReconnect.markConnected(() => {
+        if (session.sessionId === connectedId && session.status === 'connected'
+          && !session.manualDisconnect && ctx.sessions.value.includes(session)) {
           ctx.announce('连接已稳定：' + session.asset.name, { level: 'success' });
         }
-      }, windowMs);
-    } else if (!session.manualDisconnect && ctx.sessions.value.includes(session)) {
+      });
+      session.reconnectAttempt = 0;
+      ctx.announce('已恢复连接：' + session.asset.name, { level: 'success' });
+    } else if (session.status === 'error' && !session.manualDisconnect && ctx.sessions.value.includes(session)) {
       // 本次失败 → 排队下一次尝试（onAttempt 更新计数，4 次后 onExhausted）
       autoReconnect.schedule(doReconnect);
     }

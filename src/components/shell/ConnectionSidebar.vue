@@ -34,7 +34,7 @@ import { normalizeSessionStatus, pickDominantSessionStatus } from '@/lib/session
 import { openAssetWindow } from '@/lib/assetWindows';
 import { useAssetDnd } from '@/composables/useAssetDnd';
 import { useSidebarContextMenu } from '@/composables/useSidebarContextMenu';
-import { parseSshTarget } from '@/lib/parseSshTarget';
+import { validateSshTarget } from '@/lib/parseSshTarget';
 import { errorMessage } from '@/lib/errorMessage';
 import type { AssetListResult, GroupTreeNode, NormalizedConnectionAsset } from '@/types/domain';
 
@@ -274,10 +274,6 @@ function openAssetDetached(asset: NormalizedConnectionAsset) {
 // Quick connect parser — `ssh user@host[:port]`
 // 解析逻辑抽到 lib/parseSshTarget（与 ui store 全局搜索共用，含 IPv6 括号形式）
 // ============================================================
-function parseQuickConnect(input: string): QuickConnectTarget | null {
-  return parseSshTarget(input);
-}
-
 // 快速连接解析失败就地提示（输入变化即清除）
 const quickConnectError = ref('');
 
@@ -287,20 +283,16 @@ function onQuickConnectInput(event: Event) {
 }
 
 function onQuickConnectEnter() {
-  const parsed = parseQuickConnect(props.quickConnectInput);
-  if (parsed) {
-    quickConnectError.value = '';
-    emit('quick-connect', parsed);
-    emit('update:quickConnectInput', '');
+  const input = props.quickConnectInput.trim();
+  if (!input) return;
+  const parsed = validateSshTarget(input);
+  if (typeof parsed === 'string') {
+    quickConnectError.value = parsed;
     return;
   }
-  // 非空输入解析失败 → 输入框下方红字提示 + warn toast；
-  // 解析成功后的落盘（saveAsset）由父级 WorkbenchShell 处理，本组件不做。
-  const input = (props.quickConnectInput || '').trim();
-  if (input) {
-    quickConnectError.value = '格式：ssh user@host[:port]';
-    workbench.announce('快速连接格式错误：应为 ssh user@host[:port]', { level: 'warn' });
-  }
+  quickConnectError.value = '';
+  emit('quick-connect', parsed);
+  emit('update:quickConnectInput', '');
 }
 
 // ============================================================
@@ -556,7 +548,8 @@ provide('connectionSidebar', {
           placeholder="ssh user@host[:port]"
           spellcheck="false"
           aria-label="快速连接"
-          aria-describedby="quick-connect-error"
+          :aria-invalid="!!quickConnectError"
+          :aria-describedby="quickConnectError ? 'quick-connect-error' : undefined"
           @input="onQuickConnectInput"
           @keydown.enter.prevent="onQuickConnectEnter"
         />

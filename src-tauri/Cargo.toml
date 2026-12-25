@@ -73,11 +73,18 @@ rand = "0.8"
 encoding_rs = "0.8"
 # MCP 文件传输校验和计算
 sha2 = "0.10"
+# Gist 的已有备份使用 Git 非强制推送，以远端提交为写入前提。
+git2 = { version = "0.21", default-features = false, features = ["https"] }
+tempfile = "3"
+# 与 reqwest 共用同一套自动代理及排除规则，Git 传输兼容 Windows 系统代理。
+hyper-util = { version = "0.1", features = ["client-proxy", "client-proxy-system"] }
 
 # Windows-only：凭据存储 DPAPI 加密（v1.3 SecretStore 升级）。
 # SecretCodec trait 在 core 层，DPAPI 实现在此（cfg(windows)）。
 [target.'cfg(windows)'.dependencies]
 windows-dpapi = "0.1"
+# 读取 Windows 明确提供的启动位置，复用现有依赖树中的版本和特性。
+windows-sys = { version = "0.61.2", features = ["Win32_System_Threading"] }
 
 # 【v2.8 backlog #2 根治】vendored fork：非 UTF-8 文件名的可逆编解码
 # （U+E000+b ↔ 字节 b，见 third-party/russh-sftp/src/buf.rs 补丁注释）。

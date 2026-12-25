@@ -16,7 +16,7 @@
  *
  * 未配置账号/同步时只展示对应的单一步骤（登录卡 / 创建表单），不展示动作与设置。
  */
-import { onMounted } from 'vue';
+import { watch } from 'vue';
 import { storeToRefs } from 'pinia';
 import { useWorkbenchStore } from '@/stores/workbench';
 import SyncStatusRail from '@/components/shell/SyncStatusRail.vue';
@@ -29,12 +29,10 @@ import PatConfigCard from '@/components/shell/PatConfigCard.vue';
 const store = useWorkbenchStore();
 const { syncConfigured, syncConflict, githubPatConfigured } = storeToRefs(store);
 
-// 打开本页时刷一次真实状态 + 探一次远端：面板上的每个字都该是当前值，
-// 而不是启动那一刻的快照（上次同步时间、是否待推送、云端有没有新版本）。
-onMounted(() => {
-  store.syncRefreshStatus();
-  store.syncCheckRemoteUpdates({ announce: false });
-});
+const props = withDefaults(defineProps<{ active?: boolean }>(), { active: true });
+watch(() => props.active, active => {
+  if (active) void store.syncCheckRemoteUpdates({ announce: false });
+}, { immediate: true });
 </script>
 
 <template>
@@ -43,7 +41,7 @@ onMounted(() => {
          未配置时 SyncActionBar 自行隐藏，这里只剩状态读数 —— 结构一致，不出现两张卡。 -->
     <section class="sync-surface">
       <SyncStatusRail />
-      <SyncActionBar />
+      <SyncActionBar v-if="!syncConflict" />
     </section>
 
     <!-- 冲突优先：它是唯一需要用户在两个数据版本之间做决定的状态 -->
