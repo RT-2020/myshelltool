@@ -211,6 +211,27 @@ async fn fixed_diagnostic_checks_stdout_and_ssh_receipts_independently() {
 }
 
 #[tokio::test]
+async fn shell_command_returns_separate_output_and_real_nonzero_exit_status() {
+    let fixture = fixture::start(&Handle::current()).unwrap();
+    let mut transport = spawn(&Handle::current(), options(&fixture));
+    wait_for_fingerprint(&mut transport, &fixture).await;
+    assert!(transport.answer_host_key(true));
+    assert!(matches!(next_event(&mut transport).await, TransportEvent::Connected));
+    let command = "printf synthetic-command-output; exit 7";
+    let diagnostics = transport.diagnostic_client();
+    let revoked = CancellationToken::new();
+    revoked.cancel();
+    assert!(diagnostics.approved_shell(command.into(), revoked).await.is_err());
+    let result = diagnostics
+        .approved_shell(command.into(), CancellationToken::new())
+        .await
+        .unwrap();
+    assert_eq!(result.exit_code, 7);
+    assert_eq!(result.stdout, "synthetic-command-output");
+    assert_eq!(result.stderr, "synthetic-command-warning");
+}
+
+#[tokio::test]
 async fn sudo_service_sends_one_password_only_for_the_exact_stderr_prompt() {
     let fixture = fixture::start(&Handle::current()).unwrap();
     let mut transport = spawn(&Handle::current(), options(&fixture));

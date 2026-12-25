@@ -109,21 +109,7 @@ impl Render for Workbench {
                                                 .child(self.files_panel(active, theme, cx)),
                                         ),
                                 )
-                            })
-                            .children(
-                                active
-                                    .filter(|session| session.tunnels_open)
-                                    .and_then(|session| session.tunnels.clone())
-                                    .map(|panel| {
-                                        div()
-                                            .h(px(panes.tunnels))
-                                            .flex_shrink_0()
-                                            .overflow_hidden()
-                                            .border_t_1()
-                                            .border_color(theme.border)
-                                            .child(panel)
-                                    }),
-                            ),
+                            }),
                     )
                     .when(!self.is_summary_collapsed(window), |area| {
                         area.child(self.pane_divider(Divider::Summary, &panes, cx))
@@ -346,19 +332,8 @@ impl Workbench {
             }))
             .children(connected.map(|session| {
                 let id = session.id;
-                panel_toggle_button(
-                    "toggle-tunnel-panel",
-                    IconName::Network,
-                    if session.tunnels_open {
-                        "收起隧道面板"
-                    } else {
-                        "打开隧道面板"
-                    },
-                    session.tunnels_open,
-                    cx,
-                )
-                .on_click(
-                    cx.listener(move |view, _, window, cx| view.toggle_tunnels(id, window, cx)),
+                icon_button("toggle-tunnel-panel", IconName::Network, "打开隧道面板", cx).on_click(
+                    cx.listener(move |view, _, window, cx| view.open_tunnels(id, window, cx)),
                 )
             }))
             .children(self.active_id.map(|id| {

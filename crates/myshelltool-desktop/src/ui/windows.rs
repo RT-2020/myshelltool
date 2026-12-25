@@ -422,9 +422,7 @@ impl Workbench {
         window.open_dialog(cx, move |dialog, _, cx| {
             let theme = WorkspaceTheme::read(cx);
             let owner = owner.clone();
-            dialog
-                .centered()
-                .width(px(460.))
+            myshelltool_desktop::dialog_style::workbench_dialog(dialog, px(460.), theme)
                 .title("原生窗口列表")
                 .child(
                     div()

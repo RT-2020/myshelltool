@@ -21,6 +21,7 @@ const RETENTION_MS: u64 = 30 * 24 * 60 * 60 * 1000;
 const FILE: &str = "audit.json";
 pub(crate) const SUDO_CONFIRMED: &str = "sudo:confirmed";
 pub(crate) const SUDO_UNCONFIRMED: &str = "sudo:unconfirmed";
+pub(crate) const COMMAND_UNCONFIRMED: &str = "command:unconfirmed";
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -64,6 +65,7 @@ impl McpAuditOutcome {
     pub fn label_for(self, operation: Option<Operation>) -> &'static str {
         match (self, operation) {
             (Self::Refused, Some(Operation::ServiceControl)) => "拒绝服务操作请求",
+            (Self::Refused, Some(Operation::SshExec)) => "拒绝远程命令请求",
             (Self::Refused, Some(Operation::SftpRecycle)) => "拒绝文件回收请求",
             (Self::Refused, Some(Operation::SftpUpload | Operation::SftpDownload)) => {
                 "拒绝文件传输请求"
@@ -81,7 +83,6 @@ impl McpAuditOutcome {
 pub struct McpAuditRecord {
     pub timestamp_ms: u64,
     pub outcome: McpAuditOutcome,
-    #[serde(deserialize_with = "deserialize_operation")]
     pub operation: Option<Operation>,
     #[serde(default)]
     pub parameter_summary: Option<String>,
@@ -89,6 +90,12 @@ pub struct McpAuditRecord {
 
 impl McpAuditRecord {
     pub fn outcome_label(&self) -> &'static str {
+        if self.outcome == McpAuditOutcome::ApprovedRemoteCommand
+            && self.operation == Some(Operation::SshExec)
+            && self.parameter_summary.as_deref() == Some(COMMAND_UNCONFIRMED)
+        {
+            return "已批准远程命令，结果待核对";
+        }
         if self.outcome == McpAuditOutcome::ApprovedServiceMutation
             && self.operation == Some(Operation::ServiceControl)
         {
@@ -99,20 +106,6 @@ impl McpAuditRecord {
             }
         }
         self.outcome.label_for(self.operation)
-    }
-}
-
-fn deserialize_operation<'de, D>(deserializer: D) -> Result<Option<Operation>, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    let value = Option::<serde_json::Value>::deserialize(deserializer)?;
-    match value {
-        Some(value) if value.as_str() == Some("ssh_exec") => Ok(None),
-        Some(value) => serde_json::from_value(value)
-            .map(Some)
-            .map_err(serde::de::Error::custom),
-        None => Ok(None),
     }
 }
 

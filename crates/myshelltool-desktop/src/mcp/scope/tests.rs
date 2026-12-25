@@ -299,3 +299,63 @@ async fn native_mcp_scope_rejects_sent_approval_and_revokes_transfer_and_suggest
     assert_eq!(suggestion.state(), editor_write::State::Stale);
     assert!(channel.scope_allows(None, true));
 }
+
+#[tokio::test]
+async fn agent_grants_are_local_revision_bound_and_never_authorize_gui_files() {
+    let profile = Profile::new();
+    let store = McpScopeStore::for_profile(&profile.0);
+    let channel = ApprovalChannel::with_scope(store.clone());
+    let initial = store.read().await;
+    let legacy = store.save(&initial, policy()).await.unwrap();
+    assert!(legacy.grants.is_empty());
+    let grant = AgentGrant {
+        identity: "b".repeat(64),
+        sudo: SudoPolicy::Passwordless,
+    };
+    assert!(
+        store
+            .save_access(&legacy, policy(), vec![grant.clone(), grant.clone()])
+            .await
+            .is_err()
+    );
+    let saved = store
+        .save_access(&legacy, policy(), vec![grant.clone()])
+        .await
+        .unwrap();
+    assert_eq!(store.read().await.grants, vec![grant]);
+    let id = "c".repeat(32);
+    let allowed = Arc::new(AtomicBool::new(true));
+    let current = allowed.clone();
+    let target = asset("approved", "演示", &[])
+        .with_validation(Arc::new(move || current.load(Ordering::Acquire)));
+    channel.set_agents(saved.revision(), vec![(id.clone(), target)]);
+    assert!(channel.agent_allowed(Some(&id)));
+    assert!(!channel.scope_allows(Some(&id), true));
+    let args = serde_json::json!({"asset_id":id,"path":"/tmp/approved.txt"});
+    assert!(
+        channel
+            .request(Operation::SftpRead, args.as_object().cloned())
+            .await
+            .is_err()
+    );
+    let request = tokio::spawn({
+        let channel = channel.clone();
+        async move { channel.request(Operation::ListAssets, None).await.unwrap() }
+    });
+    let prompt = loop {
+        if let Some(prompt) = channel.pending() {
+            break prompt;
+        }
+        tokio::task::yield_now().await;
+    };
+    assert!(channel.respond(prompt.id, Ok(serde_json::json!([]))));
+    let approved = request.await.unwrap();
+    allowed.store(false, Ordering::Release);
+    assert!(channel.finalize(approved, || true).is_err());
+    assert!(!channel.agent_allowed(Some(&id)));
+    allowed.store(true, Ordering::Release);
+    let revoked = store.save_access(&saved, policy(), vec![]).await.unwrap();
+    assert!(revoked.grants.is_empty());
+    assert!(!channel.agent_allowed(Some(&id)));
+    assert!(store.save(&saved, policy()).await.is_err());
+}

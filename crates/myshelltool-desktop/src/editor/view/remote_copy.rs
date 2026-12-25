@@ -129,7 +129,10 @@ impl EditorView {
                         } else {
                             "请输入远程绝对路径。已有普通文件需要审阅并明确确认覆盖。"
                         })
-                        .child(Input::new(&input).aria_label("远程文件路径"))
+                        .child(crate::dialog_style::labeled_field(
+                            "远程文件路径",
+                            Input::new(&input).aria_label("远程文件路径"),
+                        ))
                         .children(error.read(cx).as_ref().map(|error| {
                             div()
                                 .id("editor-copy-path-error")

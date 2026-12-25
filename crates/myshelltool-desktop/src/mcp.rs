@@ -31,7 +31,9 @@ pub use preview::TextPreview;
 pub use preview::shareable_path;
 #[cfg(feature = "desktop")]
 pub(crate) use preview::shareable_text as shareable_transfer_text;
-pub use scope::{McpScopeAsset, McpScopeSnapshot, McpScopeState, McpScopeStore};
+pub use scope::{
+    AgentGrant, McpScopeAsset, McpScopeSnapshot, McpScopeState, McpScopeStore, SudoPolicy,
+};
 pub(crate) mod editor_write;
 #[cfg(any(feature = "desktop", test))]
 pub(crate) mod listing;
@@ -1048,6 +1050,7 @@ mod tests {
             "journal_query",
             "port_listen",
             "service_control",
+            "ssh_exec",
             "tunnel_list",
             "sftp_read_file",
             "file_search",
@@ -1058,7 +1061,7 @@ mod tests {
         ] {
             assert!(advertised.contains(&format!("\"name\":\"{name}\"")));
         }
-        for missing in ["ssh_exec", "ssh_exec_async", "exec_many"] {
+        for missing in ["ssh_exec_async", "exec_many"] {
             assert!(!advertised.contains(&format!("\"name\":\"{missing}\"")));
         }
         let prompts = post(address, "/mcp", &auth, &list("prompts/list")).await;
@@ -1291,13 +1294,37 @@ mod tests {
         let (auth, _) = open_session(&service).await;
         let address = service.address;
         let asset = "1234567890abcdef1234567890abcdef";
-        let removed = serde_json::json!({"jsonrpc":"2.0","id":100,"method":"tools/call","params":{"name":"ssh_exec","arguments":{"asset_id":asset,"command":"synthetic-marker","intent":"synthetic approval test"}}});
+        let command = "printf synthetic-command";
+        let intent = "synthetic approval test";
+        let invoke_shell = |id, arguments| serde_json::json!({
+            "jsonrpc":"2.0", "id":id, "method":"tools/call",
+            "params":{"name":"ssh_exec", "arguments":arguments}
+        });
+        let shell_args = serde_json::json!({"asset_id":asset,"command":command,"intent":intent});
         assert!(
-            post(address, "/mcp", &auth, &removed)
+            post(address, "/mcp", &auth, &invoke_shell(100, shell_args.clone()))
                 .await
-                .contains("isError")
+                .contains("已保存资产")
         );
         assert!(approvals.pending().is_none());
+        let saved = serde_json::from_value(serde_json::json!({
+            "id":"saved-test", "name":"saved-test", "host":"fixture.invalid",
+            "port":22, "username":"fixture", "auth_method":"Password",
+            "group":"", "tags":[], "status":"Idle", "last_connected":""
+        })).unwrap();
+        approvals.set_scope_source(
+            Some(asset),
+            Some(McpScopeAsset::from_asset(&saved).with_validation(Arc::new(|| true))),
+        );
+        for arguments in [
+            serde_json::json!({"asset_id":asset,"command":command}),
+            serde_json::json!({"asset_id":asset,"command":"rm -rf /","intent":intent}),
+            serde_json::json!({"asset_id":"ffffffffffffffffffffffffffffffff","command":command,"intent":intent}),
+        ] {
+            let rejected = post(address, "/mcp", &auth, &invoke_shell(101, arguments)).await;
+            assert!(rejected.contains("\"isError\":true"));
+            assert!(approvals.pending().is_none());
+        }
         let cases = [
             (
                 "service_status",
@@ -1319,6 +1346,7 @@ mod tests {
                 serde_json::json!({"asset_id":asset,"service":"sshd.service","action":"restart"}),
                 Operation::ServiceControl,
             ),
+            ("ssh_exec", shell_args, Operation::SshExec),
         ];
         for (index, (tool, arguments, expected)) in cases.into_iter().enumerate() {
             let request = serde_json::json!({"jsonrpc":"2.0","id":index+1,"method":"tools/call","params":{"name":tool,"arguments":arguments}});
@@ -1343,6 +1371,11 @@ mod tests {
                 }
                 Operation::JournalQuery => assert_eq!(prompt.journal.as_ref().unwrap().limit, 10),
                 Operation::PortListen => assert_eq!(prompt.tcp_only, Some(true)),
+                Operation::SshExec => {
+                    let shell = prompt.shell.as_ref().unwrap();
+                    assert_eq!(shell.command, command);
+                    assert_eq!(shell.intent, intent);
+                }
                 _ => unreachable!(),
             }
             let cancellation = approvals.claim_diagnostic(prompt.id, false).unwrap();
@@ -1353,6 +1386,11 @@ mod tests {
             assert!(cancellation.is_cancelled());
         }
         let audit = service.audit();
+        assert!(audit.iter().any(|entry| {
+            entry.operation == Some(Operation::SshExec)
+                && entry.outcome == McpAuditOutcome::ApprovedRemoteCommand
+                && entry.parameter_summary.is_none()
+        }));
         assert!(
             audit
                 .iter()
@@ -1369,8 +1407,7 @@ mod tests {
         );
         let serialized = serde_json::to_string(&audit).unwrap();
         assert!(
-            !serialized.contains("synthetic-marker")
-                && !serialized.contains("synthetic approval test")
+            !serialized.contains(command) && !serialized.contains(intent)
         );
         service.stop().await;
     }
@@ -1904,23 +1941,27 @@ impl StatusProtocol {
             .then(|| args.as_ref().and_then(process_list_audit_summary))
             .flatten();
         let Some(approvals) = &self.approvals else {
+            if operation == Operation::SshExec {
+                self.audit.record_operation(McpAuditOutcome::Refused, Some(operation));
+            }
             return Err("当前本机 MCP 服务未启用共享。");
         };
         if self.audit.issue().is_some() {
             return Err("审计不可用，未共享数据。");
         }
         let stamp = Self::ingress_scope(context)?;
-        let sudo_approval =
-            (operation == Operation::ServiceControl).then(approval::SudoApproval::default);
+        let remote_approval = matches!(operation, Operation::ServiceControl | Operation::SshExec)
+            .then(approval::RemoteApproval::default);
         let result = tokio::select! {
             biased;
             _ = self.stop.cancelled() => Err("本机 MCP 服务已停止。"),
             _ = context.ct.cancelled() => Err("本次请求已取消。"),
-            result = approvals.request_tracked(operation, args, Some(stamp), sudo_approval.as_ref()) => result,
+            result = approvals.request_tracked(operation, args, Some(stamp), remote_approval.as_ref()) => result,
         };
-        let using_sudo = sudo_approval
+        let claimed = remote_approval
             .as_ref()
-            .is_some_and(|approval| approvals.sudo_was_claimed(approval));
+            .is_some_and(|approval| approvals.remote_was_claimed(approval));
+        let using_sudo = claimed && operation == Operation::ServiceControl;
         let result = result.and_then(|approval| {
             if self.stop.is_cancelled() || context.ct.is_cancelled() {
                 return Err("本次请求已取消。");
@@ -1928,6 +1969,7 @@ impl StatusProtocol {
             approvals.finalize(approval, || {
                 let outcome = match operation {
                     Operation::ServiceControl => McpAuditOutcome::ApprovedServiceMutation,
+                    Operation::SshExec => McpAuditOutcome::ApprovedRemoteCommand,
                     _ => McpAuditOutcome::ApprovedRead,
                 };
                 self.audit.record_operation_with_summary(
@@ -1947,11 +1989,19 @@ impl StatusProtocol {
                     McpAuditOutcome::ApprovedServiceMutation,
                     Some(audit::SUDO_UNCONFIRMED.to_owned()),
                 )
+            } else if claimed && operation == Operation::SshExec {
+                (
+                    McpAuditOutcome::ApprovedRemoteCommand,
+                    Some(audit::COMMAND_UNCONFIRMED.to_owned()),
+                )
             } else {
                 (McpAuditOutcome::Refused, parameter_summary)
             };
             self.audit
                 .record_operation_with_summary(outcome, Some(operation), summary);
+            if claimed && operation == Operation::SshExec {
+                return Err("命令已获批准，但未取得可核实的结果。请核对远端状态后再决定是否重试。");
+            }
         }
         result
     }
@@ -2031,9 +2081,12 @@ impl ServerHandler for StatusProtocol {
                 let schema: JsonObject = serde_json::from_value(operation.schema())
                     .map_err(|_| ErrorData::internal_error("无法生成工具说明。", None))?;
                 let mut description =
-                    format!("{}。需要在原生 MCP 面板单次确认。", operation.label());
+                    format!("{}。按本机授权范围执行，需要确认时会自动提示。", operation.label());
+                if operation == Operation::SshExec {
+                    description.push_str("使用 list_assets 返回的 id，可按需连接。sudo=true 按资产策略执行，禁止索要或传递密码，失败或超时请勿自动重试。");
+                }
                 if operation == Operation::ServiceControl {
-                    description.push_str("用户可在面板为本次操作选择 sudo。请勿索要或传递密码。");
+                    description.push_str("用户可在本机为本次操作选择 sudo。请勿索要或传递密码。");
                 }
                 tools.push(Tool::new(operation.name(), description, Arc::new(schema)));
             }
@@ -2211,6 +2264,11 @@ impl ServerHandler for StatusProtocol {
                     ));
                 }
                 let mut result = CallToolResult::success(blocks);
+                result.structured_content = Some(value);
+                Ok(result.into())
+            }
+            Ok(value) if operation == Some(Operation::SshExec) => {
+                let mut result = CallToolResult::success(vec![ContentBlock::text(value.to_string())]);
                 result.structured_content = Some(value);
                 Ok(result.into())
             }

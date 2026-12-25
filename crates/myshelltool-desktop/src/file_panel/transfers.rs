@@ -2482,7 +2482,10 @@ impl FilePanel {
                 .child(
                     dialog_body(theme)
                         .child("现有目标已保留，请输入同一目录内的新名称。")
-                        .child(Input::new(&input).aria_label("新名称")),
+                        .child(crate::dialog_style::labeled_field(
+                            "新名称",
+                            Input::new(&input).aria_label("新名称"),
+                        )),
                 )
                 .footer(
                     dialog_footer(theme)
@@ -2614,7 +2617,10 @@ fn prompt_merge_rename(
         let cancel = answer.clone();
         workbench_dialog(dialog, px(580.), theme)
             .title("以新名称传输此文件")
-            .child(dialog_body(theme).child(Input::new(&name).aria_label("新的文件名")))
+            .child(dialog_body(theme).child(crate::dialog_style::labeled_field(
+                "新的文件名",
+                Input::new(&name).aria_label("新的文件名"),
+            )))
             .footer(
                 dialog_footer(theme)
                     .child(

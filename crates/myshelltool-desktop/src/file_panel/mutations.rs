@@ -574,8 +574,10 @@ fn show_name_dialog(
             .title(prompt.title)
             .child(
                 dialog_body(theme)
-                    .child(div().text_xs().text_color(theme.muted).child(prompt.label))
-                    .child(Input::new(&input).aria_label(prompt.label))
+                    .child(crate::dialog_style::labeled_field(
+                        prompt.label,
+                        Input::new(&input).aria_label(prompt.label),
+                    ))
                     .child(
                         div()
                             .text_xs()

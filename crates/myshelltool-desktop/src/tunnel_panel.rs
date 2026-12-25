@@ -2,8 +2,9 @@ use std::{rc::Rc, time::Duration};
 
 use crate::tunnel_config::{TunnelBinding, TunnelKind, TunnelTemplate, TunnelTemplateStore};
 use gpui_kit::component::{
-    Sizable,
+    Sizable, WindowExt,
     button::ButtonVariants,
+    dialog::DialogId,
     input::{Input, InputState},
 };
 use gpui_kit::prelude::FluentBuilder;
@@ -14,6 +15,7 @@ use gpui_kit::{
 use tokio::runtime::Handle;
 
 use crate::{
+    dialog_style::workbench_dialog,
     theme::{ButtonCursorExt, MONO_FONT, WorkspaceTheme, pointer_button},
     transport::{
         LocalForwardOptions, RemoteForwardConfig, RemoteForwardOptions, TunnelClient, TunnelHandle,
@@ -49,6 +51,7 @@ struct TunnelRow {
 }
 
 pub struct TunnelPanel {
+    dialog: Option<DialogId>,
     runtime: Handle,
     client: TunnelClient,
     mode: ForwardMode,
@@ -100,7 +103,16 @@ impl TunnelPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        // Only the session owns the panel and its forwarding handles. Losing the
+        // session must also dismiss its dialog without closing another overlay.
+        cx.on_release_in(window, |panel, window, cx| {
+            if let Some(id) = panel.dialog.take() {
+                window.close_dialog_by_id(id, cx);
+            }
+        })
+        .detach();
         Self {
+            dialog: None,
             runtime,
             client,
             mode: ForwardMode::Local,
@@ -130,6 +142,34 @@ impl TunnelPanel {
                 }
             }),
         }
+    }
+
+    pub fn show(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.dialog.is_some() || window.has_active_dialog(cx) {
+            return;
+        }
+        let panel = cx.weak_entity();
+        self.dialog = Some(window.open_dialog(cx, move |dialog, window, cx| {
+            let owner = panel.clone();
+            let content = panel.clone();
+            let size = window.viewport_size();
+            workbench_dialog(
+                dialog,
+                (size.width - px(64.)).min(px(580.)),
+                WorkspaceTheme::read(cx),
+            )
+            .h((size.height - px(80.)).min(px(540.)))
+            .title("SSH 隧道")
+            .on_close(move |_, _, cx| {
+                let _ = owner.update(cx, |panel, _| panel.dialog = None);
+            })
+            .content(move |body, _, _| {
+                body.px_0()
+                    .min_h_0()
+                    .overflow_hidden()
+                    .children(content.upgrade())
+            })
+        }));
     }
 
     pub fn set_remote_config(&mut self, provider: Option<RemoteConfigProvider>) {
@@ -572,7 +612,11 @@ impl Render for TunnelPanel {
             .bg(theme.panel)
             .text_size(px(13.))
             .text_color(theme.text)
-            .child(div().font_weight(FontWeight::SEMIBOLD).child("SSH 隧道"))
+            .child(
+                div()
+                    .text_color(theme.muted)
+                    .child("关闭弹窗后转发继续运行，断开会话时停止。"),
+            )
             .when(!self.templates.is_empty(), |panel| {
                 panel.child(
                     div()
@@ -646,6 +690,7 @@ impl Render for TunnelPanel {
                         })),
                 )
             })
+            .child(crate::dialog_style::section_heading("转发设置", theme))
             .when(self.template_store.is_some(), |panel| {
                 panel.child(form_field("名称", "tunnel-name", &self.name))
             })
@@ -674,40 +719,63 @@ impl Render for TunnelPanel {
                         }),
                 ),
             )
-            .child(div().text_color(theme.muted).child(match self.mode {
-                ForwardMode::Local => "本机只监听 127.0.0.1。端口填写 0 时由系统分配。",
-                ForwardMode::Remote => "远端只监听 127.0.0.1。端口填写 0 时由远端系统分配。",
-                ForwardMode::Socks5 => {
-                    "本机回环 SOCKS5，仅支持 TCP CONNECT。端口填写 0 时由系统分配。"
-                }
-            }))
-            .child(form_field(
-                if self.mode == ForwardMode::Remote {
-                    "远端监听端口"
-                } else {
-                    "本机监听端口"
-                },
-                "tunnel-listen",
-                &self.bind_port,
-            ))
-            .when(self.mode == ForwardMode::Local, |panel| {
-                panel.child(form_field(
-                    "转发目标主机",
-                    "tunnel-target-host",
-                    &self.destination_host,
-                ))
-            })
-            .when(self.mode != ForwardMode::Socks5, |panel| {
-                panel.child(form_field(
-                    if self.mode == ForwardMode::Remote {
-                        "本机服务端口"
-                    } else {
-                        "转发目标端口"
-                    },
-                    "tunnel-target-port",
-                    &self.destination_port,
-                ))
-            })
+            .child(
+                gpui_kit::component::label::Label::new(match self.mode {
+                    ForwardMode::Local => "本机只监听 127.0.0.1。端口填写 0 时由系统分配。",
+                    ForwardMode::Remote => "远端只监听 127.0.0.1。端口填写 0 时由远端系统分配。",
+                    ForwardMode::Socks5 => {
+                        "本机回环 SOCKS5，仅支持 TCP CONNECT。端口填写 0 时由系统分配。"
+                    }
+                })
+                .id("tunnel-mode-hint")
+                .text_sm()
+                .text_color(theme.muted),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .gap_3()
+                    .child(
+                        form_field(
+                            if self.mode == ForwardMode::Remote {
+                                "远端监听端口"
+                            } else {
+                                "本机监听端口"
+                            },
+                            "tunnel-listen",
+                            &self.bind_port,
+                        )
+                        .flex_1()
+                        .min_w(px(112.)),
+                    )
+                    .when(self.mode == ForwardMode::Local, |row| {
+                        row.child(
+                            form_field(
+                                "转发目标主机",
+                                "tunnel-target-host",
+                                &self.destination_host,
+                            )
+                            .flex_1()
+                            .min_w(px(156.)),
+                        )
+                    })
+                    .when(self.mode != ForwardMode::Socks5, |row| {
+                        row.child(
+                            form_field(
+                                if self.mode == ForwardMode::Remote {
+                                    "本机服务端口"
+                                } else {
+                                    "转发目标端口"
+                                },
+                                "tunnel-target-port",
+                                &self.destination_port,
+                            )
+                            .flex_1()
+                            .min_w(px(112.)),
+                        )
+                    }),
+            )
             .child(
                 pointer_button("start-local-forward")
                     .small()
@@ -820,12 +888,9 @@ impl Render for TunnelPanel {
     }
 }
 
-fn form_field(
-    label: &'static str,
-    id: &'static str,
-    input: &Entity<InputState>,
-) -> impl IntoElement {
-    div().flex().flex_col().gap_1().child(label).child(
+fn form_field(label: &'static str, id: &'static str, input: &Entity<InputState>) -> gpui_kit::Div {
+    crate::dialog_style::labeled_field(
+        label,
         Input::new(input)
             .small()
             .accessibility_id(id)

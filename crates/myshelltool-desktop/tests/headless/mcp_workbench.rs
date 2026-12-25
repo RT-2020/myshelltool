@@ -274,19 +274,16 @@ fn post(address: SocketAddrV4, path: &str, headers: &str, body: serde_json::Valu
     reply
 }
 
-#[test]
-fn mcp_service_control_requires_local_opt_in_and_discards_each_sudo_input() {
+fn start_saved_asset_mcp(
+    harness: &mut Harness,
+    remember: bool,
+) -> (
+    myshelltool_desktop::transport::fixture::Fixture,
+    impl Fn(serde_json::Value) -> mpsc::Receiver<String> + use<>,
+) {
     use myshelltool_desktop::transport::fixture;
     use serde_json::json;
 
-    const REFUSED_UNIT: &str = "synthetic-maintenance@sample.service";
-    const UNIT: &str = "sample.service";
-    const ACTION: &str = "restart";
-    const SUDO_INPUT: &str = "本次 sudo 密码";
-    const PASSWORD: &str = "fixturesudopassword";
-    const WRONG_PASSWORD: &str = "syntheticwrongpassword";
-    let profile = Profile::new();
-    let mut harness = Harness::open(&profile);
     harness
         .test
         .simulate_window_resize(harness.window, size(px(1168.), px(744.)));
@@ -322,10 +319,20 @@ fn mcp_service_control_requires_local_opt_in_and_discards_each_sudo_input() {
         server
     });
     let id = harness.dial();
-    harness.accept(id);
+    if remember {
+        harness.click("信任并记住");
+        harness.until("remembered fixture host", |view, _| {
+            view.sessions
+                .iter()
+                .any(|tab| tab.id == id && matches!(tab.state, SessionState::Connected))
+        });
+    } else {
+        harness.accept(id);
+    }
+
     harness.update(|view, window, cx| view.open_mcp(window, cx));
     harness.click("启动 MCP");
-    await_frame(&mut harness, "回环协议握手正常");
+    await_frame(harness, "回环协议握手正常");
     harness.click("复制含令牌的连接地址");
     let endpoint = Zeroizing::new(harness.test.read_from_clipboard().unwrap().text().unwrap());
     let (address, token) = endpoint
@@ -361,7 +368,7 @@ fn mcp_service_control_requires_local_opt_in_and_discards_each_sudo_input() {
         )
         .starts_with("HTTP/1.1 202")
     );
-    let send = |body| {
+    let send = move |body| {
         let path = path.clone();
         let headers = headers.clone();
         let (send, receive) = mpsc::channel();
@@ -370,30 +377,95 @@ fn mcp_service_control_requires_local_opt_in_and_discards_each_sudo_input() {
         });
         receive
     };
-    let current_asset = |harness: &mut Harness, id: u64| {
-        let response = send(json!({"jsonrpc":"2.0","id":id,"method":"resources/read",
-            "params":{"uri":"myshelltool://sessions"}}));
-        await_frame(harness, "共享当前已连接的会话元数据");
-        harness.click("允许本次共享");
-        let reply = await_reply(harness, response, "sharing session metadata");
-        let message = reply
-            .lines()
-            .filter_map(|line| line.strip_prefix("data: "))
-            .filter_map(|data| serde_json::from_str::<serde_json::Value>(data).ok())
-            .find(|message| message["id"] == id)
-            .expect("session resource result");
-        let sessions: serde_json::Value = serde_json::from_str(
-            message["result"]["contents"][0]["text"]
-                .as_str()
-                .expect("session resource text"),
-        )
-        .unwrap();
-        sessions["sessions"][0]["session_id"]
+    (fixture, send)
+}
+
+fn current_asset(harness: &mut Harness, send: &impl Fn(serde_json::Value) -> mpsc::Receiver<String>, id: u64) -> String {
+    use serde_json::json;
+
+    let response = send(json!({"jsonrpc":"2.0","id":id,"method":"resources/read",
+        "params":{"uri":"myshelltool://sessions"}}));
+    await_frame(harness, "共享当前已连接的会话元数据");
+    harness.click("允许本次共享");
+    let reply = await_reply(harness, response, "sharing session metadata");
+    let message = reply
+        .lines()
+        .filter_map(|line| line.strip_prefix("data: "))
+        .filter_map(|data| serde_json::from_str::<serde_json::Value>(data).ok())
+        .find(|message| message["id"] == id)
+        .expect("session resource result");
+    let sessions: serde_json::Value = serde_json::from_str(
+        message["result"]["contents"][0]["text"]
             .as_str()
-            .expect("shared session ID")
-            .to_owned()
-    };
-    let asset = current_asset(&mut harness, 2);
+            .expect("session resource text"),
+    )
+    .unwrap();
+    sessions["sessions"][0]["session_id"]
+        .as_str()
+        .expect("shared session ID")
+        .to_owned()
+}
+
+#[test]
+fn mcp_ssh_exec_reviews_target_and_command_before_running_on_the_saved_asset() {
+    use myshelltool_desktop::transport::fixture;
+    use serde_json::json;
+
+    let profile = Profile::new();
+    let mut harness = Harness::open(&profile);
+    let (fixture, send) = start_saved_asset_mcp(&mut harness, false);
+    let asset = current_asset(&mut harness, &send, 2);
+    let command = "printf synthetic-command-output; exit 7";
+    let intent = "synthetic command review";
+    let request = |id| send(json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":{
+        "name":"ssh_exec","arguments":{"asset_id":asset,"command":command,"intent":intent}
+    }}));
+
+    let denied = request(3);
+    await_frame(&mut harness, command);
+    assert!(harness.has_accessibility_text(&format!(
+        "目标主机 {}，端口 {}，登录用户 {}", fixture::HOST, fixture.port(), fixture::USERNAME,
+    )));
+    assert!(harness.has_accessibility_text(&format!("用途 · {intent}")));
+    assert!(matches!(denied.try_recv(), Err(mpsc::TryRecvError::Empty)));
+    harness.click("拒绝");
+    let denied = await_reply(&mut harness, denied, "refusing shell execution");
+    assert!(denied.contains("\"isError\":true"));
+    assert!(!denied.contains("synthetic-command-output"));
+
+    let approved = request(4);
+    await_frame(&mut harness, "批准并执行命令");
+    assert!(matches!(approved.try_recv(), Err(mpsc::TryRecvError::Empty)));
+    harness.click("批准并执行命令");
+    let reply = await_reply(&mut harness, approved, "running approved shell command");
+    let message = reply.lines()
+        .filter_map(|line| line.strip_prefix("data: "))
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+        .find(|message| message["id"] == 4)
+        .expect("structured shell response");
+    assert_eq!(message["result"]["structuredContent"], json!({
+        "exit_code":7, "stdout":"synthetic-command-output", "stderr":"synthetic-command-warning"
+    }));
+    let audit = fs::read_to_string(profile.path.join("mcp-secrets/audit.json")).unwrap();
+    assert!(audit.contains("approved_remote_command"));
+    assert!(!audit.contains(command) && !audit.contains(intent));
+}
+
+#[test]
+fn mcp_service_control_requires_local_opt_in_and_discards_each_sudo_input() {
+    use myshelltool_desktop::transport::fixture;
+    use serde_json::json;
+
+    const REFUSED_UNIT: &str = "synthetic-maintenance@sample.service";
+    const UNIT: &str = "sample.service";
+    const ACTION: &str = "restart";
+    const SUDO_INPUT: &str = "本次 sudo 密码";
+    const PASSWORD: &str = "fixturesudopassword";
+    const WRONG_PASSWORD: &str = "syntheticwrongpassword";
+    let profile = Profile::new();
+    let mut harness = Harness::open(&profile);
+    let (fixture, send) = start_saved_asset_mcp(&mut harness, false);
+    let asset = current_asset(&mut harness, &send, 2);
 
     let request_service_control = |id, asset: &str, unit: &str| {
         send(
@@ -505,7 +577,7 @@ fn mcp_service_control_requires_local_opt_in_and_discards_each_sudo_input() {
     assert!(reply.contains("\"isError\":true"));
     assert!(!reply.contains(PASSWORD));
     assert!(!harness.has_accessibility_text(&detail));
-    let reopened_asset = current_asset(&mut harness, 7);
+    let reopened_asset = current_asset(&mut harness, &send, 7);
     assert_ne!(reopened_asset, asset);
 
     let elevated = request_service_control(8, &reopened_asset, UNIT);
@@ -1146,4 +1218,136 @@ fn statusbar_mcp_badge_opens_panel_tracks_health_and_stops_on_shutdown() {
         McpAvailability::Unavailable
     );
     assert!(harness.has_accessibility_text("MCP 不可用"));
+}
+
+#[test]
+fn mcp_saved_grant_reuses_gui_then_opens_background_only_after_authorization() {
+    use serde_json::json;
+    let profile = Profile::new();
+    let mut h = Harness::open(&profile);
+    let (fixture, send) = start_saved_asset_mcp(&mut h, true);
+    h.test
+        .simulate_window_resize(h.window, size(px(1250.), px(1820.)));
+    h.click("编辑附加授权范围");
+    await_frame(&mut h, "仅免密");
+    h.click("仅免密");
+    h.click("保存授权范围");
+    await_frame(&mut h, "确认保存范围变更");
+    h.click("确认保存范围变更");
+    await_frame(&mut h, "已保存范围");
+    h.click("关闭 MCP 面板");
+    let list = |h: &mut Harness, id: u64, expected: &str| {
+        let request = send(
+            json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":{"name":"list_assets","arguments":{}}}),
+        );
+        let reply = await_reply(h, request, "listing granted assets");
+        let message = reply
+            .lines()
+            .filter_map(|line| line.strip_prefix("data: "))
+            .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+            .find(|value| value["id"] == id)
+            .unwrap();
+        let data: serde_json::Value =
+            serde_json::from_str(message["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        assert_eq!(data["count"], 1);
+        assert_eq!(data["assets"][0]["sudo"], expected);
+        data["assets"][0].clone()
+    };
+    let asset = list(&mut h, 2, "passwordless");
+    assert_eq!(asset["status"], "Connected");
+    let call = |id: u64, asset: &serde_json::Value, command: &str, sudo: bool| {
+        send(
+            json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":{
+                "name":"ssh_exec","arguments":{"asset_id":asset["id"],"command":command,"sudo":sudo,"intent":"synthetic read"}
+            }}),
+        )
+    };
+    let before = fixture.accepted_connections_for_test();
+    let reply = await_reply(&mut h, call(3, &asset, "whoami", false), "reading via GUI");
+    assert!(reply.contains("sample-account"));
+    assert_eq!(fixture.accepted_connections_for_test(), before);
+    h.update(|view, window, cx| view.close_tab(view.active_id.unwrap(), window, cx));
+    let asset = list(&mut h, 4, "passwordless");
+    assert_eq!(asset["status"], "Idle");
+    let rejected = await_reply(&mut h, call(5, &asset, "rm -rf /", true), "hard block");
+    assert!(rejected.contains("毁灭性"));
+    let denied = call(6, &asset, "whoami; uptime", false);
+    await_frame(&mut h, "批准并执行命令");
+    assert!(!h.has_accessibility_text("编辑附加授权范围"));
+    h.click("拒绝");
+    assert!(await_reply(&mut h, denied, "refusal").contains("isError"));
+    assert_eq!(fixture.accepted_connections_for_test(), before);
+    let request = call(7, &asset, "whoami", true);
+    await_frame(&mut h, "批准并执行命令");
+    assert!(!h.has_accessibility_text("本次 sudo 密码"));
+    h.click("批准并执行命令");
+    let reply = await_reply(&mut h, request, "SSH background sudo");
+    assert!(reply.contains("passwordless-account"));
+    assert_eq!(fixture.accepted_connections_for_test(), before + 1);
+    let change_policy = |h: &mut Harness, label: &str| {
+        h.test.executor().advance_clock(Duration::from_millis(900));
+        h.draw();
+        h.update(|view, window, cx| view.open_mcp(window, cx));
+        await_frame(h, "编辑附加授权范围");
+        h.click("编辑附加授权范围");
+        await_frame(h, label);
+        h.click(label);
+        h.click("保存授权范围");
+        await_frame(h, "确认保存范围变更");
+        h.click("确认保存范围变更");
+        await_frame(h, "已保存范围");
+        h.click("关闭 MCP 面板");
+    };
+    change_policy(&mut h, "有效认证");
+    let stale = await_reply(&mut h, call(8, &asset, "whoami", false), "old grant");
+    assert!(stale.contains("isError"));
+    let asset = list(&mut h, 9, "server");
+    let request = call(10, &asset, "sudo whoami", false);
+    await_frame(&mut h, "批准并执行命令");
+    h.click("批准并执行命令");
+    let reply = await_reply(&mut h, request, "server-authorized sudo");
+    assert!(reply.contains("server-authorized-account"));
+    change_policy(&mut h, "普通权限");
+    let asset = list(&mut h, 11, "disabled");
+    let reply = await_reply(&mut h, call(12, &asset, "whoami", true), "sudo disabled");
+    assert!(reply.contains("未允许本次托管 sudo"));
+    assert_eq!(fixture.accepted_connections_for_test(), before + 2);
+    assert_eq!(fixture.shell_requests_for_test(), 1);
+    assert_eq!(fixture.sudo_input_attempts_for_test(), 0);
+}
+
+#[test]
+fn mcp_shell_managed_service_uses_one_local_password_and_never_passes_it_to_mcp() {
+    use serde_json::json;
+    let profile = Profile::new();
+    let mut h = Harness::open(&profile);
+    let (fixture, send) = start_saved_asset_mcp(&mut h, false);
+    let asset = current_asset(&mut h, &send, 2);
+    h.click("关闭 MCP 面板");
+    let request = send(
+        json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{
+            "name":"ssh_exec","arguments":{"asset_id":asset,"command":"sudo systemctl restart sample.service","intent":"synthetic service review"}
+        }}),
+    );
+    await_frame(&mut h, "使用 sudo");
+    h.click("使用 sudo");
+    await_frame(&mut h, "本次 sudo 密码");
+    let input = h
+        .window
+        .update(&mut h.test, |_, window, _| {
+            window.harness_input_center("本次 sudo 密码")
+        })
+        .unwrap()
+        .unwrap();
+    VisualTestContext::from_window(h.window, &h.test).simulate_click(input, Modifiers::default());
+    h.test.simulate_input(h.window, "fixturesudopassword");
+    h.draw();
+    h.click("确认以 sudo 执行");
+    let reply = await_reply(&mut h, request, "managed shell sudo");
+    assert!(reply.contains("verifiedService"));
+    assert!(!reply.contains("fixturesudopassword"));
+    assert_eq!(fixture.sudo_input_attempts_for_test(), 1);
+    let audit = fs::read_to_string(profile.path.join("mcp-secrets/audit.json")).unwrap();
+    assert!(!audit.contains("fixturesudopassword"));
 }

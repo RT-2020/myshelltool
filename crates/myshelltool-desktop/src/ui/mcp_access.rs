@@ -136,6 +136,159 @@ fn digest<T: serde::Serialize>(value: &T) -> Option<[u8; 32]> {
     Some(Sha256::digest(bytes).into())
 }
 
+impl super::Workbench {
+    pub(super) fn mcp_targets(
+        &self,
+        cx: &gpui_kit::Context<Self>,
+    ) -> Vec<myshelltool_desktop::mcp_panel::AgentTarget> {
+        use myshelltool_desktop::{
+            mcp::McpScopeAsset,
+            mcp_panel::{AgentTarget, McpAssetMetadata},
+        };
+        use std::rc::Rc;
+        if self.asset_book.load_error().is_some() {
+            return vec![];
+        }
+        let (Ok(identity), Ok(profile)) = (&self.identity_store, self.asset_book.data_directory())
+        else {
+            return vec![];
+        };
+        let Ok(hosts) = identity.trusted_hosts() else {
+            return vec![];
+        };
+        let store = self.asset_book.entries();
+        let revision = digest(store);
+        let entries = Rc::new(store.clone());
+        store
+            .assets
+            .iter()
+            .filter_map(|asset| {
+                let saved = SavedMcpIdentity::capture(store, asset)?;
+                let target = Target::from_asset(asset);
+                if !self.allow_remote
+                    && (self.fixture_target().as_ref() != Some(&target)
+                        || jump_host_of(asset).is_some())
+                {
+                    return None;
+                }
+                let mut trusted = vec![];
+                let route = match jump_host_of(asset) {
+                    Some(first) => jump::scoped_route(&store.assets, first, &target).ok()?,
+                    None => vec![],
+                };
+                for item in std::iter::once(asset).chain(route) {
+                    let mut peer = Target::from_asset(item);
+                    peer.host = jump::normalized_host(&peer.host);
+                    let endpoint = peer.endpoint();
+                    let key = hosts
+                        .iter()
+                        .find(|host| host.endpoint == endpoint)?
+                        .key
+                        .clone();
+                    trusted.push((endpoint, key));
+                }
+                let key = trusted.first()?.1.clone();
+                if !self.allow_remote && self.fixture.as_ref()?.fingerprint() != key.fingerprint {
+                    return None;
+                }
+                let proof = trusted
+                    .iter()
+                    .map(|(endpoint, key)| (endpoint, &key.algorithm, &key.fingerprint))
+                    .collect::<Vec<_>>();
+                let identity_hash = format!(
+                    "{:x}",
+                    Sha256::digest(serde_json::to_vec(&(saved.0, proof)).ok()?)
+                );
+                let owner = cx.weak_entity();
+                let asset_id = asset.id.clone();
+                let source = asset.clone();
+                let expected = key.clone();
+                let gui = Rc::new(move |cx: &gpui_kit::App| {
+                    let owner = owner.upgrade()?;
+                    let view = owner.read(cx);
+                    view.sessions.iter().find_map(|tab| {
+                        let transport = tab.transport.as_ref()?;
+                        (tab.asset_id.as_ref() == Some(&asset_id)
+                            && tab.mcp_identity.as_ref() == Some(&saved)
+                            && tab.target == Target::from_asset(&source)
+                            && matches!(tab.state, super::SessionState::Connected)
+                            && transport.is_active()
+                            && transport.accepted_host_key().as_ref() == Some(&expected))
+                        .then(|| transport.diagnostic_client())
+                    })
+                });
+                // Bind the connection to the reviewed immutable catalog. Reopening the
+                // file to choose credentials after approval could select a newer route.
+                jump::noninteractive_authentication(asset).ok()?;
+                jump::configured_route(&store.assets, asset, &target).ok()?;
+                let entry = asset.clone();
+                let endpoint = target.clone();
+                let catalog = entries.clone();
+                let identities = identity.clone();
+                let background = Some(Rc::new(move || {
+                    use myshelltool_desktop::transport::{NetworkSettings, RemoteForwardConfig};
+                    Ok(RemoteForwardConfig {
+                        host: endpoint.host.clone(),
+                        port: endpoint.port,
+                        username: endpoint.username.clone(),
+                        identities: identities.clone(),
+                        expected_host_key: key.clone(),
+                        settings: NetworkSettings::from_asset(&entry),
+                        authentication: jump::noninteractive_authentication(&entry)?,
+                        jumps: jump::configured_route(&catalog.assets, &entry, &endpoint)?,
+                    })
+                })
+                    as Rc<
+                        dyn Fn() -> Result<
+                            myshelltool_desktop::transport::RemoteForwardConfig,
+                            String,
+                        >,
+                    >);
+                let profile = profile.to_path_buf();
+                let identity = identity.clone();
+                let asset_generation = self.desktop.mcp_asset_generation.clone();
+                let host_generation = self.desktop.mcp_host_generation.clone();
+                let version = (
+                    asset_generation.load(Ordering::Acquire),
+                    host_generation.load(Ordering::Acquire),
+                );
+                let expected_revision = revision?;
+                let scope_asset =
+                    McpScopeAsset::from_asset(asset).with_validation(Arc::new(move || {
+                        version
+                            == (
+                                asset_generation.load(Ordering::Acquire),
+                                host_generation.load(Ordering::Acquire),
+                            )
+                            && crate::assets::read_profile_assets(&profile)
+                                .is_ok_and(|store| digest(&store) == Some(expected_revision))
+                            && identity.trusted_hosts().is_ok_and(|hosts| {
+                                trusted.iter().all(|(address, key)| {
+                                    hosts
+                                        .iter()
+                                        .any(|host| host.endpoint == *address && host.key == *key)
+                                })
+                            })
+                    }));
+                Some(AgentTarget {
+                    identity: identity_hash,
+                    scope_asset,
+                    metadata: McpAssetMetadata {
+                        name: asset.name.clone(),
+                        group: asset.group.clone(),
+                        tags: asset.tags.clone(),
+                    },
+                    host: target.host,
+                    port: target.port,
+                    username: target.username,
+                    gui,
+                    background,
+                })
+            })
+            .collect()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

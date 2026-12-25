@@ -347,7 +347,13 @@ impl Workbench {
             .as_ref()
             .map(McpPolicyCatalog::from_store)
             .unwrap_or_default();
+        let targets = if store.is_some() {
+            self.mcp_targets(cx)
+        } else {
+            vec![]
+        };
         panel.update(cx, |panel, cx| {
+            panel.set_targets(targets, cx);
             panel.set_policy_catalog(catalog, cx);
             panel.refresh_policy_view(window, cx);
         });
@@ -615,7 +621,11 @@ impl Workbench {
             } else {
                 McpPolicyCatalog::default()
             };
-            panel.update(cx, |panel, cx| panel.set_policy_catalog(catalog, cx));
+            let targets = self.mcp_targets(cx);
+            panel.update(cx, |panel, cx| {
+                panel.set_targets(targets, cx);
+                panel.set_policy_catalog(catalog, cx)
+            });
         }
     }
 

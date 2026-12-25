@@ -13,22 +13,27 @@
 
 **资产持久化**（`lib.rs`，存 `<app_data_dir>/connection-assets.json`）
 - `list_connection_assets` → `{ source, count, assets, groups }`
-- `save_connection_asset({ asset })` → upsert，返回更新后的列表
-- `delete_connection_asset({ id })` → 删除 + 容错清理关联凭据
+- `save_connection_asset({ asset, edit? })` 返回更新后的列表。当前编辑器传 `edit: { previous, credentials }`。新建时 previous 为 null，已有同标识连接则拒绝。编辑时 previous 为上次读取的原始资产，磁盘记录不一致则在写入凭据前拒绝。credentials 只在命令内使用，支持 password、passphrase、privateKey 和对应 clear 标志。旧调用省略 edit 时保留元数据 upsert 行为。
+- `delete_connection_asset({ id, previous? })` 由界面传入原始记录复核，仅清理归该资产所有且没有其他引用的凭据。省略 previous 的旧调用仍仅删除元数据。
+- 编辑、删除与同步恢复持有同一本机写锁。先校验、保留原凭据密文，再变更凭据，最后原子替换资产文件。写入报错后补偿回滚，未完成回滚会明确报错。多文件操作不提供进程崩溃或断电后的事务恢复。
+- 收到其他窗口的 `assets-changed` 后，主窗口撤销基于旧资产的冲突确认并重查状态。跨窗回读不广播、不推送，迟到的列表不能替换较新的列表。
 - `rename_asset_group({ oldPath, newPath })` / `dissolve_asset_group({ path })` / `create_asset_group({ path })` → 分组批量操作
-- **`import_ssh_config_preview({ path? })`**【v0.20/P0-1】→ 解析 OpenSSH config（默认 `~/.ssh/config`；core::ssh_config，first-match-wins + 通配参数组 + 逐块容错）返回 `{ sourcePath, candidates[] }`；每项含 alias/host/port/username/identityFile/proxyJump 与**冲突标记**（同 host:port:username 的现有资产 id——导入执行复用 `save_connection_asset`，前端逐条提交走与手工建资产完全相同的链路）。ProxyJump 映射为资产的 `jumpHost` 字段；逗号链（`j1,j2`）与 `user@host` 形态不支持直接导入——前端净化（`lib/sshImport.ts::sanitizeProxyJump`）跳过该字段并在导入结果警示（v0.21/B3）。
+- `import_ssh_config_preview({ path?, format? })` 默认读取 OpenSSH config，扩展名为 CSV 时读取 UTF-8 表格，也可显式指定 `openssh` 或 `csv`。返回 `{sourcePath,candidates,warnings}`。候选含名称、主机、用户名、端口、分组、私钥路径、跳板及重复原因。CSV 只接受元数据列，未知列不回传。重复按名称或主机、端口和用户名组合判定，包含文件内部重复。
+- `import_connection_metadata({rows})` 仅新增。每行提交 `originalName,name,host,port,username,group,identityFile,jumpHost`。重复连接需要改名，重名或校验失败时整批不写。后端分配新 ID，不接收凭据、现有 ID 或私钥内容。
 
 **凭据**（`lib.rs`，存 `<app_data_dir>/credentials/<id>.cred`）
 - `save_credential({ id, secret })` / `get_credential_status({ id })` / `delete_credential({ id })`
-- 凭据 id 约定：`<assetId>:<kind>`（kind = `password` | `passphrase`）
+- 资产凭据 id 使用 `<assetId>:<kind>`，kind 为 `password`、`passphrase` 或 `private_key`。状态检查仅在文件明确不存在时返回 `exists=false`，空文件、类型错误和无法读取元数据均报错。
 
 **Gist 资产同步**（`sync.rs`，v1.3）
 - `sync_status` → 同步配置状态（是否已配置 / 上次同步时间 / gist_id 掩码 / `auto_sync_enabled`＝本机已记住免密密钥 / **`local_has_changes`【v2.7】＝本机有未推送改动**，面板据此决定「推送到云端 / 从云端拉取」谁是主按钮）
-- `sync_setup({ masterPassword, gistId? })` → 首次设置（主密码派生密钥 + 可选拉取已有 Gist）。**【v2.7】成功后自动调用 `remember_session_key`**：按该载荷的 salt 重建 key、DPAPI 存盘并置 `auto_sync_enabled = true` —— 主密码只输这一次（或换机时），此后 push/pull 与自动同步全免密
+- `sync_setup({masterPassword,gistId?,confirmRestore?})` 创建非公开备份或解密已有备份。本机已有资产或分组时，先返回 `ConfirmRestore{token,assets,groups}`，界面确认后再提交。后端重读两端并验证标识，旧确认不能继续写入。
 - **`sync_discover_gists()`** → 换机恢复免填 Gist ID：列出当前 GitHub 账号下的备份候选（`GET /gists` 分页拉满，per_page=100 上限 10 页），**按文件名 `myshelltool-sync.json` 过滤**（description 用户可改，不是判定标记），只读元数据不碰加密载荷。返回 `[{ gist_id, updated_at }]`，顺序不做承诺（前端 `Date.parse` 解析后排序，未知/非法时间排尾）。PAT 未配置 → Err 引导先登录；HTTP 401（token 被 revoke）→ Err 指向「账号」区重新登录。选中候选后仍走 `sync_setup` 提交（签名未变）
-- `sync_push({ masterPassword })` / `sync_pull({ masterPassword })` → 加密推送 / 拉取解密（pull 返回 Conflict 时前端弹框）。`masterPassword` **留空 = 走本机会话密钥**（免密路径，需已启用）；**带密码且本机还没有密钥时顺手记住**（`remember_session_key`，按该载荷的 salt）——「输一次密码」就够开启免密
-- `sync_resolve_conflict({ masterPassword, choice })` → 冲突解决（local_overwrite / remote_overwrite）
-- `sync_reset_master_password({ old, new })` / `sync_clear`
+- `sync_push({masterPassword})` 和 `sync_pull({masterPassword})` 支持已启用的本机免密。已有备份通过内置 Git 按远端修订非强制推送，禁止回退到无条件 PATCH。超时或写后未确认时保留本机改动，先核对再操作。冲突返回 `local_json,remote_json,remote_rev,revision,conflict_id`，前两项只用于展示。
+- 拉取在返回结论前复核本机指纹。等待云端时本机发生变化，拒绝返回旧结论。旧状态缺指纹时，同版且资产、分组、凭据逐项一致才补齐基线。已开启凭据同步且关联文件缺失时，可确认采用远端恢复，禁止推送不完整的本地副本。
+- `sync_resolve_conflict({masterPassword,choice,conflictId})` 仅接受 `local` 或 `remote`。后端以当前绑定、账号、本机资产和加密凭据摘要、云端内容与 Git 修订复核确认。恢复从同一份解密数据写入资产及凭据，失败回滚，不推进成功时间。缺少确认标识的旧请求拒绝并提示重新拉取。
+- `sync_check_remote_updates()` 返回 `status,has_updates,local_rev,remote_rev,revision,gist_id`。状态有 `unconfigured/unverified/equal/newer/rewound/diverged/invalid/missing/unauthorized/unavailable`。检查不更改上次成功时间，版本一致不保证可解密。
+- `sync_reset_master_password({oldPassword,newPassword})` 验证旧密码及修订，重新加密云端完整备份。保留本机未推送修改。另有 `sync_clear` 清除本机配置。
 - **`sync_generate_recovery_password()`**【v2.7】→ 生成 24 位高熵恢复密码（去歧义字符集，`core::recovery_code`）→ 存 SecretStore（id `sync-recovery-password`，DPAPI）→ **返回明文**供界面填入并明示一次。让用户"零输入"也能建备份，且换机时有据可依（不依赖外部密码管理器）
 - **`sync_reveal_recovery_password()`**【v2.7】→ 读回已保存的恢复密码（供「换机恢复 → 查看这台电脑的恢复密码」）；用户手输的密码从未保存，此处返回 None 时前端如实说明"应用没有保存它"
 
@@ -110,14 +115,19 @@
 - **C3 只读工具【v0.20/3-6 月段】**：`journal_query`（journalctl 结构化查询：unit/since/until/grep/limit——服务端固定模板 `env LC_ALL=C journalctl --no-pager -o short-iso -n <limit>`；跨发行版口径：不用 -g（systemd>=237 限制）改管道 grep -F、非 systemd 返回 127 与降级指引；注入防护：unit 白名单 + since/until/grep 禁单引号反斜杠）
 - `port_listen`（监听端口结构化：**ss → netstat → lsof 三级降级链固化在服务端**（`if command -v ss … elif netstat … elif lsof … else exit 127`），输出首行标注实际命中工具；三段均 `env LC_ALL=C`；lsof 兜底段后置 grep LISTEN（rc 反映 grep）；tcpOnly 参数收窄协议面；无自由文本参数——模板完全固定不可注入）
 - `process_list`（进程列表结构化：ps POSIX 列集 `pid,ppid,user,%cpu,%mem,rss,stat,etime,comm`；`--no-headers` 是 procps 扩展——**子 shell 包裹** `(cmd1 || cmd2)` 保证 BSD 降级路径也进同一 `sort -k<N> -nr | head -N` 管道（shell `|` 优先于 `||`，不包裹首选路径会绕过排序）；sortBy=cpu/mem 枚举白名单、limit 数字——无自由文本）
+- 原生 `native-mcp-scope.json` 保留 schema 1，新增可选 `agentAccess` 列表。每项包含 `identity`（资产、路由与可信主机身份的 SHA-256 摘要）及 `sudo` 策略，旧文件和空列表不授予后台访问。配置变更撤销旧请求，损坏或无法复核时拒绝访问。仅该列表中的资产支持按需连接，不扩大文件、隧道和编辑器权限。
+- **原生 desktop MCP `ssh_exec`** 接收 `asset_id`、`command` 和 `intent`。原生 1.0.7 支持当前已保存会话和用户明确授权的后台资产。可选布尔值 `sudo` 请求由桌面端执行单条命令的提权策略，禁止传密码。除预授权的固定只读查询外，原生窗口逐次显示目标、命令及用途供用户审批，命中共享毁灭性命令规则直接拒绝。独立 SSH exec 通道以协议退出状态和两路输出返回 `exit_code`、`stdout`、`stderr`。命令和用途分别限 4096 和 512 个 UTF-8 字节，输出合计限 128 KiB，执行阶段限 15 秒。审计保存工具和批准结果，结果待核对时记 `command:unconfirmed`，不写命令、用途或输出。
+- **原生 desktop MCP `process_list`**：仅针对 MCP 面板当前已批准的连接会话开放，每次调用均需人工审批；经独立 SSH exec 子通道运行固定只读 ps 模板，与 PTY/SFTP 生命周期隔离。参数 `sortBy=cpu|mem`、`limit=1..200`，不接受命令文本；procps 两种列形态失败后尝试 BusyBox 列集并标记 RSS 降级。远端输出最多 128 KiB，缺少 ps、输出/退出码回执无效或会话/授权变化均拒绝返回。原生审计只保存操作名及 `sortBy`/`limit` 摘要，不保存命令、进程名或输出。
 - `file_search`（按条件查找文件：find POSIX 形态，name 通配/minSizeMb/mtimeDays；**不用 GNU 专有格式化输出选项**；**结果落临时文件再 head 截断**——`rc_find` 如实反映 find（管道后 rc 恒为 head 的，no-pipeline-rc-echo 事故口径），mktemp 失败退化为 /tmp 专名文件；结果上限默认 100 最大 1000 防炸上下文；path 禁空格/分号/单引号）
 - `service_control`（systemctl start/stop/restart/reload：action **枚举白名单**（语义化风险——比 ssh_exec 更明确地被拦）；执行后自动补 is-active 确认最终态；**Policy=RemoteWrite**——Minimal 直接执行记日志 / Strict 弹窗确认（审批文案动态生成：服务名+动作+后果））
+- 原生 GPUI 的 `service_control` 只接收 `asset_id`、`service` 和 `action`。服务名必须是单个完整的 `.service` 单元。MCP 客户端不能传入 `sudo`、密码或其他额外参数。用户可在已保存资产的当前会话审批卡片中选择「使用 sudo」并单次确认。密码仅通过独立 SSH 通道传给本次远端 sudo 进程，不进入 MCP 协议、审计或持久化凭据。sudo 路径在核实 SSH 退出状态和服务状态字段后返回固定结果，失败时隐藏远端原文。审计沿用 `approved_service_mutation`，`parameterSummary` 为固定值 `sudo:confirmed` 或 `sudo:unconfirmed`，分别表示结果已核实或仍待核对。提交前的取消或拒绝仍记为 `refused`。
 - `tunnel_list`（列出隧道与状态：kind/active/error 字段；只读）
 - `tunnel_create`（**remote 转发**：走资产专用连接，**复用 GUI tunnel_create/tunnel_start 同一路径**（G3：不另写）；MVP 仅 remote（local/dynamic 需活跃会话，提示经 GUI 建——诚实边界）；scope 判定同 exec；**Policy=RemoteWrite**（网络暴露面变更，审批文案注明非回环绑定的外网可达风险））
 - **C5 prompts 多资产【v0.20/3-6 月段，MCP 阶段 C 收官】**：三个诊断 prompt 的 `asset_id` → **`asset_ids`**（JSON 数组 / 逗号分隔 / 单值三形态兼容，旧 `asset_id` 参数名后向兼容）；diagnose_server 多机时输出**对比表**口径（行=检查项、列=资产、突出偏离基线者）；audit_security/cleanup_disk 的手编命令段改为引导用 C3 固化工具（port_listen/process_list/file_search）；**「查不到 ≠ 无异常」纪律保留并扩展多机语义**（一台失败 ≠ 该台无异常 ≠ 其他台可跳过——4 个单测锁住，CI Linux 真跑）。**MCP 阶段 C 全部完成（26 工具 + 3 prompts 多资产）**
 
 ### 事件（Rust → 前端，`listenBackendEvent`）
 - `sftp-transfer-progress`、`ssh-host-key-verify`、`ssh-keyboard-interactive`、`ssh-session-status`
+- `ssh_connect` 可传 `attemptId`。主机密钥事件回传 `attempt_id` 和完整 `host_port`，只有对应握手仍在进行时才显示确认。握手结束或标签关闭时取消确认，已失效的请求不能接受密钥。
 - 【v2.5】`resource-monitor-error`（payload camelCase `sessionId`/`reason`）：远端无 /proc（非 Linux）等不可恢复采样失败，emit 后该会话轮询即停止，前端展示错误态
 - 【v1.4 已删】`mcp-approval-verify`（原 v1.1 pipe 审批委托事件，内嵌后无 pipe）
 
@@ -140,13 +150,14 @@ private_key_credential_id(Option), jump_host(Option, "host"/"host:port"；链由
 ### 持久化分层
 - **资产元数据** → `connection-assets.json`（JSON-on-disk，无密钥）
 - **凭据** → `credentials/<id>.cred`（弱 XOR 混淆，非加密）
-- **同步状态 / 会话密钥** → `sync-state.json`（gist_id / local_rev / auto_sync_enabled / last_synced_at，无秘密）+ `credentials/sync-session-key.cred`（payload = `base64(key):base64(salt)`，DPAPI 保护）。**【v2.7】`sync_setup` 成功即写入**（免密默认化），salt 必须与「该次载荷的 salt」一致（`core::sync::session_key_for_payload`），否则免密路径与主密码路径拿到两把不同的 key
+- **同步状态与会话密钥**。`sync-state.json` 在原字段上增加可选 `last_synced_revision`、`last_synced_payload_hash`、`last_synced_local_hash`。旧状态缺指纹时需拉取核对。已开启免密时，`credentials/sync-session-key.cred` 经 DPAPI 保护，使用与备份相同的派生 salt。
 - **恢复密码** → `credentials/sync-recovery-password.cred`（DPAPI）。**【v2.7】只保存应用生成的那份**（用户点「生成强密码」时写入）；用户手输的密码一律不落盘（[`AGENTS.md`](../AGENTS.md) §8 凭据红线的范围）。`sync_setup` / `sync_reset_master_password` 成功后若发现保存值与本次使用的主密码不同 → **删除**（那份已打不开当前备份，留着会让「查看」给出错值）
 - **Gist 同步载荷** → `SyncPayload { version, blob{salt,nonce,ciphertext}, remote_rev }`。**【v2.7】`blob.salt` 必须非空**：会话密钥 = `Argon2id(主密码, salt)`，salt 不随载荷上传时换机后主密码无法重建同一把 key（备份永久解不开）。会话密钥路径与主密码路径共用同一 salt，故**同一份密文两条路都能解**；`crypto::encrypt_with_key` 对空 salt 直接返回 Err（fail-closed，杜绝再产出「只有本机能解」的载荷）。**【v2.7】只支持这一种格式**：`parse_vault_plaintext` 只认 `SyncVaultData`（不再兼容旧版「纯 assets JSON」），`crypto::decrypt` / `decrypt_with_key` 对空 salt 统一返回 `LEGACY_PAYLOAD_REJECTED`（明确说「旧格式不再支持，请重推一次」）——不允许出现「密码路径报错、会话密钥路径却能悄悄解开」的半支持状态
 - **known_hosts** → `known_hosts.json`
 - **MCP 拦截等级** → `mcp-config.json`（【v2】minimal/strict，缺省 Minimal；与 endpoint 同目录，经 mcp_data_dir() 解析）
 - **MCP 入口鉴权 token** → `mcp-endpoint.json` 的 `authToken` 字段（【v0.20/A1】256-bit CSPRNG → base64url 43 字符；`#[serde(default)]` 兼容旧文件——读出空串时 fail-closed 全拒。token 同时存于 AppState 内存 Arc 供中间件校验，**不进日志**。**【v0.21】跨重启复用**：启动时先从本文件恢复旧 token（读不到/为空才新生成），仅手动 `mcp_reset_token` 轮换——此前每次重启轮换会让 host 配置的带 token URL 全部 401）
 - **MCP 执行日志** → `mcp-execution-log.json`（【v2】30 天惰性清理 + 上限 1000 条，append 时触发；tokio Mutex 串行化 + `.tmp`/rename 原子写；不含任何凭据字段）
+- **原生 MCP 审计** → `mcp-secrets/audit.json`（原生审计条目可带 `parameterSummary`；旧条目缺字段按空值读取；process_list 摘要仅含固定 sort 枚举和 1..200 的 limit）
 - **MCP transport 会话名单** → `mcp-sessions.json`（【v0.21】最近 16 条 session id + host initialize 参数，超出按插入序淘汰；损坏读作空名单=等价无恢复。配合 token 复用实现 MCP 会话跨重启恢复：rmcp tower 层在内存 miss 时自动 load → 同 id 重建 → 重放握手。`mcp_reset_token` 连带清空；条目无凭据，恢复仍受 token 鉴权前置拦截）
 - **活跃会话/隧道/SFTP 缓存** → 纯内存（重启丢失）
 

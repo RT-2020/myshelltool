@@ -258,7 +258,10 @@ impl EditorWorkspace {
                 .child(
                     dialog_body(theme)
                         .child(label.clone())
-                        .child(Input::new(&input).aria_label("文件路径"))
+                        .child(crate::dialog_style::labeled_field(
+                            "文件路径",
+                            Input::new(&input).aria_label("文件路径"),
+                        ))
                         .child(note.clone()),
                 )
                 .footer(

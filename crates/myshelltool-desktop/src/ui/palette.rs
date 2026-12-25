@@ -186,13 +186,16 @@ impl Workbench {
                     commands.update(cx, |commands, cx| commands.focus(window, cx));
                 }
             }
-            dialog
-                .title(mode.title())
-                .width((window.viewport_size().width - px(72.)).min(px(660.)))
-                .keyboard(false)
-                .close_button(false)
-                .overlay_closable(false)
-                .child(content.clone())
+            myshelltool_desktop::dialog_style::workbench_dialog(
+                dialog,
+                (window.viewport_size().width - px(72.)).min(px(660.)),
+                myshelltool_desktop::theme::WorkspaceTheme::read(cx),
+            )
+            .title(mode.title())
+            .keyboard(false)
+            .close_button(false)
+            .overlay_closable(false)
+            .child(content.clone())
         });
         self.palette = Some(PaletteOverlay {
             id,

@@ -13,6 +13,8 @@ use super::{McpScopeAsset, McpScopeState, McpScopeStore, scope, transfers};
 use crate::transport::{JournalQuery, ProcessListQuery, ProcessSort, ServiceAction};
 
 const APPROVAL_TIMEOUT: Duration = Duration::from_secs(30);
+const MAX_COMMAND_BYTES: usize = 4096;
+const MAX_INTENT_BYTES: usize = 512;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -29,6 +31,7 @@ pub enum Operation {
     JournalQuery,
     PortListen,
     ServiceControl,
+    SshExec,
     TunnelList,
     SftpList,
     FileSearch,
@@ -46,7 +49,7 @@ pub enum Operation {
 }
 
 impl Operation {
-    pub(super) const ALL: [Self; 16] = [
+    pub(super) const ALL: [Self; 17] = [
         Self::ListAssets,
         Self::SelectAsset,
         Self::ListSessions,
@@ -58,6 +61,7 @@ impl Operation {
         Self::JournalQuery,
         Self::PortListen,
         Self::ServiceControl,
+        Self::SshExec,
         Self::TunnelList,
         Self::SftpList,
         Self::FileSearch,
@@ -78,6 +82,7 @@ impl Operation {
             Self::JournalQuery => "journal_query",
             Self::PortListen => "port_listen",
             Self::ServiceControl => "service_control",
+            Self::SshExec => "ssh_exec",
             Self::TunnelList => "tunnel_list",
             Self::SftpList => "sftp_list",
             Self::FileSearch => "file_search",
@@ -96,8 +101,8 @@ impl Operation {
 
     pub fn label(self) -> &'static str {
         match self {
-            Self::ListAssets => "查看当前已连接的资产名称",
-            Self::SelectAsset => "选择本面板当前会话对应的资产",
+            Self::ListAssets => "列出已授权的资产及连接状态",
+            Self::SelectAsset => "核对已授权的资产标识",
             Self::ListSessions => "查看当前已连接的会话摘要",
             Self::MonitorSnapshot => "读取当前会话最近一次资源采样",
             Self::SystemStatus => "读取当前会话已采集的 CPU、内存和速率",
@@ -107,6 +112,7 @@ impl Operation {
             Self::JournalQuery => "查询当前会话的 systemd 日志",
             Self::PortListen => "查询当前会话的监听端口",
             Self::ServiceControl => "执行明确批准的服务操作并核对结果",
+            Self::SshExec => "在已授权的 SSH 资产上执行 Shell 命令并返回退出码、stdout 和 stderr",
             Self::TunnelList => "查看当前会话隧道的类型、监听端口和状态",
             Self::SftpList => "列出当前远程目录已加载的文件名和大小",
             Self::FileSearch => "在已选目录快照中按名称、大小和时间筛选",
@@ -156,6 +162,12 @@ impl Operation {
             Self::ServiceControl => {
                 json!({"type":"object","properties":{"asset_id":asset,"service":{"type":"string","minLength":1,"maxLength":128,"pattern":"^[A-Za-z0-9_.:@][A-Za-z0-9_.:@-]*[.]service$"},"action":{"type":"string","enum":["start","stop","restart","reload"]}},"required":["asset_id","service","action"],"additionalProperties":false})
             }
+            Self::SshExec => json!({"type":"object","properties":{
+                "asset_id":asset,
+                "sudo":{"type":"boolean","description":"请求按本机资产策略提权。command 只写程序和简单参数，无需 sudo 前缀。禁止传入密码。"},
+                "command":{"type":"string","minLength":1,"maxLength":MAX_COMMAND_BYTES,"description":"待审批的原始 Shell 命令，最多 4096 个 UTF-8 字节"},
+                "intent":{"type":"string","minLength":1,"maxLength":MAX_INTENT_BYTES,"description":"说明本次执行的目的，供本机用户审阅"}
+            },"required":["asset_id","command","intent"],"additionalProperties":false}),
             Self::SftpList => json!({"type":"object","properties":{
                 "asset_id":asset,"path":{"type":"string","description":"已由用户选定的目录规范路径。省略或传入 . 时，仅在已选目录为已核实的默认目录时有效。最多返回 128 项，略去敏感及非普通条目"}
             },"required":["asset_id"],"additionalProperties":false}),
@@ -195,6 +207,101 @@ pub struct ApprovalPrompt {
     pub journal: Option<JournalQuery>,
     pub tcp_only: Option<bool>,
     pub service_action: Option<ServiceAction>,
+    pub shell: Option<ShellCommand>,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub struct ShellCommand {
+    pub(crate) command: String,
+    pub(crate) intent: String,
+    pub(crate) sudo: bool,
+}
+
+impl std::fmt::Debug for ShellCommand {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ShellCommand").finish_non_exhaustive()
+    }
+}
+
+impl ShellCommand {
+    fn parse(args: &mut Map<String, Value>) -> Result<Self, &'static str> {
+        let command = take_shell_text(args, "command", MAX_COMMAND_BYTES)
+            .ok_or("command 必须是 1 到 4096 个 UTF-8 字节的可审阅命令。")?;
+        let intent = take_shell_text(args, "intent", MAX_INTENT_BYTES)
+            .ok_or("请提供可审阅的 intent，最多 512 个 UTF-8 字节。")?;
+        if myshelltool_core::dangerous_commands::detect_catastrophic_command(&command).is_some() {
+            return Err("命令命中 myshelltool 的毁灭性操作拦截规则，未执行。");
+        }
+        let sudo = match args.remove("sudo") {
+            None => false,
+            Some(Value::Bool(value)) => value,
+            _ => return Err("sudo 必须是布尔值。"),
+        };
+        // A standalone sudo invocation uses the same policy as the structured flag.
+        let words = command.split_ascii_whitespace().collect::<Vec<_>>();
+        let prefixed = matches!(words.first(), Some(&"sudo" | &"/usr/bin/sudo"));
+        let sudo = sudo || prefixed;
+        if sudo {
+            let args = &words[usize::from(prefixed)..];
+            if command.contains(['\n', '\r'])
+                || args.is_empty()
+                || args[0].starts_with('-')
+                || args.iter().any(|word| {
+                    !word
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b"/._-:@+".contains(&b))
+                })
+            {
+                return Err(
+                    "托管 sudo 仅支持单个程序及简单参数，请省略 sudo 选项和 Shell 表达式。",
+                );
+            }
+        }
+        Ok(Self {
+            command,
+            intent,
+            sudo,
+        })
+    }
+
+    pub(crate) fn program(&self) -> Vec<&str> {
+        let mut words = self.command.split_ascii_whitespace();
+        if matches!(words.clone().next(), Some("sudo" | "/usr/bin/sudo")) {
+            words.next();
+        }
+        words.collect()
+    }
+
+    pub(crate) fn service(&self) -> Option<(ServiceAction, &str)> {
+        let words = self.program();
+        let ["systemctl" | "/usr/bin/systemctl", action, unit] = words.as_slice() else {
+            return None;
+        };
+        let action = match *action {
+            "start" => ServiceAction::Start,
+            "stop" => ServiceAction::Stop,
+            "restart" => ServiceAction::Restart,
+            "reload" => ServiceAction::Reload,
+            _ => return None,
+        };
+        crate::transport::service_control_command(unit, action).ok()?;
+        Some((action, *unit))
+    }
+}
+
+fn take_shell_text(args: &mut Map<String, Value>, key: &str, max_bytes: usize) -> Option<String> {
+    let Value::String(value) = args.remove(key)? else {
+        return None;
+    };
+    if value.trim().is_empty()
+        || value.len() > max_bytes
+        || value
+            .chars()
+            .any(|ch| !matches!(ch, '\n' | '\t') && super::unsafe_display_char(ch))
+    {
+        return None;
+    }
+    Some(value)
 }
 
 type Decision = Result<Value, &'static str>;
@@ -202,26 +309,61 @@ type Decision = Result<Value, &'static str>;
 pub(super) struct Approved {
     pub(super) value: Value,
     stamp: ScopeStamp,
+    route: AgentRoute,
+}
+
+#[derive(Clone, Default)]
+enum AgentRoute {
+    #[default]
+    Gui,
+    List,
+    Asset(String),
+}
+
+type AgentSources = Vec<(String, Option<McpScopeAsset>)>;
+
+impl AgentRoute {
+    fn check(&self, state: &State, revision: u64, policy: &McpScopeState) -> bool {
+        if matches!(self, Self::Gui) {
+            return false;
+        }
+        let Some((bound, sources)) = &state.agents else {
+            return false;
+        };
+        if revision != *bound || sources.is_empty() {
+            return false;
+        }
+        match self {
+            Self::List => sources
+                .iter()
+                .all(|source| scope::allows(policy, Some(source), None, false)),
+            Self::Asset(id) => sources.iter().any(|source| {
+                source.0 == *id && scope::allows(policy, Some(source), Some(id), false)
+            }),
+            _ => false,
+        }
+    }
 }
 
 struct Pending {
     prompt: ApprovalPrompt,
     claimed: bool,
     cancellation: tokio_util::sync::CancellationToken,
-    sudo_approval: Option<SudoApproval>,
+    remote_approval: Option<RemoteApproval>,
     respond: oneshot::Sender<Decision>,
 }
 
-/// Request-local evidence that the GUI claimed an elevated mutation. It is
+/// Request-local evidence that the GUI claimed a remote action. It is
 /// shared with the MCP handler so a timeout or revocation can still be audited.
 #[derive(Clone, Default)]
-pub(super) struct SudoApproval(Arc<AtomicBool>);
+pub(super) struct RemoteApproval(Arc<AtomicBool>);
 
 #[derive(Default)]
 struct State {
     next_id: u64,
     epoch: u64,
     pending: Option<Pending>,
+    agents: Option<(u64, AgentSources)>,
     source_ready: bool,
     pages: super::pages::Leases,
     source: Option<(String, Option<McpScopeAsset>)>,
@@ -274,6 +416,31 @@ impl ApprovalChannel {
 
     pub(super) fn scope_store(&self) -> Option<McpScopeStore> {
         self.3.lock().ok()?.as_ref().map(|(store, _)| store.clone())
+    }
+
+    #[cfg(any(feature = "desktop", test))]
+    pub(crate) fn set_agents(&self, revision: u64, sources: Vec<(String, McpScopeAsset)>) {
+        if let Ok(mut state) = self.0.lock() {
+            invalidate(&mut state, &self.1, &self.2);
+            state.agents = (!sources.is_empty()).then(|| {
+                (
+                    revision,
+                    sources
+                        .into_iter()
+                        .map(|(id, asset)| (id, Some(asset)))
+                        .collect(),
+                )
+            });
+        }
+    }
+
+    #[cfg(any(feature = "desktop", test))]
+    pub(crate) fn agent_allowed(&self, requested: Option<&str>) -> bool {
+        self.with_policy(|revision, policy, state| {
+            let route = requested.map_or(AgentRoute::List, |id| AgentRoute::Asset(id.to_owned()));
+            Ok(route.check(state, revision, policy))
+        })
+        .unwrap_or(false)
     }
 
     pub fn set_scope_source(&self, session: Option<&str>, asset: Option<McpScopeAsset>) {
@@ -504,12 +671,19 @@ impl ApprovalChannel {
                 {
                     return None;
                 }
-                if using_sudo {
-                    if pending.prompt.operation != Operation::ServiceControl {
-                        return None;
-                    }
+                if using_sudo
+                    && pending.prompt.operation != Operation::ServiceControl
+                    && !pending
+                        .prompt
+                        .shell
+                        .as_ref()
+                        .is_some_and(|shell| shell.sudo)
+                {
+                    return None;
+                }
+                if using_sudo || pending.prompt.operation == Operation::SshExec {
                     pending
-                        .sudo_approval
+                        .remote_approval
                         .as_ref()?
                         .0
                         .store(true, Ordering::Release);
@@ -522,7 +696,7 @@ impl ApprovalChannel {
         .flatten()
     }
 
-    pub(super) fn sudo_was_claimed(&self, approval: &SudoApproval) -> bool {
+    pub(super) fn remote_was_claimed(&self, approval: &RemoteApproval) -> bool {
         // Call after the reply future resolves or is dropped. Acquiring the
         // same mutex waits for any claim already checking whether it is live.
         let _state = self.0.lock();
@@ -545,7 +719,14 @@ impl ApprovalChannel {
 
     pub(super) fn finalize(&self, decision: Approved, audit: impl FnOnce() -> bool) -> Decision {
         self.with_policy(|revision, policy, state| {
-            if self.authorize(state, revision, policy, None, false)? != decision.stamp {
+            let stamp = if matches!(decision.route, AgentRoute::Gui) {
+                self.authorize(state, revision, policy, None, false)?
+            } else if decision.route.check(state, revision, policy) {
+                ScopeStamp(revision, state.epoch)
+            } else {
+                return Err(scope::DENIED);
+            };
+            if stamp != decision.stamp {
                 return Err("本机共享范围已撤销。");
             }
             if !audit() {
@@ -622,10 +803,10 @@ impl ApprovalChannel {
         operation: Operation,
         args: Option<Map<String, Value>>,
         expected: Option<ScopeStamp>,
-        sudo_approval: Option<&SudoApproval>,
+        remote_approval: Option<&RemoteApproval>,
     ) -> Result<Approved, &'static str> {
         let mut prompt = ApprovalPrompt::parse(operation, args.unwrap_or_default())?;
-        self.request_parsed(&mut prompt, None, expected, sudo_approval)
+        self.request_parsed(&mut prompt, None, expected, remote_approval)
             .await
     }
 
@@ -634,33 +815,71 @@ impl ApprovalChannel {
         prompt: &mut ApprovalPrompt,
         page_session: Option<super::pages::SessionKey>,
         expected: Option<ScopeStamp>,
-        sudo_approval: Option<&SudoApproval>,
+        remote_approval: Option<&RemoteApproval>,
     ) -> Result<Approved, &'static str> {
         let (respond, reply) = oneshot::channel();
         let cancellation = tokio_util::sync::CancellationToken::new();
         let _cancel_on_drop = cancellation.clone().drop_guard();
-        let stamp = self.with_policy(|revision, policy, guard| {
-            if !guard.source_ready {
-                return Err("本机未选择可共享的 SSH 会话。");
-            }
-            if prompt.operation == Operation::ServiceControl
-                && guard.source.as_ref().is_some_and(|(current, _)| {
-                    prompt.asset_id.as_deref() != Some(current.as_str())
-                })
-            {
-                return Err("资产标识与当前批准范围不符。");
-            }
-            let local_files = matches!(
-                prompt.operation,
-                Operation::SftpUpload | Operation::SftpDownload
-            );
-            let stamp = self.authorize(
-                guard,
-                revision,
-                policy,
-                prompt.asset_id.as_deref(),
-                local_files,
-            )?;
+        let (stamp, route) = self.with_policy(|revision, policy, guard| {
+            self.check_source(guard, revision, policy);
+            let route = match &guard.agents {
+                Some(_) if prompt.operation == Operation::ListAssets => AgentRoute::List,
+                Some((_, sources))
+                    if sources
+                        .iter()
+                        .any(|(id, _)| prompt.asset_id.as_ref() == Some(id)) =>
+                {
+                    if !matches!(
+                        prompt.operation,
+                        Operation::SelectAsset
+                            | Operation::SshExec
+                            | Operation::ServiceStatus
+                            | Operation::ServiceControl
+                            | Operation::ProcessList
+                            | Operation::PortListen
+                            | Operation::JournalQuery
+                    ) {
+                        return Err("该工具需要当前 GUI 会话的授权。");
+                    }
+                    AgentRoute::Asset(prompt.asset_id.clone().ok_or(scope::DENIED)?)
+                }
+                _ => AgentRoute::Gui,
+            };
+            let stamp = if !matches!(route, AgentRoute::Gui) {
+                if !route.check(guard, revision, policy) {
+                    return Err(scope::DENIED);
+                }
+                ScopeStamp(revision, guard.epoch)
+            } else {
+                if !guard.source_ready {
+                    return Err("本机未选择可共享的 SSH 会话。");
+                }
+                if prompt.operation == Operation::SshExec
+                    && !guard.source.as_ref().is_some_and(|(current, asset)| {
+                        asset.is_some() && prompt.asset_id.as_deref() == Some(current.as_str())
+                    })
+                {
+                    return Err("执行命令需要面板当前已连接的已保存资产。");
+                }
+                if prompt.operation == Operation::ServiceControl
+                    && guard.source.as_ref().is_some_and(|(current, _)| {
+                        prompt.asset_id.as_deref() != Some(current.as_str())
+                    })
+                {
+                    return Err("资产标识与当前批准范围不符。");
+                }
+                let local_files = matches!(
+                    prompt.operation,
+                    Operation::SftpUpload | Operation::SftpDownload
+                );
+                self.authorize(
+                    guard,
+                    revision,
+                    policy,
+                    prompt.asset_id.as_deref(),
+                    local_files,
+                )?
+            };
             if expected.is_some_and(|expected| expected != stamp) {
                 return Err(scope::DENIED);
             }
@@ -696,16 +915,20 @@ impl ApprovalChannel {
                 prompt: prompt.clone(),
                 claimed: false,
                 cancellation,
-                sudo_approval: sudo_approval.cloned(),
+                remote_approval: remote_approval.cloned(),
                 respond,
             });
-            Ok(stamp)
+            Ok((stamp, route))
         })?;
         let value = tokio::time::timeout(APPROVAL_TIMEOUT, reply)
             .await
             .map_err(|_| "未在规定时间内取得本机审批。")?
             .map_err(|_| "本机审批已取消。")??;
-        Ok(Approved { value, stamp })
+        Ok(Approved {
+            value,
+            stamp,
+            route,
+        })
     }
 }
 
@@ -747,6 +970,7 @@ impl ApprovalPrompt {
                 | Operation::JournalQuery
                 | Operation::PortListen
                 | Operation::ServiceControl
+                | Operation::SshExec
                 | Operation::SftpList
                 | Operation::FileSearch
                 | Operation::SftpRead
@@ -942,6 +1166,9 @@ impl ApprovalPrompt {
         let transfer = matches!(operation, Operation::SftpUpload | Operation::SftpDownload)
             .then(|| transfers::Request::parse(&mut args))
             .transpose()?;
+        let shell = (operation == Operation::SshExec)
+            .then(|| ShellCommand::parse(&mut args))
+            .transpose()?;
         let snapshot_generation = if operation == Operation::SftpRecycle {
             Some(number(&mut args, "snapshot_generation")?.ok_or("缺少目录快照代数。")? as u64)
         } else {
@@ -966,6 +1193,7 @@ impl ApprovalPrompt {
             journal,
             tcp_only,
             service_action,
+            shell,
         })
     }
 }
@@ -1048,7 +1276,7 @@ mod tests {
         let channel = ApprovalChannel::default();
         let asset = "1234567890abcdef1234567890abcdef";
         channel.set_scope_source(Some(asset), None);
-        let approval = SudoApproval::default();
+        let approval = RemoteApproval::default();
         let request = tokio::spawn({
             let channel = channel.clone();
             let approval = approval.clone();
@@ -1079,12 +1307,12 @@ mod tests {
         .await
         .unwrap();
         assert!(channel.claim_diagnostic(prompt.id + 1, true).is_none());
-        assert!(!channel.sudo_was_claimed(&approval));
+        assert!(!channel.remote_was_claimed(&approval));
         let cancellation = channel.claim_diagnostic(prompt.id, true).unwrap();
         channel.clear();
         assert!(request.await.unwrap().is_err());
         assert!(cancellation.is_cancelled());
-        assert!(channel.sudo_was_claimed(&approval));
+        assert!(channel.remote_was_claimed(&approval));
     }
 
     #[tokio::test]
@@ -1184,6 +1412,44 @@ mod tests {
                     .unwrap()
             )
             .is_err()
+        );
+    }
+}
+
+#[cfg(test)]
+mod managed_command_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn managed_sudo_is_single_command_only_and_does_not_accept_secrets() {
+        let parse = |command: &str, sudo: Value| {
+            let args = json!({"command":command,"intent":"synthetic review","asset_id":"a".repeat(32),"sudo":sudo});
+            ApprovalPrompt::parse(Operation::SshExec, args.as_object().unwrap().clone())
+        };
+        let prompt = parse("sudo systemctl restart sample.service", json!(false)).unwrap();
+        let shell = prompt.shell.unwrap();
+        assert!(shell.sudo);
+        assert_eq!(
+            shell.service(),
+            Some((ServiceAction::Restart, "sample.service"))
+        );
+        assert!(parse("whoami", json!(true)).unwrap().shell.unwrap().sudo);
+        for command in [
+            "sudo",
+            "sudo -S whoami",
+            "whoami; uptime",
+            "whoami\nuname",
+            "rm -rf /",
+            "whoami | cat",
+            "$(whoami)",
+        ] {
+            assert!(parse(command, json!(true)).is_err());
+        }
+        assert!(parse("whoami", json!("true")).is_err());
+        let args = json!({"command":"whoami","intent":"synthetic","asset_id":"a".repeat(32),"sudo":true,"sudo_password":"invalid"});
+        assert!(
+            ApprovalPrompt::parse(Operation::SshExec, args.as_object().unwrap().clone()).is_err()
         );
     }
 }

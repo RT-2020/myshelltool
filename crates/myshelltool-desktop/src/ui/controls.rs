@@ -20,7 +20,7 @@ pub const TEXT_CHROME: f32 = 11.5;
 pub const TEXT_SMALL: f32 = 12.;
 pub const TEXT_BODY: f32 = 13.5;
 pub const RADIUS: f32 = 6.;
-pub const DIALOG_WIDTH: f32 = 580.;
+pub const DIALOG_WIDTH: f32 = 600.;
 pub const IMPORT_DIALOG_WIDTH: f32 = 640.;
 pub const DIALOG_ACTION_HEIGHT: f32 = 32.;
 
@@ -37,13 +37,14 @@ pub fn dialog_header(title: &'static str, theme: WorkspaceTheme) -> Div {
         .flex_shrink_0()
         .items_center()
         .justify_between()
-        .px_4()
+        .px_5()
         .py_3()
         .border_b_1()
         .border_color(theme.border)
         .child(
             div()
-                .text_size(px(TEXT_BODY))
+                .text_size(px(16.))
+                .text_color(theme.text)
                 .font_weight(FontWeight::SEMIBOLD)
                 .child(title),
         )
@@ -53,9 +54,12 @@ pub fn dialog_footer(theme: WorkspaceTheme) -> Div {
     div()
         .flex()
         .flex_shrink_0()
+        .flex_wrap()
+        .items_center()
         .justify_end()
+        .bg(theme.panel_alt)
         .gap_2()
-        .px_4()
+        .px_5()
         .py_3()
         .border_t_1()
         .border_color(theme.border)
@@ -157,7 +161,7 @@ pub fn field(
         .child(
             input
                 .appearance(false)
-                .focus_bordered(false)
+                .focus_bordered(true)
                 .text_size(px(TEXT_SMALL))
                 .w_full(),
         )

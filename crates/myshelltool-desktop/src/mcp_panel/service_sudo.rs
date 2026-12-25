@@ -250,22 +250,37 @@ impl McpPanel {
         self.sudo.is_some()
     }
 
-    pub(super) fn sudo_scope<'a>(&'a self, prompt: &ApprovalPrompt) -> Option<&'a Scope> {
-        let scope = self.scope.as_ref()?;
-        let source = &scope.source;
-        (prompt.operation == Operation::ServiceControl
-            && prompt.service.as_ref().zip(prompt.service_action).is_some()
-            && prompt.asset_id.as_deref() == Some(scope.id.as_str())
-            && source.scope_asset.is_some()
-            && !source.host.is_empty()
-            && !source.username.is_empty()
-            && source.port != 0
-            && !source
-                .host
+    pub(super) fn can_enter_sudo(&self, prompt: &ApprovalPrompt) -> bool {
+        if self.sudo_policy(prompt) != Some(mcp::SudoPolicy::Once) {
+            return false;
+        }
+        let Some(id) = prompt.asset_id.as_deref() else {
+            return false;
+        };
+        let (host, port, user) = if let Some((target, _)) = self.agent_target(id) {
+            (&target.host, target.port, &target.username)
+        } else if let Some(scope) = self.scope.as_ref().filter(|s| s.id == id) {
+            (
+                &scope.source.host,
+                scope.source.port,
+                &scope.source.username,
+            )
+        } else {
+            return false;
+        };
+        !host.is_empty()
+            && !user.is_empty()
+            && port != 0
+            && !host
                 .chars()
-                .chain(source.username.chars())
-                .any(mcp::unsafe_display_char))
-        .then_some(scope)
+                .chain(user.chars())
+                .any(mcp::unsafe_display_char)
+            && (prompt.operation == Operation::ServiceControl
+                && prompt.service.as_ref().zip(prompt.service_action).is_some()
+                || prompt
+                    .shell
+                    .as_ref()
+                    .is_some_and(|shell| shell.sudo && shell.service().is_some()))
     }
 
     pub(super) fn clear_sudo(&mut self) {
@@ -282,12 +297,12 @@ impl McpPanel {
             return;
         }
         self.clear_sudo();
-        let Some(scope) = self.sudo_scope(&prompt) else {
-            return;
-        };
         if !window.is_window_active()
-            || !(scope.source.verify_current)(cx)
-            || !self.approvals.scope_allows(Some(&scope.id), false)
+            || !self.can_enter_sudo(&prompt)
+            || !prompt
+                .asset_id
+                .as_deref()
+                .is_some_and(|id| self.diagnostic_allowed(id, cx))
         {
             return;
         }
@@ -360,17 +375,22 @@ impl McpPanel {
         prompt: &ApprovalPrompt,
         cx: &mut Context<Self>,
     ) -> Option<gpui_kit::AnyElement> {
-        let scope = self.sudo_scope(prompt)?;
-        let source = &scope.source;
-        let host = if source.host.contains(':') {
-            format!("[{}]", source.host)
+        if !self.can_enter_sudo(prompt) {
+            return None;
+        }
+        let id = prompt.asset_id.as_deref()?;
+        let (host, port, user) = if let Some((target, _)) = self.agent_target(id) {
+            (&target.host, target.port, &target.username)
         } else {
-            source.host.clone()
+            let source = &self.scope.as_ref()?.source;
+            (&source.host, source.port, &source.username)
         };
-        let target = format!(
-            "目标主机 {}:{} · 登录用户 {}",
-            host, source.port, source.username
-        );
+        let host = if host.contains(':') {
+            format!("[{host}]")
+        } else {
+            host.clone()
+        };
+        let target = format!("目标主机 {host}:{port} · 登录用户 {user}");
         let id = prompt.id;
         let armed = self.sudo.as_ref().filter(|draft| draft.id == id);
         let theme = WorkspaceTheme::read(cx);
@@ -379,13 +399,13 @@ impl McpPanel {
                 .flex()
                 .flex_col()
                 .gap_2()
-                .child(
+                .children(prompt.shell.is_none().then(|| {
                     div()
                         .id("mcp-service-control-target")
                         .role(Role::Status)
                         .aria_label(target.clone())
-                        .child(target),
-                )
+                        .child(target)
+                }))
                 .child(
                     div().child(
                         pointer_button("mcp-use-sudo")
@@ -396,7 +416,6 @@ impl McpPanel {
                             } else {
                                 "使用 sudo"
                             })
-                            .disabled_with_cursor(!(source.is_current)(cx))
                             .on_click(cx.listener(move |panel, _, window, cx| {
                                 panel.toggle_sudo(id, window, cx)
                             })),

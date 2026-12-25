@@ -104,7 +104,6 @@ pub(super) struct Session {
     pub(super) osc_title: Option<String>,
     pub(super) monitor: Entity<ResourceMonitor>,
     pub(super) tunnels: Option<Entity<TunnelPanel>>,
-    pub(super) tunnels_open: bool,
     pub(super) transport: Option<TransportHandle>,
     pub(super) host_trust: HostTrust,
     pub(super) state: SessionState,
@@ -605,7 +604,6 @@ impl Workbench {
             osc_title: None,
             monitor,
             tunnels: None,
-            tunnels_open: false,
             transport: Some(transport),
             host_trust: HostTrust::default(),
             state: SessionState::Connecting,
@@ -631,7 +629,6 @@ impl Workbench {
         session.files_attached = false;
         session.files_open = false;
         session.tunnels = None;
-        session.tunnels_open = false;
         let profile = self
             .asset_book
             .data_directory()
@@ -750,7 +747,6 @@ impl Workbench {
             session.files.update(cx, FilePanel::detach);
             session.files_open = false;
             session.files_attached = false;
-            session.tunnels_open = false;
             session.tunnels = None;
             session
                 .monitor
@@ -764,12 +760,7 @@ impl Workbench {
         }
     }
 
-    pub(super) fn toggle_tunnels(
-        &mut self,
-        id: usize,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    pub(super) fn open_tunnels(&mut self, id: usize, window: &mut Window, cx: &mut Context<Self>) {
         let Some(session) = self
             .sessions
             .iter_mut()
@@ -780,44 +771,38 @@ impl Workbench {
         let Some(transport) = &session.transport else {
             return;
         };
-        session.tunnels_open = !session.tunnels_open;
-        if session.tunnels_open {
-            session.files_open = false;
-            if session.tunnels.is_none() {
-                let client = transport.tunnel_client();
-                let provider = super::jump::remote_forward_provider(
-                    session.asset_id.as_deref(),
-                    session.target.clone(),
-                    transport.accepted_host_key(),
-                    self.identity_store.as_ref().ok().cloned(),
-                    self.asset_book.data_directory().ok(),
-                );
-                let template_context = session.asset_id.clone().and_then(|asset_id| {
-                    let directory = self.asset_book.data_directory().ok()?.to_path_buf();
-                    let store =
-                        myshelltool_desktop::tunnel_config::TunnelTemplateStore::new(directory);
-                    let templates = store.for_asset(&asset_id);
-                    let binding = myshelltool_desktop::tunnel_config::TunnelBinding {
-                        asset_id: asset_id.clone(),
-                        host: session.target.host.clone(),
-                        port: session.target.port,
-                        username: session.target.username.clone(),
-                        jump_host: session.jump_host.clone(),
-                    };
-                    Some((store, asset_id, binding, templates))
-                });
-                session.tunnels = Some(cx.new(|cx| {
-                    let mut panel =
-                        TunnelPanel::new(self.runtime.handle().clone(), client, window, cx);
-                    panel.set_remote_config(provider);
-                    if let Some((store, asset_id, binding, templates)) = template_context {
-                        panel.set_template_context(store, Some(asset_id), Some(binding), templates);
-                    }
-                    panel
-                }));
-            }
-        }
-        cx.notify();
+        let panel = session.tunnels.get_or_insert_with(|| {
+            let client = transport.tunnel_client();
+            let provider = super::jump::remote_forward_provider(
+                session.asset_id.as_deref(),
+                session.target.clone(),
+                transport.accepted_host_key(),
+                self.identity_store.as_ref().ok().cloned(),
+                self.asset_book.data_directory().ok(),
+            );
+            let template_context = session.asset_id.clone().and_then(|asset_id| {
+                let directory = self.asset_book.data_directory().ok()?.to_path_buf();
+                let store = myshelltool_desktop::tunnel_config::TunnelTemplateStore::new(directory);
+                let templates = store.for_asset(&asset_id);
+                let binding = myshelltool_desktop::tunnel_config::TunnelBinding {
+                    asset_id: asset_id.clone(),
+                    host: session.target.host.clone(),
+                    port: session.target.port,
+                    username: session.target.username.clone(),
+                    jump_host: session.jump_host.clone(),
+                };
+                Some((store, asset_id, binding, templates))
+            });
+            cx.new(|cx| {
+                let mut panel = TunnelPanel::new(self.runtime.handle().clone(), client, window, cx);
+                panel.set_remote_config(provider);
+                if let Some((store, asset_id, binding, templates)) = template_context {
+                    panel.set_template_context(store, Some(asset_id), Some(binding), templates);
+                }
+                panel
+            })
+        });
+        panel.update(cx, |panel, cx| panel.show(window, cx));
     }
 
     pub(super) fn start_monitor(&mut self, id: usize, window: &Window, cx: &mut Context<Self>) {
@@ -908,9 +893,6 @@ impl Workbench {
             return;
         }
         session.files_open = !session.files_open;
-        if session.files_open {
-            session.tunnels_open = false;
-        }
         if session.files_open && !session.files_attached {
             let files = transport.file_client();
             let profile_directory = self
@@ -1219,7 +1201,6 @@ impl Workbench {
                         session.discard_reconnect_views();
                         session.retry_window.handshake_key = None;
                         session.files_attached = false;
-                        session.tunnels_open = false;
                         session.tunnels = None;
                         session
                             .monitor
@@ -1234,7 +1215,6 @@ impl Workbench {
                         session.files.update(cx, FilePanel::detach);
                         session.files_open = false;
                         session.files_attached = false;
-                        session.tunnels_open = false;
                         session.tunnels = None;
                         session
                             .monitor
@@ -1263,7 +1243,6 @@ impl Workbench {
                         session.files.update(cx, FilePanel::detach);
                         session.files_open = false;
                         session.files_attached = false;
-                        session.tunnels_open = false;
                         session.tunnels = None;
                         session
                             .monitor

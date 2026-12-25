@@ -6,6 +6,8 @@ use std::{ffi::OsString, process::ExitCode};
 mod console;
 #[cfg(windows)]
 mod deployment;
+#[cfg(all(windows, feature = "desktop"))]
+pub(crate) use deployment::start_command;
 #[cfg(windows)]
 pub(crate) mod profile;
 

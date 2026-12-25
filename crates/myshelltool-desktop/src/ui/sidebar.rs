@@ -16,7 +16,7 @@ use myshelltool_desktop::auth::AuthMethod;
 use myshelltool_desktop::theme::{MONO_FONT, WorkspaceTheme, pointer_button};
 
 use super::asset_editor::Operation;
-use super::controls::{self, *};
+use super::controls::*;
 use super::{
     Target, Workbench,
     asset_tree::{self, Group, GroupPlacement},
@@ -1390,17 +1390,9 @@ fn active_bar(theme: WorkspaceTheme) -> impl IntoElement {
 }
 
 fn form_field(label: &'static str, input: Input, theme: WorkspaceTheme) -> impl IntoElement {
-    div()
-        .flex()
-        .flex_col()
-        .gap_1()
-        .min_w_0()
-        .text_size(px(controls::TEXT_CHROME))
-        .child(div().text_color(theme.muted).child(label))
-        .child(field(
-            input.aria_label(label),
-            theme,
-            theme.control,
-            theme.border,
-        ))
+    myshelltool_desktop::dialog_style::labeled_field(
+        label,
+        field(input.aria_label(label), theme, theme.control, theme.border),
+    )
+    .text_color(theme.text)
 }

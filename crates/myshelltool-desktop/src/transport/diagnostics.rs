@@ -1,4 +1,4 @@
-//! Fixed diagnostics and service operations over a dedicated SSH exec channel.
+//! Diagnostics and approved operations over a dedicated SSH exec channel.
 
 use std::time::Duration;
 
@@ -79,6 +79,20 @@ pub struct ProcessListSnapshot {
     pub degraded: Option<String>,
 }
 
+pub(super) struct CommandOutput {
+    stdout: Vec<u8>,
+    stderr: Vec<u8>,
+    exit_code: u32,
+}
+
+#[cfg(any(all(feature = "desktop", feature = "mcp"), test))]
+#[derive(Serialize)]
+pub(crate) struct ShellOutput {
+    pub stdout: String,
+    pub stderr: String,
+    pub exit_code: u32,
+}
+
 pub(super) enum DiagnosticRequest {
     Processes(
         ProcessListQuery,
@@ -86,8 +100,8 @@ pub(super) enum DiagnosticRequest {
     ),
     Command(
         String,
-        &'static str,
-        oneshot::Sender<Result<String, String>>,
+        Option<CancellationToken>,
+        oneshot::Sender<Result<CommandOutput, String>>,
     ),
     SudoService(
         String,
@@ -356,11 +370,35 @@ impl DiagnosticClient {
         command: String,
         receipt: &'static str,
     ) -> Result<String, String> {
+        let result = self.command_output(command, None).await?;
+        fixed_diagnostic_result(&result.stdout, &result.stderr, receipt, Some(result.exit_code))
+    }
+
+    #[cfg(any(all(feature = "desktop", feature = "mcp"), test))]
+    pub(crate) async fn approved_shell(
+        &self,
+        command: String,
+        approval: CancellationToken,
+    ) -> Result<ShellOutput, String> {
+        let result = self.command_output(command, Some(approval)).await?;
+        let text = |bytes| sanitize_diagnostic_output(&String::from_utf8_lossy(bytes));
+        Ok(ShellOutput {
+            stdout: text(&result.stdout),
+            stderr: text(&result.stderr),
+            exit_code: result.exit_code,
+        })
+    }
+
+    async fn command_output(
+        &self,
+        command: String,
+        approval: Option<CancellationToken>,
+    ) -> Result<CommandOutput, String> {
         let (reply, receive) = oneshot::channel();
         tokio::select! {
             biased;
             _ = self.disconnect.cancelled() => Err("SSH 会话已断开。".into()),
-            result = self.open.send(DiagnosticRequest::Command(command, receipt, reply)) => {
+            result = self.open.send(DiagnosticRequest::Command(command, approval, reply)) => {
                 result.map_err(|_| "SSH 诊断通道已关闭。".to_owned())?;
                 tokio::select! {
                     biased;
@@ -387,11 +425,8 @@ pub(super) async fn serve(
                 let result = execute(ssh, inbound, query, cancel, &mut reply).await;
                 let _ = reply.send(result);
             }
-            DiagnosticRequest::Command(command, receipt, reply) if !reply.is_closed() => {
-                let mut reply = reply;
-                let result =
-                    execute_fixed_command(ssh, inbound, &command, receipt, cancel, &mut reply)
-                        .await;
+            DiagnosticRequest::Command(command, approval, mut reply) if !reply.is_closed() => {
+                let result = execute_command(ssh, inbound, &command, approval, cancel, &mut reply).await;
                 let _ = reply.send(result);
             }
             DiagnosticRequest::SudoService(unit, action, password, mut reply)
@@ -545,15 +580,19 @@ fn valid_sudo_state(value: &str) -> bool {
             .all(|byte| byte.is_ascii_lowercase() || byte == b'-')
 }
 
-async fn execute_fixed_command(
+async fn execute_command(
     ssh: &client::Handle<super::ssh_handler::SshHandler>,
     inbound: &InboundChannels,
     command: &str,
-    receipt: &'static str,
+    approval: Option<CancellationToken>,
     cancel: &CancellationToken,
-    reply: &mut oneshot::Sender<Result<String, String>>,
-) -> Result<String, String> {
-    if reply.is_closed() {
+    reply: &mut oneshot::Sender<Result<CommandOutput, String>>,
+) -> Result<CommandOutput, String> {
+    let shell = approval.is_some();
+    if shell && log::max_level() >= log::LevelFilter::Debug {
+        return Err("SSH 调试日志已启用，未发送命令。".into());
+    }
+    if reply.is_closed() || approval.as_ref().is_some_and(CancellationToken::is_cancelled) {
         return Err("诊断审批请求已撤销。".into());
     }
     let mut channel = timeout(OPEN_TIMEOUT, ssh.channel_open_session())
@@ -566,8 +605,14 @@ async fn execute_fixed_command(
     let result = tokio::select! {
         biased;
         _ = cancel.cancelled() => Err("SSH 会话已断开。".to_owned()),
+        _ = async {
+            match approval.as_ref() {
+                Some(approval) => approval.cancelled().await,
+                None => std::future::pending().await,
+            }
+        } => Err("远程操作审批已撤销。".to_owned()),
         _ = reply.closed() => Err("诊断审批请求已撤销。".to_owned()),
-        result = timeout(EXEC_TIMEOUT, run_fixed_command(&mut channel, &packets, command, receipt)) =>
+        result = timeout(EXEC_TIMEOUT, run_exec_channel(&mut channel, &packets, command, shell)) =>
             result.unwrap_or_else(|_| Err("远程诊断超时。".to_owned())),
     };
     if result.is_err() {
@@ -576,16 +621,20 @@ async fn execute_fixed_command(
     result
 }
 
-async fn run_fixed_command(
+async fn run_exec_channel(
     channel: &mut SshChannel,
     packets: &InboundPackets,
     command: &str,
-    receipt_name: &str,
-) -> Result<String, String> {
+    shell: bool,
+) -> Result<CommandOutput, String> {
     channel
         .exec(true, command.to_owned())
         .await
         .map_err(|_| "远端拒绝诊断命令。".to_owned())?;
+    if shell {
+        // Shell execution is non-interactive. Close stdin so reads can observe EOF.
+        channel.eof().await.map_err(|_| "无法关闭命令的标准输入。")?;
+    }
     let (mut stdout, mut stderr, mut exit_code) = (Vec::new(), Vec::new(), None);
     let mut total_bytes = 0usize;
     while let Some(message) = packets.next(channel).await {
@@ -606,7 +655,11 @@ async fn run_fixed_command(
             _ => {}
         }
     }
-    fixed_diagnostic_result(&stdout, &stderr, receipt_name, exit_code)
+    Ok(CommandOutput {
+        stdout,
+        stderr,
+        exit_code: exit_code.ok_or("远端 SSH 通道未返回有效的执行状态。")?,
+    })
 }
 
 fn fixed_diagnostic_result(

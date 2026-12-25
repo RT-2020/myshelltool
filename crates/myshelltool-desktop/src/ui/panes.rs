@@ -14,7 +14,6 @@ use super::{
 const GUTTER: f32 = 7.;
 const CENTER_MIN: f32 = 300.;
 const ROW_MIN: f32 = 120.;
-const TUNNELS_HEIGHT: f32 = 220.;
 const SIDEBAR_MIN: f32 = 180.;
 const SUMMARY_MIN: f32 = 220.;
 const SIDEBAR_MAX: f32 = 480.;
@@ -112,7 +111,6 @@ pub(super) struct PaneGeometry {
     pub(super) sidebar: f32,
     pub(super) summary: f32,
     pub(super) files: f32,
-    pub(super) tunnels: f32,
     rows: f32,
     sidebar_budget: f32,
     summary_budget: f32,
@@ -124,7 +122,6 @@ impl PaneGeometry {
         size: Size<Pixels>,
         sidebar_open: bool,
         summary_open: bool,
-        tunnels_open: bool,
     ) -> Self {
         let width = size.width.as_f32().max(0.);
         let gutters = (u8::from(sidebar_open) + u8::from(summary_open)) as f32 * GUTTER;
@@ -162,14 +159,8 @@ impl PaneGeometry {
                 (right_min + (right_wanted - right_min) * share).floor(),
             )
         };
-        let content_height =
+        let rows =
             (size.height.as_f32() - TITLE_HEIGHT - STATUS_HEIGHT - ROW_HEIGHT - GUTTER).max(0.);
-        let tunnels = if tunnels_open {
-            TUNNELS_HEIGHT.min((content_height - ROW_MIN).max(0.))
-        } else {
-            0.
-        };
-        let rows = content_height - tunnels;
         let min_row = ROW_MIN.min(rows / 2.);
         let terminal = (rows * prefs.terminal_ratio())
             .round()
@@ -178,7 +169,6 @@ impl PaneGeometry {
             sidebar: if sidebar_open { left } else { rail },
             summary: right,
             files: rows - terminal,
-            tunnels,
             rows,
             sidebar_budget: (budget - right).min(SIDEBAR_MAX),
             summary_budget: (budget - left).min(SUMMARY_MAX),
@@ -319,11 +309,6 @@ impl Workbench {
             window.viewport_size(),
             !self.is_sidebar_collapsed(window),
             !self.is_summary_collapsed(window),
-            self.sessions.iter().any(|session| {
-                Some(session.id) == self.active_id
-                    && session.tunnels_open
-                    && session.tunnels.is_some()
-            }),
         )
     }
 
@@ -601,12 +586,12 @@ mod tests {
             terminal_ratio: Some(8500),
         };
         let saved = prefs;
-        let clipped = PaneGeometry::resolve(prefs, size(px(800.), px(600.)), true, true, false);
+        let clipped = PaneGeometry::resolve(prefs, size(px(800.), px(600.)), true, true);
         assert!(clipped.sidebar + clipped.summary + 2. * GUTTER + CENTER_MIN <= 800.);
         assert_eq!(clipped.files, ROW_MIN);
         clipped.set(&mut prefs, Divider::Terminal, 2000.);
         assert_eq!(prefs, saved);
-        let expanded = PaneGeometry::resolve(prefs, size(px(1500.), px(1300.)), true, true, false);
+        let expanded = PaneGeometry::resolve(prefs, size(px(1500.), px(1300.)), true, true);
         assert_eq!(expanded.sidebar, 480.);
         assert_eq!(expanded.summary, 520.);
         assert_eq!(
@@ -627,7 +612,7 @@ mod tests {
             r#"{"sidebar_width":65535,"summary_width":0,"terminal_ratio":40000}"#,
         )
         .unwrap();
-        let initial = PaneGeometry::resolve(prefs, size(px(1800.), px(1400.)), true, true, false);
+        let initial = PaneGeometry::resolve(prefs, size(px(1800.), px(1400.)), true, true);
         assert_eq!(initial.sidebar, SIDEBAR_MAX);
         assert_eq!(initial.summary, SUMMARY_MIN);
         assert_eq!(prefs.terminal_ratio(), 0.85);

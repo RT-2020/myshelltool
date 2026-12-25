@@ -25,6 +25,8 @@ use tokio::runtime::Handle;
 
 #[cfg(all(windows, debug_assertions, feature = "mcp-native-acceptance"))]
 mod acceptance;
+mod agent_access;
+pub use agent_access::AgentTarget;
 mod audit_table;
 mod file_transfer;
 mod scope_settings;
@@ -123,6 +125,9 @@ pub struct McpPanel {
     directory: PathBuf,
     dialog: Option<DialogId>,
     embedded: bool,
+    quick_review: Option<u64>,
+    targets: Vec<AgentTarget>,
+    authorized: Vec<agent_access::Binding>,
     instance: Option<McpInstance>,
     recent: Vec<McpAuditRecord>,
     pending: Option<Task<()>>,
@@ -194,6 +199,9 @@ impl McpPanel {
             directory,
             dialog: None,
             embedded: false,
+            quick_review: None,
+            targets: vec![],
+            authorized: vec![],
             instance: None,
             recent: Vec::new(),
             pending: None,
@@ -281,11 +289,13 @@ impl McpPanel {
                         .flex()
                         .items_center()
                         .justify_between()
-                        .child(
-                            div()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .child("MCP 本机服务"),
-                        )
+                        .child(div().font_weight(FontWeight::SEMIBOLD).child(
+                            if state.quick_review.is_some() {
+                                "MCP 操作确认"
+                            } else {
+                                "MCP 本机服务"
+                            },
+                        ))
                         .when(visible, |header| {
                             header.child(
                                 pointer_button("mcp-close-panel")
@@ -304,12 +314,13 @@ impl McpPanel {
                         }),
                 )
                 .close_button(false)
-                .overlay_closable(true)
+                .overlay_closable(state.quick_review.is_none())
                 .on_ok(move |_, _, cx| !confirmation.read(cx).has_local_sudo_draft())
                 .on_close(move |_, _, cx| {
                     closing.update(cx, |panel, cx| {
                         if panel.dialog == shown.get() {
                             panel.dialog = None;
+                            panel.refuse_quick_review();
                             panel.dismiss_approval_panel(cx);
                         }
                     });
@@ -320,8 +331,17 @@ impl McpPanel {
         self.dialog = Some(dialog);
     }
 
+    fn refuse_quick_review(&mut self) {
+        if let Some(id) = self.quick_review.take() {
+            let _ = self.approvals.respond(id, Err("本次操作已取消。"));
+            self.request = None;
+            self.clear_sudo();
+        }
+    }
+
     fn hide_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(dialog) = self.dialog.take() {
+            self.refuse_quick_review();
             self.dismiss_approval_panel(cx);
             self.cancel_policy_edit(cx);
             window.close_dialog_by_id(dialog, cx);
@@ -484,7 +504,7 @@ impl McpPanel {
                 cx.background_executor()
                     .timer(Duration::from_millis(600))
                     .await;
-                let next = this.update(cx, |view, cx| {
+                let next = this.update_in(cx, |view, window, cx| {
                     view.recheck_file_transfer(cx);
                     let Some(instance) = view.instance.as_ref() else {
                         return false;
@@ -501,14 +521,36 @@ impl McpPanel {
                     }
                     let records = instance.audit();
                     let issue = instance.audit_issue().map(str::to_owned);
-                    let request = view.approvals.pending();
+                    let mut request = view.approvals.pending();
+                    if let Some(prompt) = &request
+                        && view.auto_answer(prompt, window, cx)
+                    {
+                        request = None;
+                    }
+                    if view
+                        .quick_review
+                        .is_some_and(|id| request.as_ref().is_none_or(|prompt| prompt.id != id))
+                        && view.sudo_dispatch.is_none()
+                    {
+                        view.quick_review = None;
+                        if let Some(dialog) = view.dialog.take() {
+                            window.close_dialog_by_id(dialog, cx);
+                        }
+                    }
+                    if let Some(prompt) = &request
+                        && !view.is_presented()
+                    {
+                        view.quick_review = Some(prompt.id);
+                        view.show(window, cx);
+                    }
                     if let Some(id) = view.sudo.as_ref().map(|draft| draft.id)
                         && request.as_ref().is_none_or(|prompt| {
                             prompt.id != id
-                                || view.sudo_scope(prompt).is_none_or(|scope| {
-                                    !(scope.source.verify_current)(cx)
-                                        || !view.approvals.scope_allows(Some(&scope.id), false)
-                                })
+                                || !view.can_enter_sudo(prompt)
+                                || !prompt
+                                    .asset_id
+                                    .as_deref()
+                                    .is_some_and(|id| view.diagnostic_allowed(id, cx))
                         })
                     {
                         view.clear_sudo();
@@ -727,16 +769,15 @@ impl McpPanel {
             self.answer_recycle(prompt, approved, window, cx);
             return;
         }
-        if prompt.operation == Operation::ProcessList {
-            self.answer_process_list(prompt, approved, window, cx);
-            return;
-        }
+
         if matches!(
             prompt.operation,
-            Operation::ServiceStatus
+            Operation::ProcessList
+                | Operation::ServiceStatus
                 | Operation::JournalQuery
                 | Operation::PortListen
                 | Operation::ServiceControl
+                | Operation::SshExec
         ) {
             self.answer_diagnostic(prompt, approved, None, window, cx);
             return;
@@ -765,74 +806,6 @@ impl McpPanel {
         cx.notify();
     }
 
-    fn answer_process_list(
-        &mut self,
-        prompt: ApprovalPrompt,
-        approved: bool,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let prepared = (|| {
-            if !approved {
-                return Err("用户拒绝本次远程进程诊断。");
-            }
-            let scope = self.scope.as_ref().ok_or("请求不属于当前会话范围。")?;
-            if !(scope.source.verify_current)(cx)
-                || !self
-                    .approvals
-                    .scope_allows(prompt.asset_id.as_deref(), false)
-            {
-                return Err("当前会话许可已失效。");
-            }
-            if prompt.asset_id.as_deref() != Some(scope.id.as_str()) {
-                return Err("资产标识与当前批准范围不符。");
-            }
-            let query = prompt.process.ok_or("进程诊断参数缺失。")?;
-            let client =
-                (scope.source.diagnostic)(cx).ok_or("当前 SSH 会话不再提供进程诊断通道。")?;
-            Ok((scope.id.clone(), query, client))
-        })();
-        self.request = None;
-        let (scope_id, query, client) = match prepared {
-            Ok(value) => value,
-            Err(message) => {
-                let _ = self.approvals.respond(prompt.id, Err(message));
-                cx.notify();
-                return;
-            }
-        };
-        let approvals = self.approvals.clone();
-        let runtime = self.runtime.clone();
-        cx.spawn_in(window, async move |panel, cx| {
-            let result = runtime
-                .spawn(async move { client.process_list(query).await })
-                .await;
-            let response = panel
-                .update(cx, |panel, cx| {
-                    let valid = panel.scope.as_ref().is_some_and(|scope| {
-                        scope.id == scope_id
-                            && (scope.source.verify_current)(cx)
-                            && approvals.scope_allows(Some(&scope_id), false)
-                    });
-                    if !valid {
-                        return Err("当前会话或共享范围已变化，未返回进程诊断结果。".to_owned());
-                    }
-                    match result {
-                        Ok(Ok(snapshot)) => serde_json::to_value(snapshot)
-                            .map_err(|_| "进程诊断结果编码失败。".to_owned()),
-                        Ok(Err(error)) => Err(error),
-                        Err(_) => Err("进程诊断任务已中断。".to_owned()),
-                    }
-                })
-                .unwrap_or_else(|_| Err("原生 MCP 面板已关闭。".to_owned()));
-            let response = response.map_err(|error| classify_process_error(&error));
-            let _ = approvals.respond(prompt.id, response);
-            let _ = panel.update(cx, |_, cx| cx.notify());
-        })
-        .detach();
-        cx.notify();
-    }
-
     fn answer_diagnostic(
         &mut self,
         prompt: ApprovalPrompt,
@@ -842,29 +815,39 @@ impl McpPanel {
         cx: &mut Context<Self>,
     ) {
         let using_sudo = sudo_password.is_some();
+        let policy = self.sudo_policy(&prompt);
         let prepared = (|| {
             if !approved {
                 return Err("用户拒绝本次远程操作。");
             }
-            if using_sudo && (!window.is_window_active() || self.sudo_scope(&prompt).is_none()) {
+            if using_sudo && (!window.is_window_active() || !self.can_enter_sudo(&prompt)) {
                 return Err("当前请求不具备 sudo 审批条件。");
             }
-            let scope = self.scope.as_ref().ok_or("请求不属于当前会话范围。")?;
-            if !(scope.source.verify_current)(cx)
-                || !self
-                    .approvals
-                    .scope_allows(prompt.asset_id.as_deref(), false)
+            if let Some(shell) = &prompt.shell
+                && shell.sudo
             {
-                return Err("当前会话许可已失效。");
+                match policy {
+                    Some(mcp::SudoPolicy::Once) if using_sudo && shell.service().is_some() => {}
+                    Some(mcp::SudoPolicy::Passwordless | mcp::SudoPolicy::Server)
+                        if !using_sudo => {}
+                    _ => return Err("当前资产不允许此次 sudo 操作。"),
+                }
             }
-            if prompt.asset_id.as_deref() != Some(scope.id.as_str()) {
-                return Err("资产标识与当前批准范围不符。");
+            let id = prompt.asset_id.as_deref().ok_or("缺少资产标识。")?;
+            let agent = self.agent_target(id).is_some();
+            if !agent
+                && prompt.operation == Operation::SshExec
+                && self
+                    .scope
+                    .as_ref()
+                    .is_none_or(|scope| scope.source.scope_asset.is_none())
+            {
+                return Err("执行命令需要已保存资产。");
             }
-            let client = (scope.source.diagnostic)(cx).ok_or("当前 SSH 会话不再提供诊断通道。")?;
-            Ok((scope.id.clone(), client))
+            Ok((id.to_owned(), self.diagnostic_source(id, cx)?, agent))
         })();
         self.request = None;
-        let (scope_id, client) = match prepared {
+        let (scope_id, source, agent) = match prepared {
             Ok(value) => value,
             Err(message) => {
                 if using_sudo {
@@ -888,6 +871,8 @@ impl McpPanel {
         let journal = prompt.journal.clone();
         let tcp_only = prompt.tcp_only;
         let service_action = prompt.service_action;
+        let shell = prompt.shell.clone();
+        let process = prompt.process.clone();
         let approvals = self.approvals.clone();
         let runtime = self.runtime.clone();
         cx.spawn_in(window, async move |panel, cx| {
@@ -896,10 +881,37 @@ impl McpPanel {
             let result = runtime
                 .spawn(async move {
                     let execute = async {
-                        if using_sudo && !task_approvals.scope_allows(Some(&task_scope), false) {
-                            return Err("当前 sudo 审批范围已失效。".into());
+                        let permitted = || if agent {task_approvals.agent_allowed(Some(&task_scope))} else {task_approvals.scope_allows(Some(&task_scope), false)};
+                        if !permitted() { return Err("当前远程操作审批范围已失效。".into()); }
+                        let client=source.open(&cancellation).await?;
+                        if !permitted() || cancellation.is_cancelled(){return Err("SSH 建连后授权已失效。".into());}
+                        if operation==Operation::ProcessList {
+                            let result=client.process_list(process.ok_or("进程诊断参数缺失。")?).await?;
+                            return serde_json::to_value(result).map_err(|_|"进程诊断结果编码失败。".to_owned());
                         }
-                        match operation {
+                        if operation == Operation::SshExec {
+                            let shell = shell.ok_or("command 参数缺失。")?;
+                            let command = if shell.sudo {
+                                if let Some(password)=sudo_password {
+                                    let (action,unit)=shell.service().ok_or("sudo 仅允许指定服务操作。")?;
+                                    let status=client.service_control_with_sudo(unit,action,password).await?;
+                                    return Ok(serde_json::json!({"exit_code":0,"stdout":status,"stderr":"","verifiedService":true}));
+                                }
+                                let args=shell.program().join(" ");
+                                let flags=match policy{
+                                    Some(mcp::SudoPolicy::Passwordless)=>"-k -n",
+                                    Some(mcp::SudoPolicy::Server)=>"-n",
+                                    _=>return Err("未授权非交互 sudo。".into()),
+                                };
+                                format!("/usr/bin/sudo {flags} -- {args}")
+                            } else {shell.command};
+                            let output = client
+                                .approved_shell(command, cancellation.clone())
+                                .await?;
+                            return serde_json::to_value(output)
+                                .map_err(|_| "命令结果编码失败。".to_owned());
+                        }
+                        let result = match operation {
                             Operation::ServiceStatus => {
                                 client
                                     .service_status(service.as_deref().ok_or("service 参数缺失。")?)
@@ -925,8 +937,9 @@ impl McpPanel {
                                     None => client.service_control(service, action).await,
                                 }
                             }
-                            _ => Err("诊断操作类型无效。".into()),
-                        }
+                            _ => return Err("诊断操作类型无效。".into()),
+                        }?;
+                        Ok(serde_json::json!({"tool":operation.name(),"result":result}))
                     };
                     tokio::select! {
                         biased;
@@ -944,12 +957,7 @@ impl McpPanel {
                     if finishing_sudo {
                         panel.sudo_dispatch = None;
                     }
-                    let valid = panel.scope.as_ref().is_some_and(|scope| {
-                        scope.id == scope_id
-                            && (!using_sudo || panel.sudo_scope(&prompt).is_some())
-                            && (scope.source.verify_current)(cx)
-                            && approvals.scope_allows(Some(&scope_id), false)
-                    });
+                    let valid = panel.diagnostic_allowed(&scope_id,cx) && (!using_sudo || panel.can_enter_sudo(&prompt));
                     if !valid {
                         if finishing_sudo {
                             panel.sudo_notice = Some(
@@ -968,9 +976,7 @@ impl McpPanel {
                         };
                     }
                     match result {
-                        Ok(Ok(text)) => {
-                            Ok(serde_json::json!({"tool":operation.name(),"result":text}))
-                        }
+                        Ok(Ok(value)) => Ok(value),
                         Ok(Err(error)) => Err(error),
                         Err(_) => Err("远程诊断查询任务已中断。".to_owned()),
                     }
@@ -979,7 +985,9 @@ impl McpPanel {
             let _ = approvals.respond(
                 prompt.id,
                 response.map_err(|error| {
-                    if operation == Operation::ServiceControl {
+                    if operation==Operation::ProcessList { classify_process_error(&error) } else if operation == Operation::SshExec {
+                        "未能核实远程命令的执行结果。"
+                    } else if operation == Operation::ServiceControl {
                         "未能核实服务操作及状态查询结果。请先查看服务当前状态。"
                     } else if error.contains("超过") {
                         "远程诊断输出超过上限，未共享结果。"
@@ -1147,7 +1155,7 @@ fn share(
         Operation::SessionsResource => Ok(json!({
             "count":1,"sessions":[{"session_id":scope.id,"host":safe_label(&metadata.host),
                 "port":metadata.port,"username":safe_label(&metadata.username)}],
-            "note":"仅当前 GUI 连接会话。MCP 提供固定诊断和服务操作，未开放通用 Shell 命令。"
+            "note":"仅当前 GUI 连接会话。已授权资产可使用 ssh_exec。"
         })),
         Operation::ScopeResource => Ok(json!({
             "allowedGroups": [], "allowedTags": [], "deniedAssetIds": [],
@@ -1264,7 +1272,8 @@ fn share(
         | Operation::ServiceStatus
         | Operation::JournalQuery
         | Operation::PortListen
-        | Operation::ServiceControl => Err("远程诊断和服务操作需要独立执行流程。"),
+        | Operation::ServiceControl
+        | Operation::SshExec => Err("远程操作需要独立执行流程。"),
         Operation::SftpRecycle => {
             let (selected, generation) = scope
                 .directory
@@ -1395,6 +1404,7 @@ impl Render for McpPanel {
                             },
                         ),
                     )
+                    .children(prompt.asset_id.as_deref().and_then(|id|self.agent_target(id)).filter(|_|prompt.shell.is_none() && !self.can_enter_sudo(prompt)).and_then(|_|self.target_label(prompt)))
                     .children(prompt.search.as_ref().map(|search| {
                         let details = format!(
                             "目录 {} · 名称 {} · 大小条件 {} · 修改时间条件 {} · 最多 {} 项",
@@ -1424,6 +1434,26 @@ impl Render for McpPanel {
                     .children(prompt.service_action.zip(prompt.service.as_ref()).map(|(action, service)| {
                         let detail = format!("将对服务单元 {} 执行 {}，随后查询活动状态", service, action.as_str());
                         div().id("mcp-service-control-details").role(Role::Status).aria_label(detail.clone()).child(detail)
+                    }))
+                    .children(prompt.shell.as_ref().zip(self.target_label(prompt)).map(|(shell, target)| {
+                        let intent = format!("用途 · {}", shell.intent);
+                        div()
+                            .id("mcp-ssh-exec-details")
+                            .flex().flex_col().gap_2().min_w_0()
+                            .child(div().id("mcp-ssh-exec-target").role(Role::Status).aria_label(target.clone()).child(target))
+                            .children(shell.sudo.then(||div().font_weight(FontWeight::SEMIBOLD).text_color(theme.danger).child(match self.sudo_policy(prompt){
+                                Some(mcp::SudoPolicy::Server)=>"sudo · 仅使用服务器认可的有效授权",
+                                Some(mcp::SudoPolicy::Passwordless)=>"sudo · 仅允许免密执行",
+                                _=>"sudo · 仅本次服务操作",
+                            })))
+                            .child(div().id("mcp-ssh-exec-intent").role(Role::Status).aria_label(intent.clone()).child(intent))
+                            .child(
+                                div().id("mcp-ssh-exec-command").p_2().bg(theme.control).rounded(px(6.)).w_full().max_h(px(132.))
+                                    .overflow_x_scroll().overflow_y_scroll()
+                                    .role(Role::Status).aria_label(shell.command.clone())
+                                    .font_family(MONO_FONT).whitespace_nowrap()
+                                    .child(shell.command.clone()),
+                            )
                     }))
                     .children(self.render_sudo_review(prompt, cx))
                     .children(prompt.journal.as_ref().map(|query| {
@@ -1464,11 +1494,10 @@ impl Render for McpPanel {
                                 self.sudo_confirmation(id, cx).unwrap_or_else(|| pointer_button("mcp-confirm")
                                     .small()
                                     .primary()
-                                    .label(if prompt.transfer.is_some() { "批准本次文件传输" } else { "允许本次共享" })
+                                    .label(if prompt.operation == Operation::SshExec { "批准并执行命令" } else if prompt.transfer.is_some() { "批准本次文件传输" } else { "允许本次共享" })
                                     .disabled_with_cursor(
-                                        self.scope
-                                            .as_ref()
-                                            .is_none_or(|scope| !(scope.source.is_current)(cx))
+                                        (prompt.asset_id.as_deref().and_then(|id|self.agent_target(id)).is_none() && self.scope.as_ref().is_none_or(|scope| !(scope.source.is_current)(cx)))
+                                            || prompt.shell.as_ref().is_some_and(|shell|shell.sudo && !matches!(self.sudo_policy(prompt),Some(mcp::SudoPolicy::Passwordless|mcp::SudoPolicy::Server)))
                                             || !self.transfer_can_approve(prompt, cx),
                                     )
                                     .on_click(
@@ -1486,7 +1515,7 @@ impl Render for McpPanel {
             .children(self.sudo_notice.map(|message| {
                 div().id("mcp-sudo-notice").role(Role::Status).aria_label(message).text_color(theme.danger).child(message)
             }))
-            .child(settings_card(theme)
+            .when(self.quick_review.is_none(),|panel|panel.child(settings_card(theme)
                 .child(settings_heading("服务状态与接入", IconName::Plug, theme))
                 .child(
                     div()
@@ -1500,7 +1529,7 @@ impl Render for McpPanel {
                         .child(div().size(px(7.)).rounded_full().bg(status_color))
                         .child(status),
                 )
-                .child(div().text_color(theme.muted).child("仅监听本机回环。共享界面数据前须在此逐次确认。"))
+                .child(div().text_color(theme.muted).child("仅监听本机回环。需要确认的请求会直接弹出。"))
                 .when(!running, |panel| {
                 panel.child(
                     div()
@@ -1626,7 +1655,7 @@ impl Render for McpPanel {
                             ""
                         }
                     ))
-                    .child(div().text_color(theme.muted).child("授权范围仅限此会话。每次共享需确认。MCP 无法执行任意命令或读取凭据。已保存连接的服务操作可在审批时选择 sudo。文件传输默认关闭。"))
+                    .child(div().text_color(theme.muted).child("授权范围仅限此会话。共享和执行命令均需逐次确认。已保存连接的服务操作可在审批时选择 sudo。文件传输默认关闭。"))
                     .children(running.then(|| self.render_file_access(cx)))
                     .children(disk_view.map(|label| {
                         div()
@@ -1681,6 +1710,6 @@ impl Render for McpPanel {
                             ),
                     )
             }))
-            .child(self.render_audit_card(cx))
+            .child(self.render_audit_card(cx)))
     }
 }

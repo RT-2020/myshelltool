@@ -30,10 +30,12 @@
 
 | 版本 | 安装与下载 |
 | --- | --- |
-| Windows x64 原生版 1.0.4 | [下载独立安装包或便携包](https://github.com/RT-2020/myshelltool/releases/tag/native-v1.0.4) |
+| Windows x64 原生版 1.0.7 | [下载独立安装包或便携包](https://github.com/RT-2020/myshelltool/releases/tag/native-v1.0.7) |
 | Tauri 版 v0.21.5 | [下载 Tauri 安装包或便携包](https://github.com/RT-2020/myshelltool/releases/tag/v0.21.5) |
 
 原生版 1.0.2 起默认直接复用原数据目录（`%APPDATA%\com.redtei.myshelltool`）中的连接资产与 `DPAPI1` 凭据文件；安装完成后会自动卸载已关闭的旧版 Tauri 程序并保留数据。参见[原生版使用与升级说明](./crates/myshelltool-desktop/使用说明.md)和[迁移进度](./crates/myshelltool-desktop/迁移进度.md)。
+
+原生版 1.0.7 支持通过 MCP 调用 `ssh_exec`。在「MCP → 编辑附加授权范围」为已信任的资产启用后台访问后，Agent 可以按需连接，无需预先打开终端。详见[原生版 MCP 授权与 sudo 设置](./crates/myshelltool-desktop/使用说明.md#mcp)。
 
 下面的操作与开发说明沿用 Tauri 版。
 
@@ -134,7 +136,7 @@ npm run tauri:build
 
 ### 配置第一台服务器
 
-1. 左侧栏点「+ 新增连接」（快捷键 `+`）
+1. 左侧栏点「+ 新增连接」按钮
 2. 填写：名称、主机、端口（默认 22）、用户名、认证方式
 3. 密码认证输入密码（加密存入本地 SecretStore）；私钥认证用文件选择器选私钥，有 passphrase 一并填写
 4. 保存后双击资产连接
@@ -282,7 +284,7 @@ myshelltool/
 ├── crates/myshelltool-desktop/ # 原生 Windows 客户端（Rust、GPUI Kit，独立构建和打包）
 ├── tests/                      # Playwright UI 测试
 ├── scripts/                    # fact-guards 事实门禁 / bump-version / gen-changelog
-└── docs/                       # 目录结构详解 / IPC契约与数据模型 / 已知边界与修复史 / 工程指南 / architecture-log / 规格 / 计划 / 访谈
+└── docs/                       # 目录结构详解 / IPC契约与数据模型 / 已知边界与修复史 / 工程指南 / 规格 / 计划 / 访谈
 ```
 
 > AI 协作约定的单一信息源是 [`AGENTS.md`](./AGENTS.md)：常驻指令（协作方式/约定/命令/质量红线）全量维护在本文件；目录职责、IPC 契约、数据模型、修复史分层在 `docs/` 按需加载，由 `AGENTS.md` 顶部指针表索引。
@@ -303,7 +305,7 @@ npm run build            # 事实门禁 → 类型检查 → Vite 构建
 npm run tauri:build      # 完整桌面安装包（NSIS，自动含上述门禁）
 
 npm run test:core        # Rust core 单元测试（243 项：安全判据/脱敏/原子写/proc 解析…）
-npm run test:ui          # Playwright 四套（需先 npm run dev 起服务）
+npm run test:ui          # Playwright 五套：smoke / host-key / file-loading / ipc-flows / editor（需先 npm run dev 起服务）
 cd src-tauri && cargo check   # Rust 类型检查
 ```
 
@@ -342,7 +344,7 @@ cd src-tauri && cargo check   # Rust 类型检查
 ## 架构决策
 
 - **Tauri 2（ADR v3）**：加权评分 48.5 胜 Electron 41 / Qt 36，详见 [`docs/计划/framework-choice-tauri-vs-qt-vs-electron.md`](./docs/计划/framework-choice-tauri-vs-qt-vs-electron.md)
-- **MCP 内嵌 GUI + Streamable HTTP**：server 是 GUI 进程内 axum service，与 SSH 会话/资产/凭据同进程访问，无桥接复杂度；取代早期「双二进制 + stdio + named pipe」方案（根治僵尸进程/打包缺口），详见 `docs/architecture-log.md`
+- **MCP 内嵌 GUI + Streamable HTTP**：server 是 GUI 进程内 axum service，与 SSH 会话/资产/凭据同进程访问，无桥接复杂度；取代早期「双二进制 + stdio + named pipe」方案（根治僵尸进程/打包缺口）
 - **前端全量 TypeScript（v0.11.0）**：`vue-tsc` strict 检查进 `npm run build` 门禁
 - **多窗口（v0.10.0）**：每窗口独立 webview/Pinia、共享 Rust 后端；会话迁移走 scrollback 序列化 + Rust 内存中转，不重连
 
@@ -384,6 +386,9 @@ cd src-tauri && cargo check   # Rust 类型检查
 | native-v1.0.2 | 修复左侧资产树对齐与交互样式；默认直接复用原 `%APPDATA%\com.redtei.myshelltool` 数据目录（资产与 `DPAPI1` 凭据），并在新版安装成功后自动卸载已关闭的旧版 Tauri 程序（保留数据）。 |
 | native-v1.0.3 | 加固安装器旧版卸载检测（5 个 PE 文件占用探测、目录归一化、执行错误捕获、卸载注册表复核）与按归属标记的快捷方式接管/清理；修正同步绑定缺少账号记录时的提示文案；新增原生安装包云端签名工作流。 |
 | native-v1.0.4 | 对齐并紧凑化文件区域 UI（固定工具区降至约 `80px`、中性分段切换与徽标文字基准线对齐、列顺序与时间/权限格式对齐、空白处右键菜单）；标题栏高度由 `52px` 降至 `38px` 并优化窗口按钮 hover 比例；将易排队超时的 CI `macos-latest` 检查改为手动触发。 |
+| native-v1.0.5 | 双击资产直接连接或切换会话，原生安装版启用独立签名的在线更新。 |
+| native-v1.0.6 | 新增 MCP 状态栏入口，主窗口自动启停 MCP 服务，审计记录支持筛选和搜索。 |
+| native-v1.0.7 | 新增 MCP 单机 `ssh_exec`、按资产授权的后台连接与 sudo 策略，优化弹窗表单、网关部署向导和 SSH 隧道管理。 |
 
 ---
 

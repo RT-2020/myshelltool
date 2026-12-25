@@ -406,9 +406,20 @@ fn prompt_field(label: &'static str, text: String, theme: WorkspaceTheme) -> imp
         .child(
             div()
                 .w(px(92.))
+                .font_weight(FontWeight::MEDIUM)
                 .flex_shrink_0()
                 .text_color(theme.muted)
                 .child(label),
         )
-        .child(div().min_w_0().flex_1().font_family(MONO_FONT).child(text))
+        .child(
+            div()
+                .min_w_0()
+                .flex_1()
+                .rounded(px(RADIUS))
+                .bg(theme.panel_alt)
+                .px_2()
+                .py_1()
+                .font_family(MONO_FONT)
+                .child(text),
+        )
 }

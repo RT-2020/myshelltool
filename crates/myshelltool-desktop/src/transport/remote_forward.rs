@@ -50,13 +50,14 @@ pub struct RemoteForwardConfig {
     pub settings: NetworkSettings,
 }
 
-pub async fn start_remote_forward(
+// Only the forwarding path installs a relay. Diagnostic sessions cannot accept
+// forwarded connections and never open a terminal or a local listener.
+async fn connect_saved(
     config: RemoteForwardConfig,
-    options: RemoteForwardOptions,
-    parent: CancellationToken,
-) -> Result<TunnelHandle, TunnelError> {
-    if options.local_destination_port == 0
-        || config.username.is_empty()
+    stop: CancellationToken,
+    relay: Option<RemoteRelay>,
+) -> Result<(client::Handle<SshHandler>, jump::JumpRoute, InboundChannels), TunnelError> {
+    if config.username.is_empty()
         || config.username.chars().any(char::is_control)
         || config.authentication.method == AuthMethod::KeyboardInteractive
         || [
@@ -66,7 +67,7 @@ pub async fn start_remote_forward(
         .iter()
         .any(|secret| matches!(secret, Some(SecretSource::Memory(_))))
     {
-        return Err(failure("远程转发需要目标端口与已保存的非交互凭据。"));
+        return Err(failure("后台连接需要已保存的非交互凭据。"));
     }
     let key = endpoint(&config.host, config.port).map_err(failure)?;
     let direct_deadline = if config.jumps.is_empty() {
@@ -77,69 +78,120 @@ pub async fn start_remote_forward(
     } else {
         None
     };
-    let stop = parent.child_token();
-    let lifetime = stop.clone().drop_guard();
     let (events, _unused) = mpsc::channel(1);
     let inbound = InboundChannels::default();
-    let relay = RemoteRelay::new(options.local_destination_port, stop.clone());
     let trust = HostVerification::require_expected(
         key,
         config.identities.clone(),
         config.expected_host_key,
     );
-    let handler = SshHandler::new(events.clone(), stop.clone(), inbound.clone(), trust.clone())
-        .accept_remote(relay.clone());
-    let connect = async {
-        let (stream, route) = jump::connect_route(
-            config.jumps,
-            (&config.host, config.port),
-            direct_deadline,
+    let handler = SshHandler::new(events.clone(), stop.clone(), inbound.clone(), trust.clone());
+    let handler = if let Some(relay) = relay {
+        handler.accept_remote(relay)
+    } else {
+        handler
+    };
+    let (stream, route) = jump::connect_route(
+        config.jumps,
+        (&config.host, config.port),
+        direct_deadline,
+        Some(&config.identities),
+        &events,
+        &stop,
+        None,
+    )
+    .await
+    .map_err(|_| failure("无法打开后台独立 SSH 连接。"))?;
+    let mut ssh = connection_phase(
+        direct_deadline,
+        CONNECT_TIMEOUT,
+        client::connect_stream(
+            Arc::new(client_config(config.settings.keepalive_interval_secs)),
+            stream,
+            handler,
+        ),
+    )
+    .await
+    .map_err(|_| failure("后台 SSH 握手超时。"))?
+    .map_err(|_| failure(trust.error().unwrap_or("后台 SSH 握手失败。")))?;
+    connection_phase(
+        direct_deadline,
+        CONNECT_TIMEOUT,
+        trust.confirm_signed_key(&stop),
+    )
+    .await
+    .map_err(|_| failure("后台 SSH 主机身份核对超时。"))?
+    .map_err(failure)?;
+    let mut authentication = config.authentication;
+    authentication.keyboard_fallback = false;
+    let authenticated = timeout(
+        CONNECT_TIMEOUT,
+        authenticate::run(
+            &mut ssh,
+            &config.username,
+            authentication,
             Some(&config.identities),
             &events,
             &stop,
-            None,
+        ),
+    )
+    .await
+    .map_err(|_| failure("后台 SSH 认证超时。"))?
+    .map_err(failure)?;
+    if !authenticated {
+        return Err(failure("后台 SSH 认证失败。"));
+    }
+    Ok((ssh, route, inbound))
+}
+
+#[cfg(any(all(feature = "mcp", feature = "desktop"), test))]
+impl super::DiagnosticClient {
+    pub(crate) async fn background(
+        config: RemoteForwardConfig,
+        request: &CancellationToken,
+    ) -> Result<Self, String> {
+        let stop = request.child_token();
+        let lifetime = stop.clone().drop_guard();
+        let (ssh, route, inbound) = timeout(
+            Duration::from_secs(10),
+            connect_saved(config, stop.clone(), None),
         )
         .await
-        .map_err(|_| failure("无法打开远程转发的独立 SSH 连接。"))?;
-        let mut ssh = connection_phase(
-            direct_deadline,
-            CONNECT_TIMEOUT,
-            client::connect_stream(
-                Arc::new(client_config(config.settings.keepalive_interval_secs)),
-                stream,
-                handler,
-            ),
-        )
-        .await
-        .map_err(|_| failure("远程转发的 SSH 握手超时。"))?
-        .map_err(|_| failure(trust.error().unwrap_or("远程转发的 SSH 握手失败。")))?;
-        connection_phase(
-            direct_deadline,
-            CONNECT_TIMEOUT,
-            trust.confirm_signed_key(&stop),
-        )
-        .await
-        .map_err(|_| failure("远程转发的 SSH 主机身份核对超时。"))?
-        .map_err(failure)?;
-        let mut authentication = config.authentication;
-        authentication.keyboard_fallback = false;
-        let authenticated = timeout(
-            CONNECT_TIMEOUT,
-            authenticate::run(
-                &mut ssh,
-                &config.username,
-                authentication,
-                Some(&config.identities),
-                &events,
-                &stop,
-            ),
-        )
-        .await
-        .map_err(|_| failure("远程转发的 SSH 认证超时。"))?
-        .map_err(failure)?;
-        if !authenticated {
-            return Err(failure("远程转发的 SSH 认证失败。"));
-        }
+        .map_err(|_| "后台 SSH 建连超时。")?
+        .map_err(|_| "后台 SSH 认证或主机身份核对失败。")?;
+        let (send, receive) = mpsc::channel(1);
+        let client = Self::new(send, stop.clone());
+        tokio::spawn(async move {
+            let _route = route;
+            let _lifetime = lifetime;
+            tokio::select! {
+                biased;
+                _ = stop.cancelled()=>{},
+                _ = super::diagnostics::serve(&ssh,&inbound,receive,&stop)=>{},
+            }
+            let _ = timeout(
+                STOP_TIMEOUT,
+                ssh.disconnect(Disconnect::ByApplication, "", ""),
+            )
+            .await;
+        });
+        Ok(client)
+    }
+}
+
+pub async fn start_remote_forward(
+    config: RemoteForwardConfig,
+    options: RemoteForwardOptions,
+    parent: CancellationToken,
+) -> Result<TunnelHandle, TunnelError> {
+    if options.local_destination_port == 0 {
+        return Err(failure("远程转发需要有效的目标端口。"));
+    }
+    let stop = parent.child_token();
+    let lifetime = stop.clone().drop_guard();
+    let relay = RemoteRelay::new(options.local_destination_port, stop.clone());
+    let connect = async {
+        let (mut ssh, route, _) = connect_saved(config, stop.clone(), Some(relay.clone())).await?;
         let requested = u32::from(options.remote_listen_port);
         let returned_port = timeout(CONNECT_TIMEOUT, ssh.tcpip_forward(LOOPBACK, requested))
             .await

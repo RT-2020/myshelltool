@@ -96,20 +96,22 @@ impl UpdatePanel {
         let handle = window.window_handle();
         let panel = cx.entity();
         let weak = panel.downgrade();
-        let id = window.open_dialog(cx, move |dialog, window, _| {
+        let id = window.open_dialog(cx, move |dialog, window, cx| {
             let weak = weak.clone();
-            dialog
-                .centered()
-                .width((window.viewport_size().width - px(80.)).min(px(680.)))
-                .title("关于与更新")
-                .overlay_closable(false)
-                .on_close(move |_, _, cx| {
-                    let _ = weak.update(cx, |panel, cx| {
-                        panel.dialog = None;
-                        cx.notify();
-                    });
-                })
-                .child(panel.clone())
+            crate::dialog_style::workbench_dialog(
+                dialog,
+                (window.viewport_size().width - px(80.)).min(px(680.)),
+                crate::theme::WorkspaceTheme::read(cx),
+            )
+            .title("关于与更新")
+            .overlay_closable(false)
+            .on_close(move |_, _, cx| {
+                let _ = weak.update(cx, |panel, cx| {
+                    panel.dialog = None;
+                    cx.notify();
+                });
+            })
+            .child(panel.clone())
         });
         self.dialog = Some((handle, id));
         cx.notify();

@@ -329,8 +329,10 @@ impl FilePanel {
                 .title("新建远程目录")
                 .child(
                     dialog_body(theme)
-                        .child(div().text_xs().text_color(theme.muted).child("目录名"))
-                        .child(Input::new(&input).aria_label("目录名"))
+                        .child(crate::dialog_style::labeled_field(
+                            "目录名",
+                            Input::new(&input).aria_label("目录名"),
+                        ))
                         .child(
                             div()
                                 .text_xs()

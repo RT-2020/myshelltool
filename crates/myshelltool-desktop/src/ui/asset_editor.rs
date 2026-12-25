@@ -19,14 +19,15 @@ use myshelltool_core::{
     AuthMethod, ConnectionAsset, dissolve_asset_group, ensure_asset_group, rename_asset_group,
 };
 use myshelltool_desktop::auth::asset_secrets::{AssetSecrets, PrivateKeySource};
+use myshelltool_desktop::dialog_style::{labeled_field, section_heading};
 use myshelltool_desktop::theme::{ButtonCursorExt, WorkspaceTheme};
 
 use super::asset_tree::{edited_tags, favorite, tag_input};
-use super::controls::{self, *};
+use super::controls::*;
 use super::{Target, Workbench};
 use crate::assets::{UNGROUPED, asset_metadata};
 
-const CREATE_FIELD_HEIGHT: f32 = 35.;
+const CREATE_FIELD_HEIGHT: f32 = 32.;
 const AUTH_METHODS: [(AuthMethod, &str); 3] = [
     (AuthMethod::Password, "Password"),
     (AuthMethod::PrivateKey, "PrivateKey"),
@@ -697,7 +698,8 @@ impl Workbench {
                                 .flex()
                                 .flex_col()
                                 .gap_2()
-                                .p_4()
+                                .px_5()
+                                .py_4()
                                 .when(creating, |body| {
                                     body.gap_3()
                                         .role(Role::Region)
@@ -780,7 +782,7 @@ impl Workbench {
     ) -> impl IntoElement {
         let editor = &self.asset_editor;
         let theme = WorkspaceTheme::read(cx);
-        let body = div().flex().flex_col().gap_2().flex_shrink_0();
+        let body = div().flex().flex_col().gap_3().flex_shrink_0();
         let note = |text: String| {
             div()
                 .text_size(px(TEXT_SMALL))
@@ -814,51 +816,31 @@ impl Workbench {
                     }
                     _ => "使用 SSH Agent 提供的身份进行认证。",
                 };
-                body.child(asset_field_row(
-                    compact,
-                    editor_field("名称", &editor.name, theme),
-                    editor_field("连接地址", &editor.address, theme),
-                ))
-                .child(asset_field_row(
-                    compact,
-                    editor_input(
-                        "分组",
-                        self.asset_group_input("edit-asset-groups", cx),
-                        theme,
-                    ),
-                    editor_field("标签", &editor.tags, theme),
-                ))
-                .child(asset_field_row(
-                    compact,
-                    self.asset_auth_menu("edit-asset-auth", cx),
-                    editor_field("跳板机（可选）", &editor.jump, theme),
-                ))
-                .child(asset_field_row(
-                    compact,
-                    editor_field("建连超时秒（可选）", &editor.connect_timeout, theme),
-                    editor_field("Keepalive 间隔秒（可选）", &editor.keepalive, theme),
-                ))
-                .child(div().child(self.asset_favorite_button(cx)))
-                .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap_1()
-                        .px_3()
-                        .py_2()
-                        .rounded(px(RADIUS))
-                        .border_1()
-                        .border_color(theme.border)
-                        .bg(theme.panel_alt)
-                        .text_size(px(TEXT_SMALL))
-                        .child(
-                            div()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .child("凭据与密钥安全"),
-                        )
-                        .child(note(credential_hint.into())),
-                )
-                .child(self.asset_auth_fields(false, cx))
+                let favorite = self.asset_favorite_button(cx);
+                body.child(section_heading("连接信息", theme))
+                    .child(asset_field_row(
+                        compact,
+                        editor_field("名称", &editor.name, theme),
+                        editor_field("连接地址", &editor.address, theme),
+                    ))
+                    .child(asset_field_row(
+                        compact,
+                        editor_input(
+                            "分组",
+                            self.asset_group_input("edit-asset-groups", cx),
+                            theme,
+                        ),
+                        editor_field("标签", &editor.tags, theme),
+                    ))
+                    .child(section_heading("身份验证", theme))
+                    .child(asset_field_row(
+                        compact,
+                        self.asset_auth_menu("edit-asset-auth", cx),
+                        div().h_full().flex().items_end().child(favorite),
+                    ))
+                    .child(self.asset_auth_fields(false, cx))
+                    .child(note(credential_hint.into()))
+                    .child(self.network_fields(compact, theme))
             }
             Operation::CreateGroup => body
                 .child(note(
@@ -958,20 +940,6 @@ impl Workbench {
                     cx.notify();
                 })),
         );
-        let credentials_intro = div()
-            .flex()
-            .flex_col()
-            .child(
-                div()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .child("凭据与密钥安全"),
-            )
-            .child(
-                div()
-                    .text_size(px(TEXT_SMALL))
-                    .text_color(theme.muted)
-                    .child("新连接，凭据与密钥将在保存时加密存储到安全保管箱"),
-            );
         let credentials = if editor.method == AuthMethod::Password {
             let masked = editor.password.read(cx).presentation().is_masked();
             let visibility = icon_button(
@@ -1002,67 +970,64 @@ impl Workbench {
                     .suffix(visibility),
                 theme,
             );
-            div()
-                .flex()
-                .flex_col()
-                .gap_2()
-                .child(credentials_intro)
-                .child(asset_field_row(compact, field, favorite))
+            div().child(field)
         } else {
             div()
-                .flex()
-                .flex_col()
-                .gap_2()
-                .child(asset_field_row(compact, credentials_intro, favorite))
                 .when(editor.method == AuthMethod::PrivateKey, |section| {
                     section.child(self.asset_auth_fields(true, cx))
+                })
+                .when(editor.method == AuthMethod::Agent, |section| {
+                    section
+                        .text_color(theme.muted)
+                        .text_size(px(TEXT_SMALL))
+                        .child("使用本机 SSH Agent 中的身份。")
                 })
         };
         div()
             .flex()
             .flex_col()
             .flex_shrink_0()
-            .gap_2()
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(11.))
-                    .child(asset_field_row(
-                        compact,
-                        create_asset_input("名称", Input::new(&editor.name), theme),
-                        create_asset_input("主机", Input::new(&editor.host), theme),
-                    ))
-                    .child(asset_field_row(
-                        compact,
-                        create_asset_input("端口", Input::new(&editor.port), theme),
-                        create_asset_input("用户名", Input::new(&editor.username), theme),
-                    ))
-                    .child(asset_field_row(
-                        compact,
-                        create_asset_input("分组", group, theme),
-                        create_asset_input("标签", Input::new(&editor.tags), theme),
-                    ))
-                    .child(asset_field_row(
-                        compact,
-                        self.asset_auth_menu("new-asset-auth", cx),
-                        create_asset_input("跳板机（可选）", Input::new(&editor.jump), theme),
-                    ))
-                    .child(asset_field_row(
-                        compact,
-                        create_asset_input(
-                            "建连超时秒（可选）",
-                            Input::new(&editor.connect_timeout),
-                            theme,
-                        ),
-                        create_asset_input(
-                            "Keepalive 间隔秒（可选）",
-                            Input::new(&editor.keepalive),
-                            theme,
-                        ),
-                    )),
-            )
+            .gap_3()
+            .child(section_heading("连接信息", theme))
+            .child(asset_field_row(
+                compact,
+                create_asset_input("名称", Input::new(&editor.name), theme),
+                create_asset_input("用户名", Input::new(&editor.username), theme),
+            ))
+            .child(asset_field_row(
+                compact,
+                create_asset_input("主机", Input::new(&editor.host), theme),
+                create_asset_input("端口", Input::new(&editor.port), theme),
+            ))
+            .child(asset_field_row(
+                compact,
+                create_asset_input("分组", group, theme),
+                create_asset_input("标签", Input::new(&editor.tags), theme),
+            ))
+            .child(section_heading("身份验证", theme))
+            .child(asset_field_row(
+                compact,
+                self.asset_auth_menu("new-asset-auth", cx),
+                favorite,
+            ))
             .child(credentials)
+            .child(self.network_fields(compact, theme))
+    }
+
+    fn network_fields(&self, compact: bool, theme: WorkspaceTheme) -> impl IntoElement {
+        let editor = &self.asset_editor;
+        div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .flex_shrink_0()
+            .child(section_heading("网络设置（可选）", theme))
+            .child(editor_field("跳板机", &editor.jump, theme))
+            .child(asset_field_row(
+                compact,
+                editor_field("连接超时（秒）", &editor.connect_timeout, theme),
+                editor_field("保活间隔（秒）", &editor.keepalive, theme),
+            ))
     }
 
     fn asset_favorite_button(&self, cx: &mut Context<Self>) -> gpui_kit::component::button::Button {
@@ -1160,20 +1125,32 @@ impl Workbench {
                             .flex()
                             .gap_1()
                             .child(
-                                quiet("asset-key-source-local", theme.text, cx)
-                                    .label("本机私钥")
-                                    .on_click(cx.listener(|view, _, _, cx| {
+                                (if editor.secrets.source() == PrivateKeySource::LocalPath {
+                                    primary("asset-key-source-local")
+                                } else {
+                                    secondary("asset-key-source-local", cx)
+                                })
+                                .label("本机私钥")
+                                .on_click(cx.listener(
+                                    |view, _, _, cx| {
                                         view.asset_editor.secrets.select_local_key();
                                         cx.notify();
-                                    })),
+                                    },
+                                )),
                             )
                             .child(
-                                quiet("asset-key-source-managed", theme.text, cx)
-                                    .label("托管私钥")
-                                    .on_click(cx.listener(|view, _, _, cx| {
+                                (if editor.secrets.source() == PrivateKeySource::Managed {
+                                    primary("asset-key-source-managed")
+                                } else {
+                                    secondary("asset-key-source-managed", cx)
+                                })
+                                .label("托管私钥")
+                                .on_click(cx.listener(
+                                    |view, _, _, cx| {
                                         view.asset_editor.secrets.select_managed_key();
                                         cx.notify();
-                                    })),
+                                    },
+                                )),
                             ),
                     )
                     .when(
@@ -1200,7 +1177,11 @@ impl Workbench {
                         |section| {
                             section
                                 .child(editor_field(
-                                    "托管私钥 PEM（留空不修改）",
+                                    if has_private_key {
+                                        "托管私钥 PEM（留空保留）"
+                                    } else {
+                                        "托管私钥 PEM"
+                                    },
                                     &editor.managed_private_key,
                                     theme,
                                 ))
@@ -1270,25 +1251,18 @@ impl Workbench {
                 matches!(editor.method, AuthMethod::Password | AuthMethod::PrivateKey)
                     && !(creating && editor.method == AuthMethod::Password),
                 |section| {
-                    let label = "保存密码（私钥认证时用于二次认证，留空不修改）";
+                    let label = match (editor.method.clone(), has_password) {
+                        (AuthMethod::PrivateKey, true) => "二次认证密码（留空保留）",
+                        (AuthMethod::PrivateKey, false) => "二次认证密码（可选）",
+                        (_, true) => "登录密码（留空保留）",
+                        _ => "登录密码（可选）",
+                    };
                     section
-                        .child(
-                            div()
-                                .flex()
-                                .flex_col()
-                                .gap_1()
-                                .text_size(px(TEXT_SMALL))
-                                .text_color(theme.muted)
-                                .child(label)
-                                .child(field(
-                                    Input::new(&editor.password)
-                                        .aria_label(label)
-                                        .content_type(InputContentType::Password),
-                                    theme,
-                                    theme.control,
-                                    theme.border,
-                                )),
-                        )
+                        .child(create_asset_input(
+                            label,
+                            Input::new(&editor.password).content_type(InputContentType::Password),
+                            theme,
+                        ))
                         .when(has_password, |section| {
                             section.child(
                                 quiet("clear-asset-password", theme.danger, cx)
@@ -1364,19 +1338,7 @@ fn editor_field(
 }
 
 fn editor_input(label: &'static str, input: Input, theme: WorkspaceTheme) -> impl IntoElement {
-    div()
-        .flex()
-        .flex_col()
-        .gap_1()
-        .text_size(px(controls::TEXT_SMALL))
-        .text_color(theme.muted)
-        .child(label)
-        .child(field(
-            input.aria_label(label),
-            theme,
-            theme.control,
-            theme.border,
-        ))
+    create_asset_input(label, input, theme)
 }
 
 fn asset_field_row(
@@ -1388,8 +1350,18 @@ fn asset_field_row(
         .flex()
         .when(compact, |row| row.flex_col())
         .gap_3()
-        .child(div().flex_1().min_w_0().child(left))
-        .child(div().flex_1().min_w_0().child(right))
+        .child(
+            div()
+                .when(!compact, |item| item.flex_1())
+                .min_w_0()
+                .child(left),
+        )
+        .child(
+            div()
+                .when(!compact, |item| item.flex_1())
+                .min_w_0()
+                .child(right),
+        )
 }
 
 fn create_asset_input(
@@ -1414,16 +1386,9 @@ fn create_asset_field(
     control: impl IntoElement,
     theme: WorkspaceTheme,
 ) -> impl IntoElement {
-    div()
-        .flex()
-        .flex_col()
-        .gap(px(11.))
-        .child(
-            div()
-                .text_size(px(TEXT_SMALL))
-                .line_height(px(20.))
-                .text_color(theme.muted)
-                .child(label),
-        )
-        .child(control)
+    let caption = match label {
+        "私钥 passphrase（留空不修改）" => "私钥口令（可选）",
+        _ => label,
+    };
+    labeled_field(caption, control).text_color(theme.text)
 }

@@ -21,6 +21,32 @@ use crate::auth::{verify_directory, verify_entry};
 
 use super::profile::{move_without_replace, validate_local_path};
 
+#[cfg(feature = "desktop")]
+pub(crate) fn start_command(profile: &Path) -> Result<String, String> {
+    let executable = std::env::current_exe().map_err(|_| "无法确定正在运行的网关程序。")?;
+    powershell_command(
+        &scheduler_path(&executable, false)?,
+        &scheduler_path(profile, true)?,
+    )
+}
+
+#[cfg(any(feature = "desktop", test))]
+fn powershell_command(executable: &str, profile: &str) -> Result<String, String> {
+    // PowerShell also accepts typographic quotes as string delimiters.
+    let literal = |s: &str| {
+        if s.chars().any(char::is_control) || s.contains(['‘', '’', '‚', '‛', '“', '”', '„', '‟'])
+        {
+            return Err("路径含无法安全复制到 PowerShell 的字符。".to_owned());
+        }
+        Ok(format!("'{}'", s.replace('\'', "''")))
+    };
+    Ok(format!(
+        "& {} --gateway --data-dir {}",
+        literal(executable)?,
+        literal(profile)?
+    ))
+}
+
 pub(super) fn export(profile: &Path, output: &Path) -> Result<(), String> {
     let executable = std::env::current_exe().map_err(|_| "无法确定正在运行的网关程序。")?;
     let executable = scheduler_path(&executable, false)?;
@@ -226,6 +252,17 @@ fn publish_task(mut file: File, temporary: &Path, output: &Path, xml: &str) -> R
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn startup_uses_literal_paths_and_never_carries_a_password() {
+        let command = powershell_command(r"C:\程序 $a\app.exe", r"D:\a'b & c").unwrap();
+        assert_eq!(
+            command,
+            r"& 'C:\程序 $a\app.exe' --gateway --data-dir 'D:\a''b & c'"
+        );
+        assert!(powershell_command("app", "a\nb").is_err());
+        assert!(powershell_command("app", "a’b").is_err());
+    }
 
     #[test]
     fn export_contains_a_fixed_command_and_escapes_paths() {

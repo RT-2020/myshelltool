@@ -1,4 +1,4 @@
-//! Native profile policy. It can only narrow an existing GUI authorization.
+//! Native profile policy. Explicit background grants are independent of GUI file permissions.
 
 use std::{
     collections::HashMap,
@@ -53,9 +53,26 @@ impl McpScopeState {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum SudoPolicy {
+    Disabled,
+    Passwordless,
+    Server,
+    Once,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AgentGrant {
+    pub identity: String,
+    pub sudo: SudoPolicy,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct McpScopeSnapshot {
     pub state: McpScopeState,
+    pub(crate) grants: Vec<AgentGrant>,
     revision: u64,
     recoverable: bool,
     origin: Arc<PathBuf>,
@@ -96,6 +113,11 @@ impl McpScopeAsset {
     pub fn with_validation(mut self, validate: Arc<dyn Fn() -> bool + Send + Sync>) -> Self {
         self.validation = Some(validate);
         self
+    }
+
+    #[cfg(feature = "desktop")]
+    pub(crate) fn same_asset(&self, other: &Self) -> bool {
+        self.id == other.id
     }
 
     fn matches(&self, scope: &McpScope) -> bool {
@@ -149,7 +171,7 @@ struct State {
 #[derive(Debug, PartialEq)]
 enum Disk {
     Missing,
-    Valid([u8; 32], McpScope),
+    Valid([u8; 32], McpScope, Vec<AgentGrant>),
     Damaged([u8; 32]),
     Gone,
     Unreadable,
@@ -165,10 +187,12 @@ struct Document {
     denied_asset_ids: Vec<String>,
     allow_local_fs: bool,
     deny_all: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    agent_access: Vec<AgentGrant>,
 }
 
 impl Document {
-    fn encode(scope: McpScope) -> Result<Vec<u8>, String> {
+    fn encode(scope: McpScope, grants: Vec<AgentGrant>) -> Result<Vec<u8>, String> {
         let document = Self {
             schema: 1,
             revision: format!("{:032x}", rand::random::<u128>()),
@@ -177,6 +201,7 @@ impl Document {
             denied_asset_ids: scope.denied_asset_ids,
             allow_local_fs: scope.allow_local_fs,
             deny_all: scope.deny_all,
+            agent_access: grants,
         };
         document.validate().ok_or("授权范围格式无效或超出限制。")?;
         let encoded = serde_json::to_vec_pretty(&document).map_err(|_| "无法编码授权范围。")?;
@@ -186,16 +211,19 @@ impl Document {
         Ok(encoded)
     }
 
-    fn decode(bytes: &[u8]) -> Option<McpScope> {
+    fn decode(bytes: &[u8]) -> Option<(McpScope, Vec<AgentGrant>)> {
         let document: Self = serde_json::from_slice(bytes).ok()?;
         document.validate()?;
-        Some(McpScope {
-            allowed_groups: document.allowed_groups,
-            allowed_tags: document.allowed_tags,
-            denied_asset_ids: document.denied_asset_ids,
-            allow_local_fs: document.allow_local_fs,
-            deny_all: document.deny_all,
-        })
+        Some((
+            McpScope {
+                allowed_groups: document.allowed_groups,
+                allowed_tags: document.allowed_tags,
+                denied_asset_ids: document.denied_asset_ids,
+                allow_local_fs: document.allow_local_fs,
+                deny_all: document.deny_all,
+            },
+            document.agent_access,
+        ))
     }
 
     fn validate(&self) -> Option<()> {
@@ -209,7 +237,17 @@ impl Document {
                 && value.trim() == value
                 && !value.chars().any(char::is_control)
         };
+        let mut identities = std::collections::HashSet::new();
         (self.schema == 1
+            && self.agent_access.len() <= 256
+            && self.agent_access.iter().all(|grant| {
+                grant.identity.len() == 64
+                    && grant
+                        .identity
+                        .bytes()
+                        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+                    && identities.insert(&grant.identity)
+            })
             && super::approval::valid_asset_id(&self.revision)
             && [
                 &self.allowed_groups,
@@ -282,7 +320,8 @@ impl McpScopeStore {
         reviewed: &McpScopeSnapshot,
         scope: McpScope,
     ) -> Result<McpScopeSnapshot, String> {
-        self.update(reviewed, scope, false).await
+        self.save_access(reviewed, scope, reviewed.grants.clone())
+            .await
     }
 
     pub async fn recover(
@@ -293,16 +332,26 @@ impl McpScopeStore {
         if !scope.is_restricted() {
             return Err("恢复配置时必须先保存明确的限制范围。".into());
         }
-        self.update(reviewed, scope, true).await
+        self.update(reviewed, scope, vec![], true).await
+    }
+
+    pub(crate) async fn save_access(
+        &self,
+        reviewed: &McpScopeSnapshot,
+        scope: McpScope,
+        grants: Vec<AgentGrant>,
+    ) -> Result<McpScopeSnapshot, String> {
+        self.update(reviewed, scope, grants, false).await
     }
 
     async fn update(
         &self,
         reviewed: &McpScopeSnapshot,
         scope: McpScope,
+        grants: Vec<AgentGrant>,
         recover: bool,
     ) -> Result<McpScopeSnapshot, String> {
-        let encoded = Document::encode(scope)?;
+        let encoded = Document::encode(scope, grants)?;
         let store = self.clone();
         let reviewed = reviewed.clone();
         tokio::task::spawn_blocking(move || store.update_disk(&reviewed, &encoded, recover))
@@ -343,11 +392,15 @@ impl McpScopeStore {
     fn snapshot(&self, state: &State) -> McpScopeSnapshot {
         let current = match &state.known {
             Some(Disk::Missing) => McpScopeState::Missing,
-            Some(Disk::Valid(_, scope)) => McpScopeState::Configured(scope.clone()),
+            Some(Disk::Valid(_, scope, _)) => McpScopeState::Configured(scope.clone()),
             _ => McpScopeState::Invalid,
         };
         McpScopeSnapshot {
             state: current,
+            grants: match &state.known {
+                Some(Disk::Valid(_, _, grants)) => grants.clone(),
+                _ => vec![],
+            },
             revision: state.rev,
             recoverable: matches!(state.known, Some(Disk::Damaged(_) | Disk::Gone)),
             origin: self.0.profile.clone(),
@@ -357,6 +410,7 @@ impl McpScopeStore {
     fn invalid(&self) -> McpScopeSnapshot {
         McpScopeSnapshot {
             state: McpScopeState::Invalid,
+            grants: vec![],
             revision: u64::MAX,
             recoverable: false,
             origin: self.0.profile.clone(),
@@ -404,7 +458,9 @@ impl McpScopeStore {
             Ok(Some(raw)) => {
                 let digest = Sha256::digest(&raw).into();
                 let state = Document::decode(&raw)
-                    .map_or(Disk::Damaged(digest), |scope| Disk::Valid(digest, scope));
+                    .map_or(Disk::Damaged(digest), |(scope, grants)| {
+                        Disk::Valid(digest, scope, grants)
+                    });
                 (state, Some(raw))
             }
             Ok(None) if seen || matches!(marker, Ok(Some(_))) => (Disk::Gone, None),
@@ -479,7 +535,7 @@ impl McpScopeStore {
         result?;
         let current = self.snapshot(&state);
         let digest: [u8; 32] = Sha256::digest(encoded).into();
-        if !matches!(state.known, Some(Disk::Valid(actual, _)) if actual == digest) {
+        if !matches!(state.known, Some(Disk::Valid(actual, _, _)) if actual == digest) {
             return Err("授权范围提交后无法核对，已拒绝未确认的策略。".into());
         }
         Ok(current)

@@ -172,7 +172,6 @@ impl Workbench {
         self.activate(id, window, cx);
         if let Some(session) = self.sessions.iter_mut().find(|session| session.id == id) {
             session.files_open = true;
-            session.tunnels_open = false;
             session
                 .files
                 .update(cx, |files, cx| files.show_transfer_queue(cx));

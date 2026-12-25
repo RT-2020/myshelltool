@@ -40,11 +40,11 @@ pub fn settings_heading(
         .aria_level(2)
         .flex()
         .items_center()
-        .gap_1p5()
+        .gap_2()
         .font_weight(FontWeight::SEMIBOLD)
-        .text_size(px(12.))
+        .text_size(px(13.))
         .text_color(theme.text)
-        .child(Icon::new(symbol).size(px(12.)).text_color(theme.muted))
+        .child(Icon::new(symbol).size(px(15.)).text_color(theme.accent))
         .child(title)
 }
 

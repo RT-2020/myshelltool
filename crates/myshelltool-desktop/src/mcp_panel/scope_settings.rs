@@ -12,14 +12,16 @@ use gpui_kit::{
         button::ButtonVariants,
         input::{Input, InputEvent, InputState},
     },
-    div, px,
+    div,
+    prelude::FluentBuilder,
+    px,
 };
 use myshelltool_core::{ConnectionAssetStore, mcp_scope::McpScope};
 use tokio::runtime::Handle;
 
 use super::{McpPanel, safe_label};
 use crate::{
-    mcp::{McpScopeSnapshot, McpScopeState, McpScopeStore},
+    mcp::{AgentGrant, McpScopeSnapshot, McpScopeState, McpScopeStore, SudoPolicy},
     theme::{ButtonCursorExt, WorkspaceTheme, pointer_button, settings_card, settings_heading},
 };
 
@@ -114,6 +116,7 @@ fn loosens(previous: &McpScope, next: &McpScope) -> bool {
 struct Editing {
     reviewed: McpScopeSnapshot,
     draft: McpScope,
+    grants: Vec<AgentGrant>,
     confirmation: Option<Action>,
     stale: bool,
     catalog: McpPolicyCatalog,
@@ -225,6 +228,7 @@ impl McpPanel {
             edit.stale |= edit.reviewed != current;
         }
         self.policy.snapshot = Some(current);
+        self.bind_targets();
         self.revoke_file_access(cx);
         self.approvals.clear();
         self.clear_sudo();
@@ -268,6 +272,7 @@ impl McpPanel {
                             };
                             panel.policy.editing = Some(Editing {
                                 reviewed: snapshot.clone(),
+                                grants: snapshot.grants.clone(),
                                 draft,
                                 confirmation: None,
                                 stale: panel.policy.catalog != catalog
@@ -328,7 +333,11 @@ impl McpPanel {
         }
         if action == Action::Save
             && edit.confirmation != Some(Action::Save)
-            && matches!(&edit.reviewed.state, McpScopeState::Configured(before) if loosens(before, &draft))
+            && (edit
+                .grants
+                .iter()
+                .any(|grant| !edit.reviewed.grants.contains(grant))
+                || matches!(&edit.reviewed.state, McpScopeState::Configured(before) if loosens(before, &draft)))
         {
             edit.confirmation = Some(Action::Save);
             cx.notify();
@@ -348,12 +357,17 @@ impl McpPanel {
             return;
         }
         let reviewed = edit.reviewed.clone();
+        let grants = if action == Action::Save {
+            edit.grants.clone()
+        } else {
+            vec![]
+        };
         edit.confirmation = None;
         let store = self.policy.store.clone();
         let work = self.runtime.spawn(async move {
             match action {
                 Action::Recover => store.recover(&reviewed, draft).await,
-                Action::Save | Action::Reset => store.save(&reviewed, draft).await,
+                Action::Save | Action::Reset => store.save_access(&reviewed, draft, grants).await,
             }
         });
         self.policy.work = Some(cx.spawn_in(window, async move |panel, cx| {
@@ -457,6 +471,10 @@ impl McpPanel {
                     .aria_label(active)
                     .child(active),
             )
+            .child(div().text_color(theme.muted).child(format!(
+                "后台资产 {} 台 · 编辑授权范围可设置按需连接及 sudo",
+                self.authorized.len()
+            )))
             .children(self.policy.status.as_ref().map(|(status, error)| {
                 div()
                     .id("mcp-policy-message")
@@ -496,6 +514,49 @@ impl McpPanel {
             )
     }
 
+    fn render_grants(&self, edit: &Editing, busy: bool, cx: &Context<Self>) -> impl IntoElement {
+        let theme = WorkspaceTheme::read(cx);
+        let missing = edit
+            .grants
+            .iter()
+            .filter(|grant| !self.targets.iter().any(|t| t.identity == grant.identity))
+            .count();
+        div().flex().flex_col().gap_2().p_3().rounded(px(8.)).bg(theme.panel_alt)
+            .child(div().font_weight(gpui_kit::FontWeight::SEMIBOLD).child("Agent 按需连接与 sudo"))
+            .child(div().text_color(theme.muted).child("授权后自动共享资产信息、服务状态及 uptime、uname -a、df -h、whoami。其余命令逐次确认。分组、标签和排除规则仍生效。"))
+            .child(div().text_color(theme.muted).child("免密仅用服务器免密规则。有效认证允许服务器复用现有授权。单次密码仅用于指定服务操作。"))
+            .children(self.targets.is_empty().then_some("尚无可用资产。请先保存连接并核实、记住主机指纹。"))
+            .child(div().id("mcp-agent-targets").max_h(px(204.)).overflow_y_scroll().flex().flex_col().gap_2()
+            .children(self.targets.iter().enumerate().map(|(index,target)|{
+                let key=&target.identity;
+                let selected=edit.grants.iter().find(|g|&g.identity==key).map(|g|g.sudo);
+                let name=format!("{}  ·  {}@{}:{}",safe_label(&target.metadata.name),safe_label(&target.username),safe_label(&target.host),target.port);
+                div().flex().flex_col().gap_1().flex_none().child(div().child(name))
+                .child(row().children([
+                    (None,"关闭"),(Some(SudoPolicy::Disabled),"普通权限"),(Some(SudoPolicy::Passwordless),"仅免密"),
+                    (Some(SudoPolicy::Server),"有效认证"),(Some(SudoPolicy::Once),"单次密码")
+                ].into_iter().enumerate().map(|(option,(value,label))|{
+                    let identity=key.clone();
+                    pointer_button(("mcp-agent-mode",index*5+option)).label(label).small().outline().selected(selected==value)
+                        .disabled_with_cursor(busy)
+                        .on_click(cx.listener(move |panel,_,_,cx|{
+                            if let Some(edit)=&mut panel.policy.editing && !edit.stale && edit.confirmation.is_none(){
+                                edit.grants.retain(|grant|grant.identity!=identity);
+                                if let Some(sudo)=value{edit.grants.push(AgentGrant{identity:identity.clone(),sudo});}
+                                cx.notify();
+                            }
+                        }))
+                })))
+            })))
+            .children((missing>0).then(||pointer_button("mcp-grants-remove-missing").label(format!("移除 {missing} 项已失效的授权")).small().ghost().disabled_with_cursor(busy)
+                .on_click(cx.listener(|panel,_,_,cx|{
+                    if let Some(edit)=&mut panel.policy.editing && !edit.stale && edit.confirmation.is_none(){
+                        edit.grants.retain(|grant|panel.targets.iter().any(|t|t.identity==grant.identity));
+                        cx.notify();
+                    }
+                }))))
+    }
+
     fn render_policy_edit(&self, edit: &Editing, cx: &Context<Self>) -> impl IntoElement {
         let busy = self.policy.work.is_some() || edit.stale || edit.confirmation.is_some();
         let draft = &edit.draft;
@@ -524,9 +585,9 @@ impl McpPanel {
         div().flex().flex_col().gap_2()
             .children(edit.confirmation.map(|action| {
                 let (notice, label) = match action {
-                    Action::Reset => ("清空后当前会话将不再按资产和附加文件规则筛选，逐次审批仍保留，运行时文件许可将关闭。", "确认清空附加限制"),
+                    Action::Reset => ("清空将撤销后台授权、附加筛选和临时文件许可。当前会话的逐次审批仍保留。", "确认清空附加限制"),
                     Action::Recover => ("将保留原损坏配置，并用当前选择恢复范围。以前的授权和本机文件许可全部撤销。", "确认恢复授权范围"),
-                    Action::Save => ("本次修改可能扩大符合范围的资产，或允许本机文件传输。", "确认保存范围变更"),
+                    Action::Save => ("保存后将按下方选择变更后台访问、sudo 和文件权限。", "确认保存范围变更"),
                 };
                 let outcome = if action == Action::Reset {
                     "当前会话仍需逐次确认。本次临时文件许可会关闭。"
@@ -538,7 +599,7 @@ impl McpPanel {
                 let file_notice = if action != Action::Reset && draft.allow_local_fs {
                     "持久化范围允许本机文件传输。仍需单独开启当前会话的临时许可，逐次确认。"
                 } else {
-                    "本次临时文件许可会关闭。所有共享仍需在当前会话逐次确认。"
+                    "本次临时文件许可会关闭。文件工具仍需逐次确认。"
                 };
                 div().id("mcp-policy-confirmation").role(Role::Group)
                     .aria_label(format!("{notice} {outcome} {file_notice}"))
@@ -558,6 +619,7 @@ impl McpPanel {
                 div().id("mcp-policy-stale").role(Role::Status).aria_label(message).child(message)
             }))
             .children((invalid && !edit.reviewed.can_recover()).then_some("无法安全保留现有配置，请先恢复文件的访问权限，再重新读取。"))
+            .when(!invalid && (!self.targets.is_empty() || !edit.grants.is_empty()),|body|body.child(self.render_grants(edit,busy,cx)))
             .child(row().children(Kind::ALL.into_iter().enumerate().map(|(index, (kind, name))| {
                 pointer_button(("mcp-policy-kind", index)).label(name).small().outline().selected(kind == self.policy.kind)
                     .on_click(cx.listener(move |panel, _, window, cx| {

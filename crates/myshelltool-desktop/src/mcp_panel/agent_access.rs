@@ -1,0 +1,233 @@
+//! Saved assets explicitly authorized in the local profile. No GUI file
+//! selections or terminal input handles cross this boundary.
+use super::*;
+use crate::mcp::{McpScopeAsset, SudoPolicy};
+use crate::transport::RemoteForwardConfig;
+
+pub struct AgentTarget {
+    pub identity: String,
+    pub scope_asset: McpScopeAsset,
+    pub metadata: McpAssetMetadata,
+    pub host: String,
+    pub port: u16,
+    pub username: String,
+    pub gui: Snapshot<DiagnosticClient>,
+    pub background: Option<Rc<dyn Fn() -> Result<RemoteForwardConfig, String>>>,
+}
+
+pub(super) struct Binding {
+    pub id: String,
+    pub index: usize,
+    pub sudo: SudoPolicy,
+}
+
+pub(super) enum DiagnosticSource {
+    Gui(DiagnosticClient),
+    Background(Box<RemoteForwardConfig>),
+}
+
+impl DiagnosticSource {
+    pub async fn open(
+        self,
+        cancellation: &tokio_util::sync::CancellationToken,
+    ) -> Result<DiagnosticClient, String> {
+        match self {
+            Self::Gui(client) => Ok(client),
+            Self::Background(config) => DiagnosticClient::background(*config, cancellation).await,
+        }
+    }
+}
+
+impl McpPanel {
+    pub fn set_targets(&mut self, targets: Vec<AgentTarget>, cx: &mut Context<Self>) {
+        self.targets = targets;
+        self.bind_targets();
+        cx.notify();
+    }
+
+    pub(super) fn bind_targets(&mut self) {
+        let snapshot = self.policy.store.current();
+        let mut next = vec![];
+        for (index, target) in self.targets.iter().enumerate() {
+            if !snapshot
+                .state
+                .permits_preview(Some(&target.scope_asset), false)
+            {
+                continue;
+            }
+            let Some(grant) = snapshot
+                .grants
+                .iter()
+                .find(|grant| grant.identity == target.identity)
+            else {
+                continue;
+            };
+            next.push(Binding {
+                id: format!("{:032x}", rand::random::<u128>()),
+                index,
+                sudo: grant.sudo,
+            });
+        }
+        if self.authorized.is_empty() && next.is_empty() {
+            return;
+        }
+        self.approvals.set_agents(
+            snapshot.revision(),
+            next.iter()
+                .map(|binding| {
+                    (
+                        binding.id.clone(),
+                        self.targets[binding.index].scope_asset.clone(),
+                    )
+                })
+                .collect(),
+        );
+        self.authorized = next;
+    }
+
+    pub(super) fn agent_target(&self, id: &str) -> Option<(&AgentTarget, SudoPolicy)> {
+        let binding = self.authorized.iter().find(|binding| binding.id == id)?;
+        Some((self.targets.get(binding.index)?, binding.sudo))
+    }
+
+    pub(super) fn target_label(&self, prompt: &ApprovalPrompt) -> Option<String> {
+        let id = prompt.asset_id.as_deref()?;
+        let (host, port, user) = if let Some((target, _)) = self.agent_target(id) {
+            (&target.host, target.port, &target.username)
+        } else {
+            let source = &self.scope.as_ref().filter(|s| s.id == id)?.source;
+            (&source.host, source.port, &source.username)
+        };
+        Some(format!(
+            "目标主机 {}，端口 {}，登录用户 {}",
+            safe_label(host),
+            port,
+            safe_label(user)
+        ))
+    }
+
+    pub(super) fn diagnostic_allowed(&self, id: &str, cx: &App) -> bool {
+        if self.agent_target(id).is_some() {
+            self.approvals.agent_allowed(Some(id))
+        } else {
+            self.scope.as_ref().is_some_and(|scope| {
+                scope.id == id
+                    && (scope.source.verify_current)(cx)
+                    && self.approvals.scope_allows(Some(id), false)
+            })
+        }
+    }
+
+    pub(super) fn diagnostic_source(
+        &self,
+        id: &str,
+        cx: &App,
+    ) -> Result<DiagnosticSource, &'static str> {
+        if !self.diagnostic_allowed(id, cx) {
+            return Err("当前会话许可已失效。");
+        }
+        if let Some((target, _)) = self.agent_target(id) {
+            if let Some(client) = (target.gui)(cx) {
+                return Ok(DiagnosticSource::Gui(client));
+            }
+            let resolve = target
+                .background
+                .as_ref()
+                .ok_or("请为该资产保存非交互认证方式。")?;
+            return resolve()
+                .map(|config| DiagnosticSource::Background(Box::new(config)))
+                .map_err(|_| "无法核对后台连接的身份或凭据。");
+        }
+        self.scope
+            .as_ref()
+            .and_then(|scope| (scope.source.diagnostic)(cx))
+            .map(DiagnosticSource::Gui)
+            .ok_or("当前 SSH 会话不再提供诊断通道。")
+    }
+
+    pub(super) fn sudo_policy(&self, prompt: &ApprovalPrompt) -> Option<SudoPolicy> {
+        let id = prompt.asset_id.as_deref()?;
+        if let Some((_, policy)) = self.agent_target(id) {
+            return Some(policy);
+        }
+        let saved = self
+            .scope
+            .as_ref()
+            .filter(|scope| scope.id == id)?
+            .source
+            .scope_asset
+            .as_ref()?;
+        Some(
+            self.authorized
+                .iter()
+                .find(|binding| self.targets[binding.index].scope_asset.same_asset(saved))
+                .map_or(SudoPolicy::Once, |binding| binding.sudo),
+        )
+    }
+
+    pub(super) fn auto_answer(
+        &mut self,
+        prompt: &ApprovalPrompt,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        use serde_json::json;
+        if let Some(shell) = &prompt.shell
+            && shell.sudo
+            && (self.sudo_policy(prompt).is_none_or(|policy| {
+                policy == SudoPolicy::Disabled
+                    || policy == SudoPolicy::Once && shell.service().is_none()
+            }))
+        {
+            let _=self.approvals.respond(prompt.id,Err("该资产未允许本次托管 sudo。单次密码仅支持 systemctl 对具名 .service 的启停、重启和重载。"));
+            return true;
+        }
+        if self.authorized.is_empty() {
+            return false;
+        }
+        if prompt.operation == Operation::ListAssets {
+            let mut assets = vec![];
+            let mut groups = std::collections::BTreeSet::new();
+            for binding in &self.authorized {
+                let target = &self.targets[binding.index];
+                let meta = &target.metadata;
+                let group = safe_label(&meta.group);
+                if !group.is_empty() {
+                    groups.insert(group.clone());
+                }
+                assets.push(json!({"id":binding.id,"name":safe_label(&meta.name),"host":safe_label(&target.host),"port":target.port,
+                    "username":safe_label(&target.username),"group":group,"tags":meta.tags.iter().take(64).map(|tag|safe_label(tag)).collect::<Vec<_>>(),
+                    "status":if (target.gui)(cx).is_some() {"Connected"}else{"Idle"},"sudo":binding.sudo}));
+            }
+            let _=self.approvals.respond(prompt.id,Ok(json!({"source":"local","count":assets.len(),"assets":assets,"groups":groups,"scopeApplied":true,"scopeNote":"已授权按需连接。文件工具仅限当前界面选择。"})));
+            return true;
+        }
+        let Some(id) = prompt.asset_id.as_deref() else {
+            return false;
+        };
+        if self.agent_target(id).is_none() {
+            return false;
+        }
+        if prompt.operation == Operation::SelectAsset {
+            let _ = self
+                .approvals
+                .respond(prompt.id, Ok(json!({"assetId":id,"selected":true})));
+            return true;
+        }
+        // Exact whole commands only. Whitespace, substitutions, flags or a
+        // second command never inherit approval from an allowed prefix.
+        if prompt.operation == Operation::ServiceStatus
+            || prompt.shell.as_ref().is_some_and(|s| {
+                !s.sudo
+                    && matches!(
+                        s.command.as_str(),
+                        "uptime" | "uname -a" | "df -h" | "whoami"
+                    )
+            })
+        {
+            self.answer_diagnostic(prompt.clone(), true, None, window, cx);
+            return true;
+        }
+        false
+    }
+}

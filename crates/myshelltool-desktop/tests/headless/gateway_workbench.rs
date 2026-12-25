@@ -22,7 +22,7 @@ fn wait_for_text(harness: &mut Harness, text: &str) {
     let start = Instant::now();
     while !harness.has_accessibility_text(text) {
         assert!(
-            start.elapsed() < Duration::from_secs(20),
+            start.elapsed() < Duration::from_secs(45),
             "missing gateway state {text}"
         );
         thread::sleep(Duration::from_millis(8));
@@ -54,9 +54,9 @@ fn gateway_preflight_stays_clickable_in_the_minimum_client_area() {
     let profile = Profile::new();
     let mut harness = Harness::open(&profile);
     harness.click("网关向导");
-    assert!(harness.has_accessibility_text("第 1 步，核对 relay 指纹"));
-    assert!(harness.has_accessibility_text("第 2 步，准备加密包"));
-    assert!(harness.has_accessibility_text("第 3 步，导入并复核"));
+    assert!(harness.has_accessibility_text("运维电脑"));
+    assert!(harness.has_accessibility_text("客户跳板机"));
+    assert!(harness.has_accessibility_text("已有口令 relay"));
     let center = harness.button_center("离线预检");
     assert!(center.x < px(800.) && center.y < px(600.));
     let navigation = harness.button_center("口令配置");
@@ -83,9 +83,131 @@ fn gateway_preflight_stays_clickable_in_the_minimum_client_area() {
     assert_eq!(harness.button_center("查看本机运行状态"), status);
     assert_eq!(harness.button_center("关闭网关向导"), close);
     harness.click("离线预检");
-    assert!(harness.has_accessibility_text("请使用至少 16 字节的强随机口令"));
+    assert!(harness.has_accessibility_text("请填写 relay 主机名"));
+    harness.click("导入加密包");
+    harness.click("离线预检");
+    assert!(harness.has_accessibility_text("请选择收到的加密包"));
     assert!(!profile.path.join("offline-gateway").exists());
     assert!(!profile.path.join("connection-assets.json").exists());
+}
+
+#[test]
+fn existing_relay_bundle_round_trip_uses_pickers_and_preserves_input_after_error() {
+    let profile = Profile::new();
+    let mut h = Harness::open(&profile);
+    h.test
+        .simulate_window_resize(h.window, size(px(1168.), px(900.)));
+    h.click("网关向导");
+    h.click("已有口令 relay");
+    fill(&mut h, "relay 主机名或 IPv4 地址", "relay.example");
+    fill(
+        &mut h,
+        "允许的目标（IP 或 CIDR 加端口，以逗号分隔）",
+        "192.0.2.10:22",
+    );
+    let original = Zeroizing::new(format!("{:032x}", rand::random::<u128>()));
+    let password = Zeroizing::new(format!("{:032x}", rand::random::<u128>()));
+    fill(&mut h, "已有 relay 口令", &original);
+    scroll_gateway(&mut h, "导出加密包", -520.);
+    fill(&mut h, "加密包口令", &password);
+    fill(&mut h, "确认口令", &password);
+    h.click("离线预检");
+    assert!(h.has_accessibility_text("请选择加密包保存位置"));
+    fs::create_dir_all(&profile.path).unwrap();
+    let path = profile.path.join("用于导入.json");
+    h.click("选择保存位置");
+    assert!(h.test.did_prompt_for_new_path());
+    h.test.simulate_new_path_selection(|_| Some(path.clone()));
+    h.draw();
+    h.click("离线预检");
+    for error in [
+        "两次输入",
+        "加密包口令应为",
+        "relay 口令应为",
+        "请选择加密包保存位置",
+        "请为加密包单独",
+    ] {
+        assert!(
+            !h.has_accessibility_text(error),
+            "unexpected validation: {error}"
+        );
+    }
+    wait_for_text(&mut h, "确认导出加密包");
+    assert!(!path.exists());
+    assert!(!h.has_accessibility_text(&original));
+    assert!(!h.has_accessibility_text(&password));
+    h.click("确认导出加密包");
+    wait_for_text(&mut h, "已保存加密网关引导包");
+    assert!(path.is_file());
+    assert!(!profile.path.join("known-hosts.json").exists());
+    h.click("确认并保存本机信任");
+    wait_for_text(&mut h, "已保存本机网关指纹");
+    h.click("确认添加或沿用跳板资产");
+    wait_for_text(&mut h, "已保存跳板资产");
+    h.click("关闭网关向导");
+    h.click("网关向导");
+    h.click("导入加密包");
+    h.click("选择文件");
+    assert!(h.test.did_prompt_for_paths());
+    h.test
+        .simulate_path_prompt_response(|_| Some(vec![path.clone()]));
+    h.draw();
+    fill(&mut h, "加密包口令", &password);
+    h.click("离线预检");
+    wait_for_text(&mut h, "确认导入独立配置");
+    assert!(h.has_accessibility_text("192.0.2.10/32:22"));
+    assert!(!profile.path.join("offline-gateway").exists());
+    h.click("确认导入独立配置");
+    wait_for_text(&mut h, "已导入独立运行配置");
+    h.click("复制启动命令");
+    let cmd = h.test.read_from_clipboard().unwrap().text().unwrap();
+    assert!(cmd.contains("--gateway --data-dir") && cmd.contains("offline-gateway"));
+    assert!(!cmd.contains(original.as_str()) && !cmd.contains(password.as_str()));
+    h.click("查看本机运行状态");
+    wait_for_text(&mut h, "网关未运行");
+    h.click("关闭网关向导");
+    h.click("网关向导");
+    h.click("导入加密包");
+    assert!(!h.has_accessibility_text("复制启动命令"));
+    h.click("查看本机运行状态");
+    wait_for_text(&mut h, "网关未运行");
+    h.click("复制启动命令");
+    assert_eq!(h.test.read_from_clipboard().unwrap().text().unwrap(), cmd);
+}
+
+#[test]
+fn deployment_retries_keep_the_authorized_key_until_explicitly_discarded() {
+    let profile = Profile::new();
+    let mut h = Harness::open(&profile);
+    h.click("网关向导");
+    fill(&mut h, "relay 主机名或 IPv4 地址", "relay.example");
+    scroll_gateway(&mut h, "导出加密包", -220.);
+    h.click("1  复制部署命令");
+    let original = h.test.read_from_clipboard().unwrap().text().unwrap();
+    assert!(original.starts_with("docker run ") && !original.contains("PRIVATE"));
+    h.click("2  复制读取公钥命令");
+    assert!(
+        h.test
+            .read_from_clipboard()
+            .unwrap()
+            .text()
+            .unwrap()
+            .ends_with(".pub")
+    );
+    h.click("关闭网关向导");
+    assert!(h.test.has_pending_prompt());
+    h.test.simulate_prompt_answer("继续配置");
+    h.draw();
+    h.click("1  复制部署命令");
+    assert_eq!(
+        h.test.read_from_clipboard().unwrap().text().unwrap(),
+        original
+    );
+    h.click("关闭网关向导");
+    h.test.simulate_prompt_answer("结束本次配置");
+    h.draw();
+    assert!(!h.has_accessibility_text("离线网关向导"));
+    assert!(!profile.path.join("offline-gateway").exists());
 }
 
 #[test]

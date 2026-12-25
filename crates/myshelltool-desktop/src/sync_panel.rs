@@ -704,29 +704,28 @@ impl SyncPanel {
                     );
                     return;
                 };
-                window.open_dialog(cx, move |dialog, _, _| {
+                window.open_dialog(cx, move |dialog, _, cx| {
                     use crate::theme::pointer_button;
                     use gpui_kit::component::Sizable;
                     let value: SharedString = password.as_str().to_owned().into();
                     let copy = value.clone();
-                    dialog.title("当前备份的恢复密码").width(px(470.)).child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap(px(8.))
-                            .child("已验证该密码可以打开当前云端备份。请妥善保管。")
-                            .child(div().font_family(crate::theme::MONO_FONT).child(value))
-                            .child(
-                                pointer_button("sync-copy-recovery")
-                                    .small()
-                                    .label("复制密码")
-                                    .on_click(move |_, _, cx| {
-                                        cx.write_to_clipboard(ClipboardItem::new_string(
-                                            copy.to_string(),
-                                        ))
-                                    }),
-                            ),
-                    )
+                    workbench_dialog(dialog, px(470.), WorkspaceTheme::read(cx))
+                        .title("当前备份的恢复密码")
+                        .child(
+                            dialog_body(WorkspaceTheme::read(cx))
+                                .child("已验证该密码可以打开当前云端备份。请妥善保管。")
+                                .child(div().font_family(crate::theme::MONO_FONT).child(value))
+                                .child(
+                                    pointer_button("sync-copy-recovery")
+                                        .small()
+                                        .label("复制密码")
+                                        .on_click(move |_, _, cx| {
+                                            cx.write_to_clipboard(ClipboardItem::new_string(
+                                                copy.to_string(),
+                                            ))
+                                        }),
+                                ),
+                        )
                 });
             },
             window,

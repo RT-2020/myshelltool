@@ -2,6 +2,8 @@
 
 myshelltool 内嵌 MCP（Model Context Protocol）server，可被 Claude Code、Cursor、Cline 等支持 MCP 的工具调用，让 AI 执行 SSH 运维操作。
 
+> Windows 原生版 1.0.7 请参阅[原生 MCP 接入说明](../crates/myshelltool-desktop/使用说明.md#mcp)。下文的端口、配置和审批等级适用于 Tauri 版。
+
 > **MCP server 随 GUI 进程启停**——内嵌 GUI + Streamable HTTP transport，无独立 exe、无需单独构建。入口已加 **token 鉴权**：URL 内嵌 256-bit 随机 token，无 token 一律 401。高危命令按**拦截等级**（Minimal/Strict，GUI 面板可切换）审批：确认框优先经 elicitation 在客户端界面内弹出（三段式），客户端不支持时降级为 myshelltool GUI 弹窗，均不可用才 fail-secure 拒绝。
 
 ---
@@ -143,7 +145,9 @@ Claude Desktop 目前不直接支持 `streamable-http`（仅 stdio + 旧 SSE）�
 
 ## 四、可用能力一览
 
-myshelltool 当前暴露 **26 个 Tools**、**4 个 Resources**、**3 个 Prompts**；工具清单与 GUI「MCP」面板的能力清单同源（`src-tauri/src/mcp/registry.rs` 是单一事实源）。
+原生版提供 23 个工具。Agent 通过 `list_assets` 获取资产 ID，调用 `ssh_exec` 时传入 `asset_id`、`command` 和 `intent`，可选 `sudo`。后台访问默认关闭，需要先保存登录方式、信任主机指纹，再在「MCP → 编辑附加授权范围」逐台授权。原生版暂不提供 `exec_many` 和 `ssh_exec_async`。
+
+Tauri 版提供 **26 个 Tools**、**4 个 Resources**、**3 个 Prompts**；工具清单与 GUI「MCP」面板的能力清单同源（`src-tauri/src/mcp/registry.rs` 是单一事实源）。
 
 ### Tools（26 个 = 16 只读 + 6 写/控制 + 4 执行/删除）
 

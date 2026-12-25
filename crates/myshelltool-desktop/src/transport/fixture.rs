@@ -112,7 +112,7 @@ impl Fixture {
         self.authentication_paused.send_replace(paused);
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     pub fn shell_requests_for_test(&self) -> usize {
         self.observations
             .shell_requests
@@ -820,10 +820,16 @@ impl server::Handler for EchoShell {
         _command: &[u8],
         session: &mut Session,
     ) -> Result<(), Error> {
-        if self.file_channels.remove(&channel).is_none() {
+        // A diagnostic-only connection can use its first session for exec.
+        // Keep refusing exec on a channel already allocated to a PTY or shell.
+        let fresh_first =
+            self.channel == Some(channel) && self.size.is_none() && !self.shell_started;
+        if !fresh_first && self.file_channels.remove(&channel).is_none() {
             return session.channel_failure(channel);
         }
-        self.exec_channels.insert(channel);
+        if !self.exec_channels.insert(channel) {
+            return session.channel_failure(channel);
+        }
         session.channel_success(channel)?;
         #[cfg(any(
             test,
@@ -833,6 +839,25 @@ impl server::Handler for EchoShell {
         {
             if self.sudo_fixture_request(channel, _command, session)? {
                 return Ok(());
+            }
+            if matches!(
+                _command,
+                b"/usr/bin/sudo -k -n -- whoami" | b"/usr/bin/sudo -n -- whoami" | b"whoami"
+            ) {
+                let user: &[u8] = match _command {
+                    b"whoami" => b"sample-account",
+                    b"/usr/bin/sudo -k -n -- whoami" => b"passwordless-account",
+                    _ => b"server-authorized-account",
+                };
+                session.data(channel, CryptoVec::from_slice(user))?;
+                session.exit_status_request(channel, 0)?;
+                return session.close(channel);
+            }
+            if _command == b"printf synthetic-command-output; exit 7" {
+                session.data(channel, CryptoVec::from_slice(b"synthetic-command-output"))?;
+                session.extended_data(channel, 1, CryptoVec::from_slice(b"synthetic-command-warning"))?;
+                session.exit_status_request(channel, 7)?;
+                return session.close(channel);
             }
             if super::service_control_command("sample.service", super::ServiceAction::Restart)
                 .is_ok_and(|command| command.as_bytes() == _command)
@@ -972,7 +997,7 @@ impl server::Handler for EchoShell {
             return session.channel_failure(channel);
         }
         self.shell_started = true;
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-support"))]
         self.observations
             .shell_requests
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -1064,7 +1089,7 @@ pub(super) struct Observations {
     sudo_input_attempts: std::sync::atomic::AtomicUsize,
     last_resize: std::sync::Mutex<Option<(u16, u16)>>,
     pub(super) authentication_attempts: std::sync::atomic::AtomicUsize,
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     shell_requests: std::sync::atomic::AtomicUsize,
     #[cfg(test)]
     public_key_attempts: std::sync::atomic::AtomicUsize,

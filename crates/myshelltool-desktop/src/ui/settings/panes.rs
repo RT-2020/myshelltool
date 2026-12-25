@@ -547,18 +547,14 @@ fn toggle(
 }
 
 fn settings_field(label: &'static str, value: &Entity<InputState>, theme: WorkspaceTheme) -> Div {
-    div()
-        .flex()
-        .flex_col()
-        .flex_1()
-        .gap_1()
-        .min_w_0()
-        .text_size(px(TEXT_SMALL))
-        .child(label)
-        .child(field(
+    myshelltool_desktop::dialog_style::labeled_field(
+        label,
+        field(
             Input::new(value).aria_label(label),
             theme,
             theme.control,
             theme.border,
-        ))
+        ),
+    )
+    .flex_1()
 }

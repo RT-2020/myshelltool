@@ -329,19 +329,32 @@ fn terminal_split_reaches_the_real_loopback_pty_and_restores_after_file_pane_reo
     );
     assert!(h.read(dimensions).1 > 0);
 
+    let before = h.read(dimensions);
     h.click("打开隧道面板");
-    assert!(!h.has_accessibility_text(TERMINAL));
-    assert!(h.update(|view, window, _| view.pane_geometry(window).tunnels) > 0.);
-    let tunnel_mode = h.button_center("本机转发");
-    VisualTestContext::from_window(h.window, &h.test).simulate_event(gpui::ScrollEvent {
-        position: tunnel_mode,
-        delta: gpui::ScrollDelta::Pixels(point(px(0.), px(-200.))),
-        ..Default::default()
-    });
-    let start_tunnel = h.button_center("启动转发");
-    assert!(start_tunnel.y > tunnel_mode.y && start_tunnel.y < px(572.));
-    assert!(h.read(dimensions).1 > 0);
-    h.click("打开文件面板");
+    assert!(h.update(|_, window, cx| window.has_active_dialog(cx)));
+    assert!(h.has_accessibility_text("SSH 隧道"));
+    assert!(h.read(|view, cx| {
+        let tab = &view.sessions[0];
+        tab.files_open && tab.files.read(cx).loaded_remote_directory() == Some("/demo")
+    }));
+    assert_eq!(
+        h.update(|view, window, _| view.pane_geometry(window).files),
+        120.
+    );
+    assert_eq!(h.read(dimensions), before);
+    h.click("动态 SOCKS5");
+    assert!(h.button_center("启动转发").y < px(572.));
+    h.keys("escape");
+    assert!(!h.update(|_, window, cx| window.has_active_dialog(cx)));
     assert!(h.has_accessibility_text(TERMINAL));
     assert!(!h.has_accessibility_text("本机转发"));
+    assert_eq!(h.read(dimensions), before);
+    h.click("收起文件面板");
+    h.click("打开隧道面板");
+    assert!(h.has_accessibility_text("仅支持 TCP CONNECT"));
+    assert!(!h.read(|view, _| view.sessions[0].files_open));
+    h.update(|view, _, cx| view.disconnect(id, cx));
+    h.draw();
+    assert!(!h.update(|_, window, cx| window.has_active_dialog(cx)));
+    assert!(!h.has_accessibility_text("动态 SOCKS5"));
 }

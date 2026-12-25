@@ -48,6 +48,9 @@ impl Setup {
         mount: &str,
         targets: &str,
     ) -> Result<Self, String> {
+        if host.trim().is_empty() {
+            return Err("请填写 relay 主机名或 IPv4 地址，不含协议和端口。".into());
+        }
         if targets.len() > 4096 {
             return Err("允许目标内容过长。".into());
         }
@@ -196,6 +199,12 @@ pub(super) struct JumpDraft {
     targets: Vec<String>,
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum AssetResult {
+    Created,
+    Reused,
+}
+
 impl JumpDraft {
     fn new(
         runtime: &GatewayRuntimeConfig,
@@ -224,7 +233,51 @@ impl JumpDraft {
             .forget_host(&endpoint(&self.host, self.port)?, &self.key.fingerprint)
     }
 
-    pub(super) fn save_asset(&self, root: &Path) -> Result<(), String> {
+    fn matches_existing(
+        &self,
+        asset: &ConnectionAsset,
+        identities: &IdentityStore,
+    ) -> Result<bool, String> {
+        let Some(id) = &asset.private_key_credential_id else {
+            return Ok(false);
+        };
+        if asset.username != "gateway"
+            || asset.auth_method != AuthMethod::PrivateKey
+            || asset.jump_host.is_some()
+            || asset.credential_id.is_some()
+            || asset.passphrase_credential_id.is_some()
+            || asset.private_key_path.is_some()
+            || !asset.tags.iter().any(|tag| tag == GATEWAY_TAG)
+        {
+            return Ok(false);
+        }
+        let mut scope: Vec<_> = asset
+            .tags
+            .iter()
+            .filter_map(|tag| tag.strip_prefix(SCOPE_PREFIX))
+            .collect();
+        let mut expected: Vec<_> = self.targets.iter().map(String::as_str).collect();
+        scope.sort_unstable();
+        expected.sort_unstable();
+        if scope != expected {
+            return Ok(false);
+        }
+        let Some(existing) = identities.read_protected(id)? else {
+            return Ok(false);
+        };
+        let decode = |pem: &str| {
+            keys::decode_private_key(pem, None)
+                .map_err(|_| "无法核对跳板资产的托管密钥，原资产未修改。".to_owned())
+        };
+        Ok(decode(&existing)?.public_key().key_data()
+            == decode(&self.private_key)?.public_key().key_data())
+    }
+
+    pub(super) fn save_asset(
+        &self,
+        root: &Path,
+        reuse_matching: bool,
+    ) -> Result<AssetResult, String> {
         let identities = IdentityStore::new(root.to_path_buf())?;
         let destination = endpoint(&self.host, self.port)?;
         require_pin(&identities, &destination, &self.key)?;
@@ -234,6 +287,7 @@ impl JumpDraft {
         let entries =
             load_connection_asset_store(&path).map_err(|_| "无法读取原生资产，现有资产已保留。")?;
         let mut ids = HashSet::new();
+        let mut existing = None;
         for asset in &entries.assets {
             if !ids.insert(asset.id.to_ascii_lowercase())
                 || [
@@ -249,9 +303,18 @@ impl JumpDraft {
             {
                 return Err("原生资产标识或凭据引用有歧义，现有资产已保留。".into());
             }
-            if endpoint(&asset.host, asset.port)? == destination {
-                return Err("已经存在同端点资产。请先在资产管理中核对，向导不会覆盖。".into());
+            if endpoint(&asset.host, asset.port)? == destination
+                && existing.replace(asset).is_some()
+            {
+                return Err("同一地址与端口有多份资产，请先核对，原资产未修改。".into());
             }
+        }
+        if let Some(asset) = existing {
+            if reuse_matching && self.matches_existing(asset, &identities)? {
+                require_pin(&identities, &destination, &self.key)?;
+                return Ok(AssetResult::Reused);
+            }
+            return Err("已有同地址与端口的资产，无法直接沿用。请核对账号、密钥和允许的目标，向导不会覆盖。".into());
         }
         require_pin(&identities, &destination, &self.key)?;
         let id = format!("gateway-{:032x}", rand::random::<u128>());
@@ -296,7 +359,7 @@ impl JumpDraft {
                 },
             },
         )
-        .map(|_| ())
+        .map(|_| AssetResult::Created)
         .map_err(|_| "无法安全保存网关资产或托管私钥，现有资产已保留。".into())
     }
 }
@@ -330,11 +393,58 @@ pub fn verify_jump_target(asset: &ConnectionAsset, host: &str, port: u16) -> Res
     Ok(())
 }
 
+/// The key authorized on the relay must survive form corrections and retries.
+/// Only its public half may be passed to Docker.
+pub(super) struct Deployment {
+    host: String,
+    port: u16,
+    private: Zeroizing<String>,
+    public: String,
+}
+
+impl Deployment {
+    pub(super) fn matches(&self, host: &str, port: &str) -> bool {
+        self.host.eq_ignore_ascii_case(host.trim()) && port.trim().parse() == Ok(self.port)
+    }
+
+    pub(super) fn new(host: &str, port: &str, mount: &str) -> Result<Self, String> {
+        let host = host.trim();
+        let port = port
+            .trim()
+            .parse()
+            .map_err(|_| "请填写有效的 relay SSH 端口。")?;
+        validate_relay(
+            host,
+            port,
+            mount.trim().parse().map_err(|_| "请填写有效的挂载端口。")?,
+        )?;
+        let (private, public) = generated()?;
+        Ok(Self {
+            host: host.to_owned(),
+            port,
+            private,
+            public,
+        })
+    }
+
+    pub(super) fn command(&self) -> String {
+        // Linux Docker, the image and host-key volume follow docker/relay/entrypoint.sh.
+        // No form text is interpolated. A name conflict must leave the old relay intact.
+        format!(
+            "docker run -d --name myshelltool-relay --network host --restart=always -v /data/myshelltool-relay:/etc/ssh/hostkeys -e PORT={} -e AUTHORIZED_KEYS='{}' ghcr.io/rt-2020/myshelltool-relay:0.21.5",
+            self.port, self.public
+        )
+    }
+}
+
+pub(super) const READ_RELAY_KEY: &str =
+    "docker exec myshelltool-relay cat /etc/ssh/hostkeys/ssh_host_ed25519_key.pub";
+
 pub(super) struct Export {
     pub(super) overview: Overview,
     pub(super) jump: JumpDraft,
     pub(super) output: PathBuf,
-    pub(super) public_output: PathBuf,
+    pub(super) public_output: Option<PathBuf>,
     mount_public: String,
     encrypted: String,
 }
@@ -345,16 +455,31 @@ impl Export {
         relay_line: &str,
         output: PathBuf,
         password: &str,
+        deployment: Option<&Deployment>,
     ) -> Result<Self, String> {
         let relay = public_key(relay_line)?;
         validate_new_file(&output)?;
-        let public_output = output.with_extension("mount.pub");
-        if public_output == output {
-            return Err("加密包和挂载公钥必须使用不同文件名。".into());
+        let public_output = deployment
+            .is_none()
+            .then(|| output.with_extension("mount.pub"));
+        if let Some(public_output) = &public_output {
+            if public_output == &output {
+                return Err("加密包和挂载公钥必须使用不同文件名。".into());
+            }
+            validate_new_file(public_output)?;
         }
-        validate_new_file(&public_output)?;
         let (host_key, host_public) = generated()?;
-        let (mount_key, mount_public) = generated()?;
+        let (mount_key, mount_public) = match deployment {
+            Some(d) if d.host.eq_ignore_ascii_case(&setup.0.host) && d.port == setup.0.vps_port => {
+                (d.private.clone(), d.public.clone())
+            }
+            Some(_) => {
+                return Err(
+                    "relay 地址或控制端口已变更。请重新复制部署命令并核对对应的主机公钥。".into(),
+                );
+            }
+            None => generated()?,
+        };
         let (client_key, client_public) = generated()?;
         let setup = setup.0;
         let bundle = ImportedBundle(GatewayBundle {
@@ -397,13 +522,61 @@ impl Export {
         })
     }
 
+    /// Package just the jump-host material of an existing password-based relay.
+    /// The operator's client key and the relay secret stay outside the bundle.
+    pub(super) fn from_secret(
+        setup: Setup,
+        relay_secret: Zeroizing<String>,
+        output: PathBuf,
+        password: &str,
+    ) -> Result<Self, String> {
+        if relay_secret.as_str() == password {
+            return Err("请为加密包单独设置口令，不能与 relay 口令相同。".into());
+        }
+        validate_new_file(&output)?;
+        let (secret, host_private, client_public) = Secret::derive(setup, relay_secret)?;
+        let runtime = secret.runtime;
+        let (mount_private, _) = keys::derive_ed25519(&secret.password, keys::LABEL_MOUNT)
+            .map_err(|_| "无法生成跳板机配置，请核对 relay 口令。")?;
+        let bundle = ImportedBundle(GatewayBundle {
+            version: config::BUNDLE_VERSION,
+            vps: VpsEndpoint {
+                host: runtime.vps_host,
+                port: runtime.vps_port,
+                username: runtime.vps_username,
+                private_key: mount_private,
+                passphrase: None,
+                host_key_pin: runtime.host_key_pin,
+            },
+            mount: runtime.mount,
+            gateway: GatewayServerConfig {
+                listen_port: runtime.listen_port,
+                authorized_key: client_public,
+                allowed_targets: runtime.allowed_targets,
+            },
+            host_key_private: host_private.to_string(),
+        });
+        let encrypted =
+            config::export_bundle(&bundle.0, password).map_err(|_| "无法加密跳板机配置。")?;
+        Ok(Self {
+            overview: secret.overview,
+            jump: secret.jump,
+            output,
+            public_output: None,
+            mount_public: String::new(),
+            encrypted,
+        })
+    }
+
     pub(super) fn write_bundle(&self) -> Result<(), String> {
         write_new_file(&self.output, self.encrypted.as_bytes())
     }
 
     pub(super) fn write_public_key(&self) -> Result<(), String> {
         write_new_file(
-            &self.public_output,
+            self.public_output
+                .as_deref()
+                .ok_or("本次部署无需另存挂载公钥。")?,
             format!("{}\n", self.mount_public).as_bytes(),
         )
     }
@@ -423,6 +596,16 @@ pub(super) struct Secret {
 
 impl Secret {
     pub(super) fn prepare(setup: Setup, password: Zeroizing<String>) -> Result<Self, String> {
+        Self::derive(setup, password).map(|(secret, _, _)| secret)
+    }
+
+    // Use the same identities for the preview and bundle without running Argon2
+    // twice for each role. Manual setup discards the extra material immediately.
+    fn derive(
+        setup: Setup,
+        password: Zeroizing<String>,
+    ) -> Result<(Self, Zeroizing<String>, String), String> {
+        validate_new_password(&password, "relay 口令")?;
         let setup = setup.0;
         let runtime = GatewayRuntimeConfig::from_secret(
             &setup.host,
@@ -432,20 +615,21 @@ impl Secret {
             setup.targets,
         )
         .map_err(|_| "无法派生网关配置。请核对口令与目标范围。")?;
-        let (client_key, _) = keys::derive_ed25519(&password, keys::LABEL_CLIENT)
+        let (client_key, client_public) = keys::derive_ed25519(&password, keys::LABEL_CLIENT)
             .map_err(|_| "无法派生网关客户端密钥。")?;
         let client_key = Zeroizing::new(client_key);
         let (host_private, host_public) =
             keys::derive_ed25519(&password, keys::LABEL_GATEWAY_HOSTKEY)
                 .map_err(|_| "无法派生网关主机密钥。")?;
-        drop(Zeroizing::new(host_private));
+        let host_private = Zeroizing::new(host_private);
         let key = identity(&public_key(&host_public)?);
-        Ok(Self {
+        let secret = Self {
             overview: Overview::from_runtime(&runtime, key.clone())?,
             jump: JumpDraft::new(&runtime, key, client_key)?,
             runtime,
             password,
-        })
+        };
+        Ok((secret, host_private, client_public))
     }
 
     pub(super) fn commit(&self, root: &Path) -> Result<(), String> {
@@ -455,6 +639,18 @@ impl Secret {
             &self.password,
         )
     }
+}
+
+pub(super) fn validate_new_password(password: &str, label: &str) -> Result<(), String> {
+    if !(16..=256).contains(&password.len())
+        || password.trim() != password
+        || password.chars().any(char::is_control)
+    {
+        return Err(format!(
+            "{label}应为 16 到 256 字节，首尾不能含空格，不能包含控制字符。"
+        ));
+    }
+    Ok(())
 }
 
 pub(super) struct Import {

@@ -144,12 +144,12 @@ impl Render for SyncPanel {
                             .child(account),
                     )
                     .child(
-                        row()
+                        row().items_end()
                             .child(
                                 div()
                                     .flex_1()
                                     .min_w(px(140.))
-                                    .child(Input::new(&self.pat).small().disabled(disabled)),
+                                    .child(crate::dialog_style::labeled_field("GitHub 访问令牌",Input::new(&self.pat).small().disabled(disabled).aria_label("GitHub 访问令牌"))),
                             )
                             .child(
                                 pointer_button("sync-login-pat")
@@ -283,12 +283,12 @@ impl Render for SyncPanel {
                         )
                     })
                     .child(
-                        row()
+                        row().items_end()
                             .child(
                                 div()
                                     .flex_1()
                                     .min_w(px(140.))
-                                    .child(Input::new(&self.gist).small().disabled(!enabled)),
+                                    .child(crate::dialog_style::labeled_field("备份 Gist ID",Input::new(&self.gist).small().disabled(!enabled).aria_label("备份 Gist ID"))),
                             )
                             .child(
                                 pointer_button("sync-discover")
@@ -466,13 +466,11 @@ impl Render for SyncPanel {
                         div()
                             .flex_1()
                             .min_w(px(150.))
-                            .child(Input::new(&self.master).small().disabled(!enabled)),
+                            .child(crate::dialog_style::labeled_field("当前备份密码",Input::new(&self.master).small().disabled(!enabled).aria_label("当前备份密码"))),
                     )
                     .child(
                         div().flex_1().min_w(px(150.)).child(
-                            Input::new(&self.new_master)
-                                .small()
-                                .disabled(!enabled || !configured),
+                            crate::dialog_style::labeled_field("新备份密码",Input::new(&self.new_master).aria_label("新备份密码").small().disabled(!enabled || !configured)),
                         ),
                     ),
             )

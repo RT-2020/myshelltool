@@ -35,12 +35,114 @@ fn setup() -> Setup {
 }
 
 #[test]
+fn docker_command_and_import_share_one_mount_key_across_retries() {
+    let fixture = Fixture::new();
+    let path = fixture.0.join("gateway.json");
+    let pass = password();
+    let deployment = Deployment::new("relay.example", "22222", "2222").unwrap();
+    let command = deployment.command();
+    assert!(command.contains("--network host") && command.contains("-e PORT=22222"));
+    assert!(command.ends_with("ghcr.io/rt-2020/myshelltool-relay:0.21.5"));
+    assert!(command.contains(&deployment.public));
+    assert!(!command.contains("PRIVATE") && !command.contains("GATEWAY_SECRET"));
+    assert!(Deployment::new("relay.example", "22222", "22222").is_err());
+    assert!(Deployment::new("relay.example", "invalid", "2222").is_err());
+    assert!(Export::prepare(setup(), "invalid", path.clone(), &pass, Some(&deployment)).is_err());
+    assert!(!path.exists());
+    let (_, relay) = generated().unwrap();
+    let other = Setup::parse("other.example", "22222", "2222", "192.0.2.10:22").unwrap();
+    assert!(Export::prepare(other, &relay, path.clone(), &pass, Some(&deployment)).is_err());
+    let export = Export::prepare(setup(), &relay, path.clone(), &pass, Some(&deployment)).unwrap();
+    assert!(export.public_output.is_none());
+    export.write_bundle().unwrap();
+    let import = Import::prepare(&path, &pass).unwrap();
+    let key = keys::decode_private_key(&import.bundle.0.vps.private_key, None).unwrap();
+    assert!(command.contains(&keys::public_key_line(key.public_key()).unwrap()));
+    assert_eq!(
+        import.overview.relay_key,
+        identity(&public_key(&relay).unwrap())
+    );
+}
+
+#[test]
+fn secret_relay_exports_only_jump_host_material_and_uses_a_separate_password() {
+    let fixture = Fixture::new();
+    let path = fixture.0.join("handoff.json");
+    let relay = password();
+    let pass = password();
+    assert!(Export::from_secret(setup(), relay.clone(), path.clone(), &relay).is_err());
+    assert!(
+        Export::from_secret(setup(), Zeroizing::new(String::new()), path.clone(), &pass).is_err()
+    );
+    assert!(!path.exists());
+    let mut export = Export::from_secret(setup(), relay.clone(), path.clone(), &pass).unwrap();
+    assert!(!path.exists());
+    assert!(export.public_output.is_none());
+    assert!(export.write_public_key().is_err());
+    export.write_bundle().unwrap();
+    assert!(Import::prepare(&path, &relay).is_err());
+    let import = Import::prepare(&path, &pass).unwrap();
+    let imported = &import.bundle.0;
+    let runtime = imported.to_runtime();
+    assert_eq!(runtime.mode, config::MODE_BUNDLE);
+    assert_eq!(runtime.allowed_targets, setup().0.targets);
+    assert_eq!(import.overview.relay_key, export.overview.relay_key);
+    assert_eq!(import.overview.gateway_key, export.overview.gateway_key);
+    let mount = keys::decode_private_key(&imported.vps.private_key, None).unwrap();
+    let (_, expected_mount) = keys::derive_ed25519(&relay, keys::LABEL_MOUNT).unwrap();
+    assert_eq!(
+        identity(mount.public_key()),
+        identity(&public_key(&expected_mount).unwrap())
+    );
+    let client = keys::decode_private_key(&export.jump.private_key, None).unwrap();
+    assert_eq!(
+        identity(client.public_key()),
+        identity(&public_key(&runtime.authorized_key).unwrap())
+    );
+    assert!(imported.vps.passphrase.is_none());
+    assert!(
+        imported.vps.private_key != *export.jump.private_key
+            && imported.host_key_private != *export.jump.private_key
+    );
+    import.commit(&fixture.0).unwrap();
+    assert!(
+        !fixture
+            .0
+            .join(PROFILE_DIRECTORY)
+            .join("credentials")
+            .join(format!("{}.cred", config::SECRET_GATEWAY_SECRET))
+            .exists()
+    );
+    assert!(!fixture.0.join("connection-assets.json").exists());
+
+    // A repeat handoff for the same relay can use the operator's original
+    // jump asset. Neither a new scope nor a different key can reuse it.
+    let operator = Fixture::new();
+    let original = Secret::prepare(setup(), relay).unwrap();
+    original.jump.remember(&operator.0).unwrap();
+    original.jump.save_asset(&operator.0, false).unwrap();
+    let assets = operator.0.join("connection-assets.json");
+    let before = fs::read(&assets).unwrap();
+    assert_eq!(
+        export.jump.save_asset(&operator.0, true).unwrap(),
+        AssetResult::Reused
+    );
+    export.jump.targets.push("192.0.2.40/32:22".to_owned());
+    assert!(export.jump.save_asset(&operator.0, true).is_err());
+    export.jump.targets.pop();
+    export.jump.private_key = generated().unwrap().0;
+    assert!(export.jump.save_asset(&operator.0, true).is_err());
+    assert_eq!(fs::read(assets).unwrap(), before);
+}
+
+#[test]
 fn generated_export_imports_the_reviewed_runtime_without_overwriting() {
     let fixture = Fixture::new();
     let password = password();
     let export_path = fixture.0.join("gateway.json");
     let (_, relay_key) = generated().unwrap();
-    let export = Export::prepare(setup(), &relay_key, export_path.clone(), &password).unwrap();
+    let export =
+        Export::prepare(setup(), &relay_key, export_path.clone(), &password, None).unwrap();
     assert!(!export_path.exists());
     assert_eq!(
         export.overview.relay_key,
@@ -52,7 +154,7 @@ fn generated_export_imports_the_reviewed_runtime_without_overwriting() {
     );
     export.write_bundle().unwrap();
     export.write_public_key().unwrap();
-    let pub_file = fs::read_to_string(&export.public_output).unwrap();
+    let pub_file = fs::read_to_string(export.public_output.as_ref().unwrap()).unwrap();
     assert!(public_key(&pub_file).is_ok());
     assert!(!pub_file.contains("PRIVATE"));
     assert!(export.write_public_key().is_err());
@@ -98,7 +200,14 @@ fn rejects_unknown_or_unrestricted_targets_before_review() {
     let fixture = Fixture::new();
     let password = password();
     let (_, public) = generated().unwrap();
-    let export = Export::prepare(setup(), &public, fixture.0.join("good.json"), &password).unwrap();
+    let export = Export::prepare(
+        setup(),
+        &public,
+        fixture.0.join("good.json"),
+        &password,
+        None,
+    )
+    .unwrap();
     let mut bundle = ImportedBundle::parse(&export.encrypted, &password).unwrap();
     bundle.0.gateway.allowed_targets.clear();
     let unsafe_bundle = config::export_bundle(&bundle.0, &password).unwrap();
@@ -116,26 +225,34 @@ fn confirmed_trust_and_managed_private_key_are_limited_to_one_profile() {
         &public,
         workspace.0.join("gateway.json"),
         &password(),
+        None,
     )
     .unwrap();
     let jump = &export.jump;
     let address = &export.overview.gateway;
     let store = IdentityStore::new(workspace.0.clone()).unwrap();
     let other_store = IdentityStore::new(other.0.clone()).unwrap();
-    assert!(jump.save_asset(&workspace.0).is_err());
+    assert!(jump.save_asset(&workspace.0, false).is_err());
     let (_, wrong_pub) = generated().unwrap();
     let wrong = identity(&public_key(&wrong_pub).unwrap());
     other_store.verify_host(address, &wrong, true).unwrap();
     assert!(jump.remember(&other.0).is_err());
     assert!(jump.forget(&other.0).is_err());
-    assert!(jump.save_asset(&other.0).is_err());
+    assert!(jump.save_asset(&other.0, true).is_err());
     assert_eq!(other_store.find_host(address).unwrap(), Some(wrong));
     jump.remember(&workspace.0).unwrap();
     jump.remember(&workspace.0).unwrap();
-    jump.save_asset(&workspace.0).unwrap();
+    assert_eq!(
+        jump.save_asset(&workspace.0, false).unwrap(),
+        AssetResult::Created
+    );
     let path = workspace.0.join("connection-assets.json");
     let first = fs::read(&path).unwrap();
-    assert!(jump.save_asset(&workspace.0).is_err());
+    assert!(jump.save_asset(&workspace.0, false).is_err());
+    assert_eq!(
+        jump.save_asset(&workspace.0, true).unwrap(),
+        AssetResult::Reused
+    );
     assert_eq!(fs::read(&path).unwrap(), first);
     let assets = load_connection_asset_store(&path).unwrap();
     let [asset] = assets.assets.as_slice() else {
@@ -173,6 +290,7 @@ fn damaged_native_asset_or_trust_file_blocks_writes_and_preserves_bytes() {
         &public,
         workspace.0.join("gateway.json"),
         &password(),
+        None,
     )
     .unwrap();
     let pin_path = workspace.0.join("known-hosts.json");
@@ -183,7 +301,7 @@ fn damaged_native_asset_or_trust_file_blocks_writes_and_preserves_bytes() {
     export.jump.remember(&workspace.0).unwrap();
     let assets_path = workspace.0.join("connection-assets.json");
     fs::write(&assets_path, b"{invalid synthetic assets").unwrap();
-    assert!(export.jump.save_asset(&workspace.0).is_err());
+    assert!(export.jump.save_asset(&workspace.0, true).is_err());
     assert_eq!(
         fs::read(&assets_path).unwrap(),
         b"{invalid synthetic assets"

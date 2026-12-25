@@ -538,10 +538,5 @@ fn import_field(
     input: &Entity<InputState>,
     id: &'static str,
 ) -> gpui_kit::Div {
-    div()
-        .flex()
-        .flex_col()
-        .gap_1()
-        .child(label)
-        .child(Input::new(input).aria_label(id))
+    myshelltool_desktop::dialog_style::labeled_field(label, Input::new(input).aria_label(id))
 }
