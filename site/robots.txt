@@ -1,0 +1,6 @@
+User-agent: *
+Allow: /
+
+# 单页静态站，没有需要屏蔽的路径。站点只有一个 index.html 与 assets/。
+# sitemap.xml 放在同目录，声明唯一的一个 URL。
+Sitemap: https://github.com/RT-2020/myshelltool/sitemap.xml

@@ -1,0 +1,495 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>myshelltool — Windows 桌面 SSH 运维客户端（内嵌 MCP Server）</title>
+<meta name="description" content="myshelltool 是 Windows 桌面 SSH 运维客户端：连接资产、终端、SFTP、隧道、资源监控同屏；内嵌 MCP Server，让 AI 工具复用同一套连接与安全护栏。MIT 开源。">
+<meta name="theme-color" content="#fbfaf8">
+<link rel="icon" href="assets/icon-128.png" type="image/png">
+
+<!-- 分享与结构化元信息。
+     canonical / og:url 目前指向 GitHub 仓库 —— 这是本站唯一一个「真实存在、可访问」的宿主
+     （HEAD 实测 200；rt-2020.github.io/myshelltool/ 实测 404，不用它占位）。
+     两处必须保持一致，改一处就要改另一处；上线到自有域名时同时改这里与 sitemap.xml。
+
+     og:image 是相对路径，社交平台抓图要求绝对 URL —— 这是本项目**唯一**依赖外部域名才能闭环的项，
+     因此不在本仓库里编造一个域名凑数。部署时必须替换成 `<域名>/assets/og-cover.png`，
+     并把 og:image / twitter:image 两处一起改。og-cover.png 是 1200×630（1.91:1）标准卡片位。 -->
+<link rel="canonical" href="https://github.com/RT-2020/myshelltool">
+<meta property="og:type" content="website">
+<meta property="og:site_name" content="myshelltool">
+<meta property="og:locale" content="zh_CN">
+<meta property="og:title" content="myshelltool — Windows 桌面 SSH 运维客户端（内嵌 MCP Server）">
+<meta property="og:description" content="连接资产、终端、SFTP、隧道、资源监控同屏；内嵌 MCP Server，让 Claude Code、Cursor、Cline 复用同一套连接与安全护栏。MIT 开源，Windows 10 / 11 x64，免费下载。">
+<meta property="og:image" content="assets/og-cover.png">
+<meta property="og:image:alt" content="myshelltool 主界面：左侧连接资产树，中间终端与远程文件列表，右侧资源监控曲线。">
+<meta property="og:image:width" content="1200">
+<meta property="og:image:height" content="630">
+<meta property="og:image:type" content="image/png">
+<meta property="og:url" content="https://github.com/RT-2020/myshelltool">
+<meta name="twitter:card" content="summary_large_image">
+<meta name="twitter:title" content="myshelltool — Windows 桌面 SSH 运维客户端（内嵌 MCP Server）">
+<meta name="twitter:description" content="连接资产、终端、SFTP、隧道、资源监控同屏；内嵌 MCP Server，让 Claude Code、Cursor、Cline 复用同一套连接与安全护栏。MIT 开源，Windows 10 / 11 x64，免费下载。">
+<meta name="twitter:image" content="assets/og-cover.png">
+<meta name="twitter:image:alt" content="myshelltool 主界面截图与产品定位文案">
+<script type="application/ld+json">
+{
+  "@context": "https://schema.org",
+  "@type": "SoftwareApplication",
+  "name": "myshelltool",
+  "version": "0.21.4",
+  "applicationCategory": "DeveloperApplication",
+  "operatingSystem": "Windows 10, Windows 11",
+  "description": "Windows 桌面 SSH 运维客户端：连接资产、终端、SFTP、隧道、资源监控同屏；内嵌 MCP Server，让 Claude Code、Cursor、Cline 这类 AI 工具复用同一套连接与安全护栏。MIT 开源。",
+  "license": "https://github.com/RT-2020/myshelltool/blob/master/LICENSE",
+  "downloadUrl": "https://github.com/RT-2020/myshelltool/releases/download/v0.21.4/myshelltool_0.21.4_x64-setup.exe",
+  "offers": {
+    "@type": "Offer",
+    "price": "0",
+    "priceCurrency": "CNY",
+    "url": "https://github.com/RT-2020/myshelltool/releases/download/v0.21.4/myshelltool_0.21.4_x64-setup.exe"
+  }
+}
+</script>
+<link rel="stylesheet" href="styles.css">
+</head>
+<body>
+<a class="skip-link" href="#main">跳到主要内容</a>
+
+<header class="site-header">
+  <div class="shell header-inner">
+    <a class="brand" href="#top">
+      <img src="assets/icon-128.png" width="28" height="28" alt="" class="brand-mark">
+      <span class="brand-name">myshelltool</span>
+      <span class="brand-ver">v0.21.4</span>
+    </a>
+    <nav class="site-nav" aria-label="主导航">
+      <a href="#capability">能力</a>
+      <a href="#mcp">MCP</a>
+      <a href="#install">安装</a>
+      <a href="#security">安全</a>
+      <a href="#faq">问答</a>
+    </nav>
+    <a class="btn btn-primary btn-small" href="#install">下载</a>
+  </div>
+</header>
+
+<main id="main">
+
+  <!-- 1 · 首屏（主角）：产品实拍 -->
+  <section class="hero" id="top">
+    <div class="hero-grid" aria-hidden="true"></div>
+    <div class="shell hero-inner">
+      <div class="hero-copy">
+        <p class="eyebrow">Windows 10 / 11 · x64 · MIT</p>
+        <h1 class="hero-title">把多台服务器<br>收进<span class="accent-mark">一个窗口</span></h1>
+        <p class="hero-sub">
+          连接资产、终端、SFTP、隧道、资源监控在同一屏里联动；内嵌一个 MCP Server，
+          让 Claude Code、Cursor、Cline 这类 AI 工具复用你已经信任过的连接与安全护栏。
+        </p>
+        <div class="hero-actions">
+          <a class="btn btn-primary" href="https://github.com/RT-2020/myshelltool/releases/download/v0.21.4/myshelltool_0.21.4_x64-setup.exe">
+            下载 Windows 安装包
+            <span class="btn-meta">v0.21.4 · 8.6 MB</span>
+          </a>
+          <a class="btn-link" href="https://github.com/RT-2020/myshelltool">在 GitHub 查看源码</a>
+        </div>
+        <p class="hero-note">另有便携版 zip。系统要求 Windows 10 / 11 x64；需要 WebView2 运行时（Windows 11 自带）。</p>
+      </div>
+
+      <figure class="hero-shot">
+        <button type="button" class="shot-zoom" id="openShot" aria-label="查看原始尺寸截图">
+          <picture>
+            <source srcset="assets/workspace.webp" type="image/webp">
+            <img src="assets/workspace.png" width="1361" height="796"
+                 alt="myshelltool 主界面：左侧连接资产树，中间 Debian 终端与远程文件列表，右侧资源监控与会话摘要。"
+                 fetchpriority="high" decoding="async">
+          </picture>
+          <span class="shot-badge">原始尺寸</span>
+        </button>
+        <figcaption>一次真实连接：终端、<code>/home/debian</code> 文件列表与右侧资源曲线同时刷新。</figcaption>
+      </figure>
+    </div>
+  </section>
+
+  <!-- 2 · 证据条（附属）：可核对的硬指标 -->
+  <section class="stats" aria-label="项目规模">
+    <div class="shell stats-grid">
+      <div class="stat"><span class="stat-num">26</span><span class="stat-label">个 MCP 工具（16 只读 / 6 写控 / 4 执行）</span></div>
+      <div class="stat"><span class="stat-num">4</span><span class="stat-label">跳上限的 ProxyJump 链</span></div>
+      <div class="stat"><span class="stat-num">31</span><span class="stat-label">个 GitHub Release</span></div>
+      <div class="stat"><span class="stat-num">MIT</span><span class="stat-label">许可，源码可审计</span></div>
+    </div>
+  </section>
+
+  <!-- 3 · 能力规格（支撑）：形式 = 规格表。留白「密集」档——紧跟证据条，同属「产品是什么」的连续说明。 -->
+  <section class="section section--tight" id="capability">
+    <div class="shell">
+      <header class="section-head">
+        <p class="eyebrow">能力</p>
+        <h2>工具该有的功能，都在，而且写清了边界</h2>
+        <p class="section-sub">下面是当前版本实测的能力面。带「上限」的地方就是硬上限，不是营销措辞。</p>
+      </header>
+
+      <table class="spec-table">
+        <caption class="visually-hidden">myshelltool 能力规格</caption>
+        <tbody>
+          <tr><th scope="row">连接认证</th><td>密码、私钥（含 passphrase）、keyboard-interactive、SSH agent、双因子顺序认证链</td></tr>
+          <tr><th scope="row">跳板</th><td>ProxyJump 链式跳板，<strong>上限 4 跳</strong>，每跳独立超时；中间任一跳断则下游全断</td></tr>
+          <tr><th scope="row">终端</th><td>xterm.js 6，多标签会话、UTF-8 中文、自动 fit、深浅主题、带稳定窗口判定的自动重连</td></tr>
+          <tr><th scope="row">文件传输</th><td>SFTP 上传 / 下载<strong>均可取消</strong>，目录整传，同名冲突三选，并发 1–5 可配</td></tr>
+          <tr><th scope="row">内置编辑器</th><td>CodeMirror 6，语法高亮、查找替换、JSON 校验、Markdown 分屏预览；<strong>单文件 ≤ 2 MiB</strong>，编码白色名单严格转码</td></tr>
+          <tr><th scope="row">隧道</th><td>Local forwarding、Dynamic SOCKS5、remote 转发</td></tr>
+          <tr><th scope="row">资源监控</th><td>远端 <code>/proc</code> 采样 CPU / 内存 / 网络 / 磁盘；远端没有 <code>/proc</code> 时明确报错，<strong>不发假数据</strong></td></tr>
+          <tr><th scope="row">多窗口</th><td>资产可拖出为独立窗口，已连接终端标签可跨窗口迁移（scrollback 带颜色回放，vim / less 保持 alt 屏）</td></tr>
+          <tr><th scope="row">跨机同步</th><td>资产加密推到你自己账号的 secret Gist：Argon2id 派生密钥 + AES-256-GCM</td></tr>
+          <tr><th scope="row">网关模式</th><td>跳板机以 <code>--gateway</code> 常驻，经任意一台公网服务器（docker 一条命令即成挂载点）访问客户内网</td></tr>
+          <tr><th scope="row">交付形态</th><td>NSIS 安装包 / 便携 zip / 源码构建（Tauri 2 + Rust + Vue 3）</td></tr>
+        </tbody>
+      </table>
+    </div>
+  </section>
+
+  <!-- 4 · MCP（主角之二）：形式 = 左右对照。留白「关键转折」档——从这里开始讲的不是
+       「它有什么功能」，而是「它凭什么不一样」，是全页语义的分水岭，用双倍留白声明重要。 -->
+  <section class="section section--turn section-split" id="mcp">
+    <div class="beam" aria-hidden="true"><span class="beam__track"></span></div>
+    <div class="shell split-grid">
+      <div class="split-copy">
+        <p class="eyebrow">差异化</p>
+        <h2>同一个连接，人和 AI 都能用</h2>
+        <p class="split-sub">
+          MCP Server 内嵌在 GUI 进程里（不是另一个 exe），随应用启停，只监听 localhost。
+          AI 工具拿到的是你已经配好、已经信任过 host key 的那批资产。
+        </p>
+        <ol class="split-steps">
+          <li>在 GUI 的「MCP」面板复制完整 endpoint（URL 里内嵌 256-bit token）</li>
+          <li>粘进客户端配置，填一次就完事</li>
+          <li>拦截等级可在 Minimal / Strict 之间切换，改档即时生效</li>
+        </ol>
+        <p class="split-note">
+          没有 token 一律 401；token 泄露可在面板一键重置，旧配置立即失效。
+        </p>
+      </div>
+
+      <div class="split-code">
+        <div class="code-head">
+          <span class="code-title">mcpServers 配置</span>
+          <div class="code-actions">
+            <button type="button" class="copy-btn" id="copyMcp" data-copied="false">复制</button>
+            <span class="code-tag">streamable-http</span>
+          </div>
+        </div>
+<pre><code id="mcpCode">{
+  "mcpServers": {
+    "myshelltool": {
+      "url": "http://127.0.0.1:41235/mcp/&lt;token&gt;"
+    }
+  }
+}</code></pre>
+        <p class="code-note">端口 release 默认 41235（被占用则 +1），debug 默认 41500；实际以面板显示的完整 URL 为准。</p>
+        <ul class="code-facts">
+          <li>16 个只读工具：资产、会话、磁盘、服务、端口、进程、日志、文件搜索</li>
+          <li>6 个写 / 控制：服务控制、隧道创建、长任务取消、远程文件读写上传下载</li>
+          <li>4 个执行 / 删除：单机与多机 Shell、后台长任务、文件删除</li>
+        </ul>
+      </div>
+    </div>
+  </section>
+
+  <!-- 5 · 安装（支撑）：形式 = 步骤条 -->
+  <section class="section section-install" id="install">
+    <div class="shell">
+      <header class="section-head">
+        <p class="eyebrow">安装</p>
+        <h2>三步，几分钟</h2>
+      </header>
+
+      <ol class="steps">
+        <li class="step">
+          <span class="step-num">1</span>
+          <h3>下载安装包</h3>
+          <p><code>myshelltool_0.21.4_x64-setup.exe</code>，8.6 MB。不习惯安装就用便携版 zip，解压即用。</p>
+        </li>
+        <li class="step">
+          <span class="step-num">2</span>
+          <h3>双击安装，打开应用</h3>
+          <p>首次启动是空工作台。点「+ 新增连接」建资产，或在底部输入框直接敲 <code>ssh user@host:port</code>。</p>
+        </li>
+        <li class="step">
+          <span class="step-num">3</span>
+          <h3>确认 host key 后连上</h3>
+          <p>首次连接弹指纹确认框，核对 SHA256 后信任即记入 known_hosts。指纹变更会阻止连接并警告。</p>
+        </li>
+      </ol>
+
+      <div class="install-actions">
+        <a class="btn btn-primary" href="https://github.com/RT-2020/myshelltool/releases/download/v0.21.4/myshelltool_0.21.4_x64-setup.exe">
+          下载 v0.21.4 安装包
+          <span class="btn-meta">8.6 MB · x64</span>
+        </a>
+        <a class="btn btn-quiet" href="https://github.com/RT-2020/myshelltool/releases/download/v0.21.4/myshelltool-0.21.4-portable.zip">下载便携版 zip</a>
+        <a class="btn-link" href="https://github.com/RT-2020/myshelltool/releases">全部版本</a>
+      </div>
+    </div>
+  </section>
+
+  <!-- 6 · 安全（支撑）：形式 = 卡片网格清单。留白「关键转折」档——安全模型是独立主题，
+       与前面的「安装怎么做」没有承接关系，必须断开。 -->
+  <section class="section section--turn section-security" id="security">
+    <div class="shell">
+      <header class="section-head">
+        <p class="eyebrow">安全模型</p>
+        <h2>凭据不出本机，AI 也不能例外</h2>
+        <p class="section-sub">这些不是承诺，是代码里的硬约束；每一条都能在源码和测试里查到。</p>
+      </header>
+
+      <div class="sec-grid">
+        <div class="sec-card">
+          <h3>凭据隔离</h3>
+          <p>密码、私钥、passphrase 只走本地 SecretStore（Windows DPAPI），不进资产 JSON、不进日志、不进错误信息。</p>
+        </div>
+        <div class="sec-card">
+          <h3>Host key 强制验证</h3>
+          <p>首次连接必须人工确认指纹；指纹变更默认阻止连接并警告——这一条对 GUI、MCP、隧道三条路径同时生效。</p>
+        </div>
+        <div class="sec-card">
+          <h3>危险操作必确认</h3>
+          <p>删除与覆盖弹窗确认；资产、凭据、同步状态、MCP 配置与日志全部走临时文件 + rename 原子替换。</p>
+        </div>
+        <div class="sec-card">
+          <h3>MCP 三级审批</h3>
+          <p>elicitation（客户端内确认）→ GUI 弹窗（60 秒超时）→ 失败即拒绝。不会是「超时就放行」。</p>
+        </div>
+        <div class="sec-card">
+          <h3>命令逐段判定</h3>
+          <p>只读命令按 shell 词法分段后逐段过白名单，<code>df -h; cat /etc/shadow</code> 这类拼接不会因前缀相近漏过。</p>
+        </div>
+        <div class="sec-card">
+          <h3>执行审计</h3>
+          <p>真实触发远程执行的调用逐条记录时间、资产、脱敏命令、决策与输出摘要，GUI 内可查、可搜索、可清空。</p>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- 7 · FAQ（附属）：形式 = 折叠列表 -->
+  <section class="section" id="faq">
+    <div class="shell faq-shell">
+      <header class="section-head">
+        <p class="eyebrow">问答</p>
+        <h2>先回答最常被问到的六件事</h2>
+      </header>
+
+      <div class="faq-list">
+        <details class="faq-item" open>
+          <summary>支持 macOS 或 Linux 吗？</summary>
+          <p>前端与 Rust 后端本身跨平台，但界面、交互与构建流程按 Windows 校准，官方只发布 Windows x64 的 NSIS 安装包与便携 zip。其他平台可以自行从源码构建，未做验收。</p>
+        </details>
+        <details class="faq-item">
+          <summary>Claude Desktop 能直连吗？</summary>
+          <p>不能。Claude Desktop 目前不支持 <code>streamable-http</code>，需要经 <code>mcp-remote</code> 桥接。Claude Code、Cursor、Cline 原生可用。</p>
+        </details>
+        <details class="faq-item">
+          <summary>我的资产数据会上传到作者服务器吗？</summary>
+          <p>不会。同步直连 GitHub：密文推送到<strong>你自己账号</strong>下的 secret Gist。作者没有、也不需要任何服务器来中转你的数据。</p>
+        </details>
+        <details class="faq-item">
+          <summary>MCP 端口会暴露到公网吗？</summary>
+          <p>只监听 localhost（127.0.0.1），入口 URL 内嵌 256-bit 随机 token，不带 token 的请求一律 401。MCP 能碰到的资产范围可在面板里按分组、标签、排除项收窄。</p>
+        </details>
+        <details class="faq-item">
+          <summary>要收费吗？</summary>
+          <p>不要。MIT 许可，源码完整开源，没有付费档位、没有功能解锁。</p>
+        </details>
+        <details class="faq-item">
+          <summary>换机器以后资产还要重配吗？</summary>
+          <p>拓扑不用。开 Gist 同步后换机登录同一 GitHub 账号、输入原主密码即可一键拉回。凭据绑定 Windows 账户（DPAPI），换机需重新输入；开启「凭据同步」后也可随主密码一起恢复。</p>
+        </details>
+      </div>
+    </div>
+  </section>
+
+</main>
+
+<footer class="site-footer">
+  <div class="shell footer-inner">
+    <div class="footer-brand">
+      <img src="assets/icon-128.png" width="24" height="24" alt="" class="brand-mark">
+      <span>myshelltool <span class="footer-ver">v0.21.4</span></span>
+    </div>
+    <nav class="footer-nav" aria-label="页脚导航">
+      <a href="https://github.com/RT-2020/myshelltool">GitHub 仓库</a>
+      <a href="https://github.com/RT-2020/myshelltool/releases">版本历史</a>
+      <a href="https://github.com/RT-2020/myshelltool/blob/master/LICENSE">MIT 许可</a>
+      <a href="https://github.com/RT-2020/myshelltool/blob/master/docs/mcp-setup.md">MCP 接入文档</a>
+    </nav>
+    <p class="footer-copy">Windows 桌面 SSH 运维客户端。构建于 Tauri 2、Rust 与 Vue 3。</p>
+  </div>
+</footer>
+
+<div class="mobile-bar" id="mobileBar" hidden>
+  <a class="btn btn-primary" href="https://github.com/RT-2020/myshelltool/releases/download/v0.21.4/myshelltool_0.21.4_x64-setup.exe">
+    下载安装包
+  </a>
+  <span class="bar-meta">v0.21.4<br>8.6 MB · x64</span>
+</div>
+
+<script>
+  // 手机端固定主操作：首屏 CTA 滚出视口后滑入（观察 CTA 本身，不监听滚动距离）。
+  (function () {
+    var bar = document.getElementById('mobileBar');
+    var heroCta = document.querySelector('.hero-actions .btn-primary');
+    if (!bar || !heroCta || !('IntersectionObserver' in window)) return;
+    bar.hidden = false;
+    var io = new IntersectionObserver(function (entries) {
+      entries.forEach(function (entry) {
+        bar.setAttribute('data-show', entry.isIntersecting ? 'false' : 'true');
+      });
+    }, { rootMargin: '0px' });
+    io.observe(heroCta);
+  })();
+
+  // 滚动揭示：只对首屏以下的区块生效；reduced-motion 时不挂 reveal-ready，
+  // 直接呈现最终态（降级后信息不丢，只是没有入场动效）。
+  (function () {
+    var reduce = window.matchMedia('(prefers-reduced-motion: reduce)');
+    if (reduce.matches || !('IntersectionObserver' in window)) return;
+    var targets = document.querySelectorAll('#capability .section-head, #capability .spec-table, ' +
+      '#mcp .split-copy, #mcp .split-code, #install .section-head, #install .steps, ' +
+      '#security .section-head, #security .sec-grid, #faq .section-head, #faq .faq-list');
+    if (!targets.length) return;
+    document.documentElement.classList.add('reveal-ready');
+    var io = new IntersectionObserver(function (entries) {
+      entries.forEach(function (entry) {
+        if (!entry.isIntersecting) return;
+        entry.target.classList.add('is-in');
+        io.unobserve(entry.target);
+      });
+    }, { rootMargin: '0px 0px -8% 0px', threshold: 0.12 });
+    targets.forEach(function (el) {
+      el.classList.add('reveal');
+      io.observe(el);
+    });
+    // 可见性切回前台时不做补播：已经进场的元素保持 is-in，未进场的由 IO 继续处理
+  })();
+
+  // 复制 MCP 配置：点击后禁用防连点，落定前显示「复制中…」；成功 1.5s 回退；
+  // 非安全上下文（http 直开）点击时如实提示原因与出路，不静默；写入被拒也说失败
+  (function () {
+    var btn = document.getElementById('copyMcp');
+    var code = document.getElementById('mcpCode');
+    if (!btn || !code) return;
+
+    var resetTimer = 0;
+    function setState(copied) {
+      btn.disabled = false;
+      btn.setAttribute('data-copied', copied ? 'true' : 'false');
+      btn.textContent = copied ? '已复制' : '复制';
+    }
+
+    btn.addEventListener('click', function () {
+      if (btn.disabled) return;
+      if (!navigator.clipboard || !window.isSecureContext) {
+        // 非安全上下文（http 直接打开 / 非 localhost 主机名）剪贴板 API 不可用：
+        // 如实告知原因与出路，不静默 return，也不假装成功
+        btn.textContent = '当前页面非安全上下文，无法复制，请用 https 或 localhost 打开';
+        window.clearTimeout(resetTimer);
+        resetTimer = window.setTimeout(function () { setState(false); }, 3000);
+        return;
+      }
+      btn.disabled = true;   // 复制中禁用，防连点
+      btn.textContent = '复制中…';
+      navigator.clipboard.writeText(code.textContent).then(function () {
+        setState(true);
+        window.clearTimeout(resetTimer);
+        resetTimer = window.setTimeout(function () { setState(false); }, 1500);
+      }).catch(function () {
+        // 安全上下文里写入仍可能被拒（权限策略 / 焦点丢失），如实说失败，不假装成功
+        btn.textContent = '复制失败';
+        window.clearTimeout(resetTimer);
+        resetTimer = window.setTimeout(function () { setState(false); }, 1500);
+      });
+    });
+  })();
+
+  // 下载 CTA 的瞬时轻提示：下载由浏览器原生 UI 接管，页面侧补一条
+  // 「已开始下载」等价反馈，2.4s 后淡出；role=status 供读屏播报。
+  (function () {
+    var links = document.querySelectorAll('a[href$="-setup.exe"], a[href$="-portable.zip"]');
+    if (!links.length) return;
+    var toast = null;
+    var dismissTimer = 0;
+
+    function show(label) {
+      if (!toast) {
+        toast = document.createElement('p');
+        toast.className = 'dl-toast';
+        toast.setAttribute('role', 'status');
+        toast.setAttribute('aria-live', 'polite');
+        document.body.appendChild(toast);
+      }
+      toast.textContent = '已开始下载：' + label;
+      toast.setAttribute('data-show', 'true');
+      window.clearTimeout(dismissTimer);
+      dismissTimer = window.setTimeout(function () {
+        toast.setAttribute('data-show', 'false');
+      }, 2400);
+    }
+
+    Array.prototype.forEach.call(links, function (a) {
+      a.addEventListener('click', function () {
+        var href = a.getAttribute('href') || '';
+        show(href.split('/').pop() || '安装包');
+      });
+    });
+  })();
+</script>
+
+<dialog class="lightbox" id="shotDialog" aria-label="产品截图原始尺寸">
+  <form method="dialog" class="lightbox-bar">
+    <span class="lightbox-title">myshelltool 主界面 · 1361 × 796</span>
+    <button class="btn btn-small btn-quiet" value="close">关闭</button>
+  </form>
+  <img src="assets/workspace.png" width="1361" height="796"
+       alt="myshelltool 主界面原始尺寸截图：连接资产树、终端、远程文件列表与资源监控同屏。">
+</dialog>
+
+<script>
+  // 首屏截图放大：原生 dialog 自带焦点捕获与 Esc；退出走 160ms 收起后再关闭。
+  (function () {
+    var open = document.getElementById('openShot');
+    var dialog = document.getElementById('shotDialog');
+    if (!open || !dialog || typeof dialog.showModal !== 'function') return;
+
+    open.addEventListener('click', function () { dialog.showModal(); });
+
+    function closeWithExit() {
+      if (!dialog.open || dialog.hasAttribute('closing')) return;
+      dialog.setAttribute('closing', '');
+      window.setTimeout(function () {
+        dialog.removeAttribute('closing');
+        dialog.close();
+      }, 160);
+    }
+
+    dialog.addEventListener('click', function (event) {
+      // 点遮罩（dialog 自身而非其内容）关闭
+      if (event.target === dialog) closeWithExit();
+    });
+    // 原生 Esc 会直接 close，拦截为带退出的路径
+    dialog.addEventListener('cancel', function (event) {
+      event.preventDefault();
+      closeWithExit();
+    });
+    // 关闭按钮同一条退出路径（form method=dialog 的 value=close）
+    dialog.querySelector('button[value="close"]').addEventListener('click', function (event) {
+      event.preventDefault();
+      closeWithExit();
+    });
+  })();
+</script>
+
+</body>
+</html>

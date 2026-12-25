@@ -1,0 +1,24 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  myshelltool 官网 sitemap。
+
+  这是一个单页静态站，全站只有 `/`（index.html）一个可索引页面，
+  其余锚点（#capability / #mcp / #install / #security / #faq）都是同一文档内的片段，
+  不单独列进 sitemap —— 同一 URL 的片段不是独立资源，重复列出反而会分散权重。
+
+  <loc> 与 index.html 里的 link[rel=canonical] 必须指向同一个 URL；
+  上线到自有域名时三处（canonical / og:url / 这里的 loc）要一起改。
+  当前用 GitHub 仓库地址，因为这是本站唯一实测可访问（HEAD 200）的宿主；
+  rt-2020.github.io/myshelltool/ 实测 404，不用它占位。
+
+  changefreq / priority 对单页站没有实际作用（搜索引擎按内容更新判断），
+  保留是为了让抓取器有明确的单页意图，不用它们去做排序幻想。
+-->
+<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">
+  <url>
+    <loc>https://github.com/RT-2020/myshelltool</loc>
+    <lastmod>2026-11-03</lastmod>
+    <changefreq>weekly</changefreq>
+    <priority>1.0</priority>
+  </url>
+</urlset>
