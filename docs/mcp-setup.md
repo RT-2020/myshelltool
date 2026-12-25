@@ -145,7 +145,7 @@ Claude Desktop 目前不直接支持 `streamable-http`（仅 stdio + 旧 SSE）�
 
 ## 四、可用能力一览
 
-原生版提供 23 个工具。Agent 通过 `list_assets` 获取资产 ID，调用 `ssh_exec` 时传入 `asset_id`、`command` 和 `intent`，可选 `sudo`。后台访问默认关闭，需要先保存登录方式、信任主机指纹，再在「MCP → 编辑附加授权范围」逐台授权。原生版暂不提供 `exec_many` 和 `ssh_exec_async`。
+原生版的工具清单见 [MCP 契约对照](../crates/myshelltool-desktop/迁移进度.md#mcp-契约对照)。Agent 通过 `list_assets` 获取资产 ID，调用 `ssh_exec` 时传入 `asset_id`、`command` 和 `intent`，可选 `sudo`。后台访问默认关闭，需要先保存登录方式、信任主机指纹，再在「MCP → 编辑附加授权范围」逐台授权。原生版暂不提供 `exec_many` 和 `ssh_exec_async`。
 
 Tauri 版提供 **26 个 Tools**、**4 个 Resources**、**3 个 Prompts**；工具清单与 GUI「MCP」面板的能力清单同源（`src-tauri/src/mcp/registry.rs` 是单一事实源）。
 
