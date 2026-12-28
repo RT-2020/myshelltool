@@ -119,6 +119,7 @@ impl Render for Workbench {
             .child(self.statusbar(active, window, cx))
             .children(
                 host_key_prompt
+                    .or_else(|| self.render_jump_center(window, cx))
                     .or_else(|| self.render_asset_editor(window, cx))
                     .or_else(|| self.render_asset_import(window, cx))
                     .or_else(|| self.render_trusted_hosts(window, cx))

@@ -9,6 +9,8 @@ pub mod files;
 pub mod gateway_asset;
 #[cfg(feature = "gateway")]
 pub mod gateway_cli;
+#[cfg(all(feature = "gateway", windows))]
+pub mod gateway_discovery;
 #[cfg(all(feature = "desktop", feature = "gateway", windows))]
 pub mod gateway_panel;
 #[cfg(feature = "mcp")]

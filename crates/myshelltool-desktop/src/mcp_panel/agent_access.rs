@@ -6,6 +6,7 @@ use crate::transport::RemoteForwardConfig;
 
 pub struct AgentTarget {
     pub identity: String,
+    pub service_credential: crate::auth::ServiceCredential,
     pub scope_asset: McpScopeAsset,
     pub metadata: McpAssetMetadata,
     pub host: String,
@@ -55,17 +56,19 @@ impl McpPanel {
             {
                 continue;
             }
-            let Some(grant) = snapshot
+            let Some(sudo) = snapshot
                 .grants
                 .iter()
                 .find(|grant| grant.identity == target.identity)
+                .map(|grant| grant.sudo)
+                .or_else(|| (snapshot.all_assets == Some(true)).then_some(SudoPolicy::Disabled))
             else {
                 continue;
             };
             next.push(Binding {
                 id: format!("{:032x}", rand::random::<u128>()),
                 index,
-                sudo: grant.sudo,
+                sudo,
             });
         }
         if self.authorized.is_empty() && next.is_empty() {
@@ -172,6 +175,30 @@ impl McpPanel {
         cx: &mut Context<Self>,
     ) -> bool {
         use serde_json::json;
+        // Explicit access modes also constrain the legacy active-session route.
+        if self.policy.store.current().all_assets == Some(false)
+            && prompt
+                .asset_id
+                .as_deref()
+                .and_then(|id| self.agent_target(id))
+                .is_none()
+            && !(prompt.operation == Operation::ListAssets && !self.authorized.is_empty())
+            && !self
+                .scope
+                .as_ref()
+                .and_then(|s| s.source.scope_asset.as_ref())
+                .is_some_and(|source| {
+                    self.authorized
+                        .iter()
+                        .any(|b| self.targets[b.index].scope_asset.same_asset(source))
+                })
+        {
+            let _ = self.approvals.respond(
+                prompt.id,
+                Err("当前资产未获 MCP 授权。请在设置中检查白名单和排除规则。"),
+            );
+            return true;
+        }
         if let Some(shell) = &prompt.shell
             && shell.sudo
             && (self.sudo_policy(prompt).is_none_or(|policy| {
@@ -207,6 +234,33 @@ impl McpPanel {
         };
         if self.agent_target(id).is_none() {
             return false;
+        }
+        if let Some((target, SudoPolicy::Saved)) = self.agent_target(id)
+            && (prompt.operation == Operation::ServiceControl
+                || prompt.shell.as_ref().is_some_and(|shell| shell.sudo))
+        {
+            let unit = prompt
+                .shell
+                .as_ref()
+                .and_then(|shell| shell.service().map(|(_, u)| u))
+                .or_else(|| {
+                    prompt
+                        .service
+                        .as_deref()
+                        .filter(|_| prompt.operation == Operation::ServiceControl)
+                });
+            let credential = unit
+                .ok_or("本机代用仅支持指定服务的 systemctl 操作。")
+                .and_then(|unit| target.service_credential.password_for(unit));
+            match credential {
+                Ok(password) => {
+                    self.answer_diagnostic(prompt.clone(), true, Some(password), window, cx)
+                }
+                Err(message) => {
+                    let _ = self.approvals.respond(prompt.id, Err(message));
+                }
+            }
+            return true;
         }
         if prompt.operation == Operation::SelectAsset {
             let _ = self

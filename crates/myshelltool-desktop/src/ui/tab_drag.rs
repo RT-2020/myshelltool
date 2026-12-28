@@ -277,11 +277,12 @@ impl Workbench {
                     let store = view.asset_book.entries();
                     let exists = match &drag.source {
                         SidebarDragSource::Asset(id) => {
-                            asset_tree::unique_asset_index(store, id).is_some()
+                            asset_tree::unique_asset_index(store, id)
+                                .is_some_and(|index| !view.jump_only(&store.assets[index]))
                         }
                         SidebarDragSource::Group(path) => {
                             path != crate::assets::UNGROUPED
-                                && asset_tree::tree(store, "", false).find(path).is_some()
+                                && asset_tree::tree(store, "", false, view.asset_book.jump_settings().ok()).find(path).is_some()
                         }
                     };
                     if exists {
@@ -332,7 +333,7 @@ impl Workbench {
         } else {
             GroupPlacement::After
         };
-        let result = self.asset_book.change(|store| {
+        let result = self.asset_book.change_with_jump_settings(|store, settings| {
             if *store != pending.snapshot {
                 return Err("拖拽期间资产或分组已更新，请核对后重试。".into());
             }
@@ -341,7 +342,9 @@ impl Workbench {
                     asset_tree::reorder_groups(store, source, target, placement)
                 }
                 SidebarDragSource::Asset(id) => {
-                    if asset_tree::tree(store, "", false).find(target).is_none() {
+                    let hidden = asset_tree::unique_asset_index(store, id)
+                        .is_none_or(|index| crate::jump_settings::jump_only(&store.assets[index], Some(settings)));
+                    if hidden || asset_tree::tree(store, "", false, Some(settings)).find(target).is_none() {
                         return Err("目标分组已不存在，请核对后重试。".into());
                     }
                     asset_tree::move_asset_group(store, id, None, target)
@@ -358,11 +361,11 @@ impl Workbench {
         snapshot: &ConnectionAssetStore,
         cx: &mut Context<Self>,
     ) {
-        let result = self.asset_book.change(|store| {
+        let result = self.asset_book.change_with_jump_settings(|store, settings| {
             if store != snapshot {
                 return Err("菜单打开后资产或分组已更新，请核对后重试。".into());
             }
-            let tree = asset_tree::tree(store, "", false);
+            let tree = asset_tree::tree(store, "", false, Some(settings));
             let Some(parent) = tree.find(asset_tree::group_parent(source)) else {
                 return Ok(());
             };

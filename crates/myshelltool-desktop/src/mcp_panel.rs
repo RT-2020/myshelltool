@@ -820,14 +820,23 @@ impl McpPanel {
             if !approved {
                 return Err("用户拒绝本次远程操作。");
             }
-            if using_sudo && (!window.is_window_active() || !self.can_enter_sudo(&prompt)) {
+            let saved_service = prompt
+                .asset_id
+                .as_deref()
+                .and_then(|id| self.agent_target(id))
+                .is_some_and(|(_, policy)| policy == mcp::SudoPolicy::Saved);
+            if using_sudo
+                && !saved_service
+                && (!window.is_window_active() || !self.can_enter_sudo(&prompt))
+            {
                 return Err("当前请求不具备 sudo 审批条件。");
             }
             if let Some(shell) = &prompt.shell
                 && shell.sudo
             {
                 match policy {
-                    Some(mcp::SudoPolicy::Once) if using_sudo && shell.service().is_some() => {}
+                    Some(mcp::SudoPolicy::Once | mcp::SudoPolicy::Saved)
+                        if using_sudo && shell.service().is_some() => {}
                     Some(mcp::SudoPolicy::Passwordless | mcp::SudoPolicy::Server)
                         if !using_sudo => {}
                     _ => return Err("当前资产不允许此次 sudo 操作。"),
@@ -957,7 +966,10 @@ impl McpPanel {
                     if finishing_sudo {
                         panel.sudo_dispatch = None;
                     }
-                    let valid = panel.diagnostic_allowed(&scope_id,cx) && (!using_sudo || panel.can_enter_sudo(&prompt));
+                    let valid = panel.diagnostic_allowed(&scope_id,cx)
+                        && (!using_sudo || panel.can_enter_sudo(&prompt)
+                            || (policy == Some(mcp::SudoPolicy::Saved)
+                                && panel.agent_target(&scope_id).is_some_and(|(_, mode)| mode == mcp::SudoPolicy::Saved)));
                     if !valid {
                         if finishing_sudo {
                             panel.sudo_notice = Some(
@@ -1655,7 +1667,7 @@ impl Render for McpPanel {
                             ""
                         }
                     ))
-                    .child(div().text_color(theme.muted).child("授权范围仅限此会话。共享和执行命令均需逐次确认。已保存连接的服务操作可在审批时选择 sudo。文件传输默认关闭。"))
+                    .child(div().text_color(theme.muted).child("当前会话的文件传输默认关闭。后台资产的访问和 sudo 权限见下方设置。"))
                     .children(running.then(|| self.render_file_access(cx)))
                     .children(disk_view.map(|label| {
                         div()

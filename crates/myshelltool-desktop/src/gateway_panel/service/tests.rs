@@ -124,7 +124,7 @@ fn secret_relay_exports_only_jump_host_material_and_uses_a_separate_password() {
     let assets = operator.0.join("connection-assets.json");
     let before = fs::read(&assets).unwrap();
     assert_eq!(
-        export.jump.save_asset(&operator.0, true).unwrap(),
+        export.jump.save_asset(&operator.0, true).unwrap().0,
         AssetResult::Reused
     );
     export.jump.targets.push("192.0.2.40/32:22".to_owned());
@@ -243,14 +243,14 @@ fn confirmed_trust_and_managed_private_key_are_limited_to_one_profile() {
     jump.remember(&workspace.0).unwrap();
     jump.remember(&workspace.0).unwrap();
     assert_eq!(
-        jump.save_asset(&workspace.0, false).unwrap(),
+        jump.save_asset(&workspace.0, false).unwrap().0,
         AssetResult::Created
     );
     let path = workspace.0.join("connection-assets.json");
     let first = fs::read(&path).unwrap();
     assert!(jump.save_asset(&workspace.0, false).is_err());
     assert_eq!(
-        jump.save_asset(&workspace.0, true).unwrap(),
+        jump.save_asset(&workspace.0, true).unwrap().0,
         AssetResult::Reused
     );
     assert_eq!(fs::read(&path).unwrap(), first);
@@ -279,6 +279,49 @@ fn confirmed_trust_and_managed_private_key_are_limited_to_one_profile() {
     assert!(verify_jump_target(asset, "gateway.example", 22).is_err());
     assert!(jump.forget(&workspace.0).unwrap());
     assert!(store.find_host(address).unwrap().is_none());
+}
+
+#[test]
+fn lan_mount_address_does_not_change_the_exported_customer_relay() {
+    let workspace = Fixture::new();
+    let (_, relay_key) = generated().unwrap();
+    let mut export = Export::prepare(
+        setup(), &relay_key, workspace.0.join("gateway.json"), &password(), None,
+    ).unwrap();
+    export.jump.set_operator_host("192.0.2.45").unwrap();
+    assert_eq!(export.overview.relay, "relay.example:22222");
+    assert_eq!(export.jump.endpoint(), "192.0.2.45:2222");
+    export.jump.remember(&workspace.0).unwrap();
+    let store = IdentityStore::new(workspace.0.clone()).unwrap();
+    assert!(store.find_host("relay.example:2222").unwrap().is_none());
+    assert!(store.find_host("192.0.2.45:2222").unwrap().is_some());
+}
+
+#[test]
+fn an_old_gateway_scope_requires_both_identity_proofs_and_only_fills_a_missing_scope() {
+    let workspace = Fixture::new();
+    let (_, relay_key) = generated().unwrap();
+    let export = Export::prepare(
+        setup(), &relay_key, workspace.0.join("gateway.json"), &password(), None,
+    ).unwrap();
+    let jump = &export.jump;
+    jump.remember(&workspace.0).unwrap();
+    jump.save_asset(&workspace.0, false).unwrap();
+    let store = IdentityStore::new(workspace.0.clone()).unwrap();
+    let mut asset = load_connection_asset_store(workspace.0.join("connection-assets.json")).unwrap().assets.remove(0);
+    asset.tags.retain(|tag| tag == GATEWAY_TAG);
+    let original = asset.clone();
+    let client = keys::decode_private_key(&jump.private_key, None).unwrap().public_key().to_openssh().unwrap();
+    let fingerprint = &jump.key.fingerprint;
+    assert!(review_legacy_gateway_scope(&mut asset, &store, "wrong", &client, "192.0.2.10:22").is_err());
+    assert!(review_legacy_gateway_scope(&mut asset, &store, fingerprint, &relay_key, "192.0.2.10:22").is_err());
+    assert_eq!(asset, original);
+    review_legacy_gateway_scope(&mut asset, &store, fingerprint, &client, "192.0.2.10:22").unwrap();
+    assert!(verify_jump_target(&asset, "192.0.2.10", 22).is_ok());
+    assert!(verify_jump_target(&asset, "192.0.2.11", 22).is_err());
+    assert!(review_legacy_gateway_scope(&mut asset, &store, fingerprint, &client, "192.0.2.11:22").is_err());
+    asset.tags = original.tags.clone();
+    assert_eq!(asset, original);
 }
 
 #[test]

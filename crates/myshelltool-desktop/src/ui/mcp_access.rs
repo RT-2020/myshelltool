@@ -244,6 +244,8 @@ impl super::Workbench {
                             String,
                         >,
                     >);
+                let service_credential =
+                    myshelltool_desktop::auth::ServiceCredential::for_asset(identity, asset);
                 let profile = profile.to_path_buf();
                 let identity = identity.clone();
                 let asset_generation = self.desktop.mcp_asset_generation.clone();
@@ -272,6 +274,7 @@ impl super::Workbench {
                     }));
                 Some(AgentTarget {
                     identity: identity_hash,
+                    service_credential,
                     scope_asset,
                     metadata: McpAssetMetadata {
                         name: asset.name.clone(),

@@ -14,12 +14,13 @@ use zeroize::Zeroizing;
 
 use crate::{dialog_style::workbench_dialog, gateway_cli::profile::status, theme::WorkspaceTheme};
 
-pub use service::verify_jump_target;
+pub use service::{gateway_scope, review_legacy_gateway_scope, verify_jump_target};
+use crate::gateway_discovery::Candidate;
 
 use service::{Deployment, Export, Import, JumpDraft, Overview, PROFILE_DIRECTORY, Secret, Setup};
 
 pub enum GatewayPanelEvent {
-    AssetsChanged,
+    AssetSaved { id: String, select_for_editor: bool, source: Option<Candidate> },
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -51,6 +52,15 @@ impl Review {
             Self::Import(_) => None,
         }
     }
+
+    fn set_operator_host(&mut self, host: &str) -> Result<(), String> {
+        if host.is_empty() { return Ok(()); }
+        match self {
+            Self::Export(export) => export.jump.set_operator_host(host),
+            Self::Secret(secret) => secret.jump.set_operator_host(host),
+            Self::Import(_) => Ok(()),
+        }
+    }
 }
 
 #[derive(Default)]
@@ -77,6 +87,10 @@ pub struct GatewayPanel {
     mode: Mode,
     scroll: ScrollHandle,
     host: Entity<InputState>,
+    operator_host: Entity<InputState>,
+    separate_operator_host: bool,
+    source: Option<Candidate>,
+    select_for_editor: bool,
     relay_port: Entity<InputState>,
     mount_port: Entity<InputState>,
     targets: Entity<InputState>,
@@ -107,6 +121,7 @@ impl GatewayPanel {
         let mut input =
             |placeholder| cx.new(|cx| InputState::new(window, cx).placeholder(placeholder));
         let host = input("relay.example.org");
+        let operator_host = input("与跳板机地址相同可留空");
         let targets = input("192.0.2.10:22, 192.0.2.16/28:22");
         let relay_key = input("OpenSSH 公钥单行文本");
         let path = input("选择文件或粘贴本机绝对路径");
@@ -123,6 +138,10 @@ impl GatewayPanel {
             mode: Mode::Export,
             scroll: ScrollHandle::new(),
             host,
+            operator_host,
+            separate_operator_host: false,
+            source: None,
+            select_for_editor: false,
             relay_port,
             mount_port,
             targets,
@@ -142,10 +161,20 @@ impl GatewayPanel {
         }
     }
 
-    pub fn show(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn show(&mut self, select_for_editor: bool, source: Option<Candidate>, window: &mut Window, cx: &mut Context<Self>) {
         if self.dialog.is_some() {
             return;
         }
+        self.select_for_editor = select_for_editor;
+        self.separate_operator_host = source.is_some();
+        if let Some(candidate) = &source {
+            self.mode = Mode::Export;
+            self.host.update(cx, |input, cx| input.set_value("", window, cx));
+            self.operator_host.update(cx, |input, cx| input.set_value(candidate.address.to_string(), window, cx));
+            self.relay_port.update(cx, |input, cx| input.set_value(candidate.port.to_string(), window, cx));
+            self.mount_port.update(cx, |input, cx| input.set_value("", window, cx));
+        }
+        self.source = source;
         let panel = cx.entity();
         self.dialog = Some(window.open_dialog(cx, move |dialog, window, cx| {
             let panel = panel.clone();
@@ -379,6 +408,13 @@ impl GatewayPanel {
         }
         self.reset(window, cx);
         if close && let Some(dialog) = self.dialog.take() {
+            if self.source.take().is_some() {
+                self.host.update(cx, |input, cx| input.set_value("", window, cx));
+                self.relay_port.update(cx, |input, cx| input.set_value(service::DEFAULT_RELAY_PORT, window, cx));
+                self.mount_port.update(cx, |input, cx| input.set_value(service::DEFAULT_MOUNT_PORT, window, cx));
+            }
+            self.operator_host.update(cx, |input, cx| input.set_value("", window, cx));
+            self.select_for_editor = false;
             window.close_dialog_by_id(dialog, cx);
         }
     }
@@ -388,6 +424,11 @@ impl GatewayPanel {
             return;
         }
         let mode = self.mode;
+        let operator_host = if self.separate_operator_host {
+            self.operator_host.read(cx).value().trim().to_owned()
+        } else {
+            String::new()
+        };
         let path = PathBuf::from(self.path.read(cx).value().trim());
         let setup = if mode == Mode::Import {
             None
@@ -437,7 +478,8 @@ impl GatewayPanel {
         let deployment = self.deployment.clone();
         let relay_key = Zeroizing::new(self.relay_key.read(cx).value().to_string());
         self.perform(
-            move || match (mode, setup) {
+            move || {
+                let mut review = match (mode, setup) {
                 (Mode::Export, Some(setup)) if use_secret => {
                     Export::from_secret(setup, relay_secret, path, &password).map(Review::Export)
                 }
@@ -448,6 +490,9 @@ impl GatewayPanel {
                 (Mode::Secret, Some(setup)) => Secret::prepare(setup, password).map(Review::Secret),
                 (Mode::Import, _) => Import::prepare(&path, &password).map(Review::Import),
                 _ => Err("缺少网关预检参数。".into()),
+                }?;
+                review.set_operator_host(&operator_host)?;
+                Ok(review)
             },
             |panel, review, window, cx| {
                 panel.clear_secrets(window, cx);
@@ -470,18 +515,18 @@ impl GatewayPanel {
             move || match action {
                 Save::Main => match review.as_ref() {
                     Review::Export(export) => {
-                        export.write_bundle().map(|()| "已保存加密网关引导包。")
+                        export.write_bundle().map(|()| ("已保存加密网关引导包。", None))
                     }
                     Review::Secret(secret) => secret
                         .commit(&root)
-                        .map(|()| "已保存网关口令配置并完成离线校验。"),
+                        .map(|()| ("已保存网关口令配置并完成离线校验。", None)),
                     Review::Import(import) => import
                         .commit(&root)
-                        .map(|()| "已导入独立运行配置并完成离线校验。"),
+                        .map(|()| ("已导入独立运行配置并完成离线校验。", None)),
                 },
                 Save::PublicKey => match review.as_ref() {
                     Review::Export(export) => {
-                        export.write_public_key().map(|()| "已保存挂载公钥文件。")
+                        export.write_public_key().map(|()| ("已保存挂载公钥文件。", None))
                     }
                     _ => Err("当前没有待保存的挂载公钥。".into()),
                 },
@@ -489,32 +534,32 @@ impl GatewayPanel {
                     .jump()
                     .ok_or("当前没有待保存的网关身份。")?
                     .remember(&root)
-                    .map(|()| "已保存本机网关指纹。"),
+                    .map(|()| ("已保存本机网关指纹。", None)),
                 Save::Asset => review
                     .jump()
                     .ok_or("当前没有待保存的跳板资产。")?
                     .save_asset(&root, reuse_matching)
-                    .map(|result| match result {
+                    .map(|(result, id)| (match result {
                         service::AssetResult::Created => {
                             "已保存跳板资产。请在目标资产中明确指定该跳板。"
                         }
                         service::AssetResult::Reused => {
                             "已核对并沿用原跳板资产，未改动本机资产和凭据。"
                         }
-                    }),
+                    }, Some(id))),
                 Save::Forget => review
                     .jump()
                     .ok_or("当前没有可核对的网关身份。")?
                     .forget(&root)
                     .map(|removed| {
-                        if removed {
+                        (if removed {
                             "已撤销所审阅的网关信任。"
                         } else {
                             "未找到该网关信任记录。"
-                        }
+                        }, None)
                     }),
             },
-            move |panel, message, _, cx| {
+            move |panel, (message, asset_id), _, cx| {
                 match action {
                     Save::Main => {
                         panel.saved.main = true;
@@ -524,7 +569,13 @@ impl GatewayPanel {
                     Save::Trust => panel.saved.trust = true,
                     Save::Asset => {
                         panel.saved.asset = true;
-                        cx.emit(GatewayPanelEvent::AssetsChanged);
+                        if let Some(id) = asset_id {
+                            let source = panel.source.clone().filter(|candidate| {
+                                panel.separate_operator_host && panel.operator_host.read(cx).value().trim() == candidate.address.to_string()
+                                    && panel.relay_port.read(cx).value().trim() == candidate.port.to_string()
+                            });
+                            cx.emit(GatewayPanelEvent::AssetSaved { id, select_for_editor: panel.select_for_editor, source });
+                        }
                     }
                     Save::Forget => panel.saved.trust = false,
                 }

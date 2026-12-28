@@ -10,30 +10,16 @@ use myshelltool_desktop::theme::{MONO_FONT, WorkspaceTheme};
 
 use super::controls::*;
 use super::panes::{COMPACT_CHROME_WIDTH, MIN_WORKBENCH_WIDTH};
-use super::{AppearancePreference, Session, SessionState, Workbench};
+use super::{Session, SessionState, Workbench};
 
 impl Workbench {
     pub(super) fn titlebar(&self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = WorkspaceTheme::read(cx);
-        let (theme_icon, theme_label) = match self.appearance {
-            AppearancePreference::System => (IconName::Monitor, "主题跟随系统，点击切换浅色"),
-            AppearancePreference::Light => (IconName::Sun, "浅色主题，点击切换深色"),
-            AppearancePreference::Dark => (IconName::Moon, "深色主题，点击切换系统主题"),
-        };
         let summary_collapsed = self.is_summary_collapsed(window);
         let width = window.viewport_size().width;
         let compact = width < px(COMPACT_CHROME_WIDTH);
         let below_minimum = width < px(MIN_WORKBENCH_WIDTH);
-        let mut actions = vec![
-            icon_button("toggle-appearance", theme_icon, theme_label, cx)
-                .on_click(cx.listener(|view, _, window, cx| view.cycle_theme(window, cx)))
-                .into_any_element(),
-            icon_button("native-settings", IconName::Settings, "设置", cx)
-                .on_click(cx.listener(|view, _, window, cx| view.open_settings(window, cx)))
-                .into_any_element(),
-        ];
-        actions.extend(self.service_buttons(cx));
-        actions.extend([
+        let actions = [
             icon_button(
                 "toggle-session-summary",
                 IconName::PanelRight,
@@ -48,19 +34,14 @@ impl Workbench {
                 view.set_summary_collapsed(!summary_collapsed, window, cx);
             }))
             .into_any_element(),
-            icon_button("native-window-list", IconName::List, "原生窗口列表", cx)
-                .on_click(cx.listener(|view, _, window, cx| view.open_window_list(window, cx)))
+            #[cfg(feature = "mcp")]
+            icon_button("open-mcp", IconName::Cable, "MCP", cx)
+                .on_click(cx.listener(|view, _, window, cx| view.open_mcp(window, cx)))
                 .into_any_element(),
-        ]);
-        if self.allow_remote {
-            actions.push(
-                icon_button("trusted-hosts", IconName::ShieldCheck, "已知主机", cx)
-                    .on_click(
-                        cx.listener(|view, _, window, cx| view.open_trusted_hosts(window, cx)),
-                    )
-                    .into_any_element(),
-            );
-        }
+            icon_button("native-settings", IconName::Settings, "设置", cx)
+                .on_click(cx.listener(|view, _, window, cx| view.open_settings(window, cx)))
+                .into_any_element(),
+        ];
 
         let action_gap = px(if compact { 2. } else { 4. });
         let action_padding = px(8.);

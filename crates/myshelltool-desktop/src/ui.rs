@@ -12,12 +12,16 @@ mod file_drop;
 mod gateway;
 mod identity;
 mod jump;
+mod jump_batch;
+mod jump_center;
 #[cfg(feature = "mcp")]
 mod mcp_access;
 mod palette;
 mod panes;
 mod reconnect;
 mod recovery;
+#[cfg(all(feature = "gateway", windows))]
+mod relay_discovery;
 mod services;
 mod sessions;
 mod settings;
@@ -93,6 +97,10 @@ pub struct Workbench {
     assets_revision: u64,
     identity_store: Result<IdentityStore, String>,
     asset_editor: asset_editor::AssetEditor,
+    suspended_asset_editor: Option<asset_editor::AssetEditor>,
+    jump_center: jump_center::JumpCenter,
+    #[cfg(all(feature = "gateway", windows))]
+    relay_discovery: relay_discovery::Discovery,
     asset_import: asset_import::AssetImport,
     trusted_hosts: trusted_hosts::TrustedHostsView,
     editor: Entity<EditorWorkspace>,
@@ -343,6 +351,10 @@ impl Workbench {
             assets_revision,
             identity_store,
             asset_editor,
+            suspended_asset_editor: None,
+            jump_center: jump_center::JumpCenter::new(window, cx),
+            #[cfg(all(feature = "gateway", windows))]
+            relay_discovery: relay_discovery::Discovery::default(),
             asset_import,
             trusted_hosts,
             editor,
@@ -437,29 +449,6 @@ impl Workbench {
         view
     }
 
-    fn cycle_theme(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let appearance = match self.appearance {
-            AppearancePreference::System => AppearancePreference::Light,
-            AppearancePreference::Light => AppearancePreference::Dark,
-            AppearancePreference::Dark => AppearancePreference::System,
-        };
-        let mut preference = self.preferences.clone();
-        preference.theme = appearance;
-        match self
-            .asset_book
-            .data_directory()
-            .map_err(str::to_owned)
-            .and_then(|root| crate::preferences::save(root, &self.preferences, &preference))
-        {
-            Ok(()) => self.publish_preferences(preference, window, cx),
-            Err(_) => {
-                self.window_notice = Some("主题无法保存，请重新打开设置核对当前配置。");
-                self.refresh_window_preferences(window, cx);
-                cx.notify();
-            }
-        }
-    }
-
     fn publish_preferences(
         &mut self,
         preferences: Preferences,
@@ -535,6 +524,10 @@ impl Workbench {
                 .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
             self.refresh_mcp_asset_context(cx);
         }
+        self.publish_jump_view_changed(cx);
+    }
+
+    fn publish_jump_view_changed(&mut self, cx: &mut Context<Self>) {
         let update = cx.global_mut::<DesktopUpdates>();
         update.assets_revision = update.assets_revision.wrapping_add(1);
         self.assets_revision = update.assets_revision;
@@ -556,7 +549,11 @@ impl Workbench {
             .map(|asset| {
                 let target = Target::from_asset(asset);
                 SearchMatch {
-                    label: format!("{} · {}", asset.name, target.title()),
+                    label: if self.jump_only(asset) {
+                        format!("{} · {} · 跳板", asset.name, target.title())
+                    } else {
+                        format!("{} · {}", asset.name, target.title())
+                    },
                     target,
                     asset: Some(asset.id.clone()),
                 }
@@ -594,10 +591,18 @@ impl Workbench {
         cx: &mut Context<Self>,
     ) {
         if let Some(asset) = &result.asset {
+            if self.asset_book.entries().assets.iter().any(|item| item.id == *asset && self.jump_only(item)) {
+                self.open_jump_center(jump_center::Page::Role(asset.clone()), window, cx);
+                return;
+            }
             self.select_asset(asset, window, cx);
         } else {
             self.select_target(&result.target, window, cx);
         }
+    }
+
+    fn jump_only(&self, asset: &myshelltool_core::ConnectionAsset) -> bool {
+        crate::jump_settings::jump_only(asset, self.asset_book.jump_settings().ok())
     }
 
     fn select_asset(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {

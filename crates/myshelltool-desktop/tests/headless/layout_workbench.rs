@@ -11,6 +11,7 @@ fn title_search_stays_centered_when_focused_and_keeps_window_controls_in_view() 
     let mut h = Harness::open(&profile);
     h.update(|view, _, cx| {
         view.allow_remote = true;
+        view.summary_collapsed = Some(true);
         cx.notify();
     });
     let measure_titlebar = |h: &mut Harness| {
@@ -21,14 +22,10 @@ fn title_search_stays_centered_when_focused_and_keeps_window_controls_in_view() 
                     .harness_combobox_bounds("全局搜索")
                     .expect("painted global search");
                 let controls = [
-                    "主题跟随系统，点击切换浅色",
-                    "设置",
-                    #[cfg(feature = "sync")]
-                    "资产同步",
+                    "展开会话摘要",
                     #[cfg(feature = "mcp")]
                     "MCP",
-                    "原生窗口列表",
-                    "已知主机",
+                    "设置",
                     "最小化",
                     "最大化",
                     "关闭",
@@ -45,6 +42,10 @@ fn title_search_stays_centered_when_focused_and_keeps_window_controls_in_view() 
 
     assert!(!h.has_accessibility_text("文本编辑器"));
     assert!(!h.has_accessibility_text("新建窗口"));
+    assert!(!h.has_accessibility_text("主题跟随系统，点击切换浅色"));
+    assert!(!h.has_accessibility_text("资产同步"));
+    assert!(!h.has_accessibility_text("原生窗口列表"));
+    assert!(!h.has_accessibility_text("已知主机"));
     for width in [800., 860., 1024., 1280.] {
         h.test
             .simulate_window_resize(h.window, size(px(width), px(600.)));

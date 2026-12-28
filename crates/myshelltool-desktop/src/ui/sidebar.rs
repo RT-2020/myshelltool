@@ -125,7 +125,8 @@ impl Workbench {
                                     .bg(theme.panel_alt)
                                     .px_1()
                                     .font_family(MONO_FONT)
-                                    .child(self.asset_book.entries().assets.len().to_string()),
+                                    .child(self.asset_book.entries().assets.iter()
+                                        .filter(|asset| !self.jump_only(asset)).count().to_string()),
                             ),
                     )
                     .child(
@@ -263,7 +264,7 @@ impl Workbench {
         let query = self.asset_filter.read(cx).value();
         let normalized = query.trim().to_lowercase();
         let book = self.asset_book.entries();
-        let groups = asset_tree::tree(book, &normalized, self.asset_favorites_only);
+        let groups = asset_tree::tree(book, &normalized, self.asset_favorites_only, self.asset_book.jump_settings().ok());
         let filtered = !normalized.is_empty() || self.asset_favorites_only;
         let matches: Vec<_> = self
             .matching_targets(&query)
@@ -276,7 +277,7 @@ impl Workbench {
             })
             .cloned()
             .collect();
-        let empty_all = self.recent.is_empty() && book.assets.is_empty() && book.groups.is_empty();
+        let empty_all = self.recent.is_empty() && book.assets.iter().all(|asset| self.jump_only(asset)) && book.groups.is_empty();
         let empty = matches.is_empty() && groups.children.is_empty();
         div()
             .id("connection-history")
@@ -846,19 +847,9 @@ impl Workbench {
     }
 
     fn gateway_sidebar_action(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        #[cfg(all(feature = "gateway", windows))]
-        {
-            Some(
-                icon_button("open-gateway-sidebar", IconName::Network, "网关向导", cx)
-                    .on_click(cx.listener(|view, _, window, cx| view.open_gateway(window, cx)))
-                    .into_any_element(),
-            )
-        }
-        #[cfg(not(all(feature = "gateway", windows)))]
-        {
-            let _ = cx;
-            None
-        }
+        Some(icon_button("open-gateway-sidebar", IconName::Network, "网关与跳板", cx)
+            .on_click(cx.listener(|view, _, window, cx| view.open_jump_center(super::jump_center::Page::Entries, window, cx)))
+            .into_any_element())
     }
 
     pub(super) fn connect_sidebar_asset(
@@ -936,6 +927,7 @@ impl Workbench {
             }
             let duplicate =
                 asset_tree::duplicate(asset, format!("native-{:032x}", rand::random::<u128>()));
+            super::jump_center::guard_duplicate_jump_endpoint(store, &duplicate)?;
             myshelltool_core::upsert_connection_asset(store, duplicate)
         });
         if result.is_ok() {
@@ -1234,7 +1226,17 @@ fn asset_menu(
             let _ = owner.update(cx, |view, cx| view.toggle_asset_favorite(&id, cx));
         })
     };
+    let role = {
+        let owner = owner.clone();
+        let id = id.clone();
+        PopupMenuItem::new("管理跳板角色…").on_click(move |_, window, cx| {
+            let _ = owner.update(cx, |view, cx| {
+                view.open_jump_center(super::jump_center::Page::Role(id.clone()), window, cx)
+            });
+        })
+    };
     menu.item(edits("编辑连接", Operation::SaveAsset(Some(id.clone()))).disabled(managed_gateway))
+        .item(role)
         .item(duplicate)
         .item(star)
         .separator()
@@ -1274,10 +1276,21 @@ fn group_menu(
                 }
             })
     };
+    let jump_default = {
+        let owner = owner.clone();
+        let path = path.to_owned();
+        PopupMenuItem::new("设置分组默认跳板…").disabled(path == UNGROUPED)
+            .on_click(move |_, window, cx| {
+                let _ = owner.update(cx, |view, cx| {
+                    view.open_jump_center(super::jump_center::Page::Group(path.clone()), window, cx)
+                });
+            })
+    };
     menu.item(menu_item(
         "在该组新增连接…",
         Operation::AddAssetInGroup(path.into()),
     ))
+    .item(jump_default)
     .item(menu_item(
         "新建子分组…",
         Operation::CreateSubgroup(path.into()),

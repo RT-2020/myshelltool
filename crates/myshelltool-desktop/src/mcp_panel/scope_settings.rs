@@ -117,6 +117,9 @@ struct Editing {
     reviewed: McpScopeSnapshot,
     draft: McpScope,
     grants: Vec<AgentGrant>,
+    all_assets: bool,
+    expanded: Option<String>,
+    advanced: bool,
     confirmation: Option<Action>,
     stale: bool,
     catalog: McpPolicyCatalog,
@@ -129,6 +132,8 @@ pub(super) struct PolicyEditor {
     editing: Option<Editing>,
     work: Option<Task<()>>,
     _watch: Task<()>,
+    target_filter: Entity<InputState>,
+    _target_filter: Subscription,
     filter: Entity<InputState>,
     _filter: Subscription,
     kind: Kind,
@@ -163,6 +168,9 @@ impl PolicyEditor {
                 cx.notify();
             }
         });
+        let target_filter =
+            cx.new(|cx| InputState::new(window, cx).placeholder("搜索资产名称、地址或账号"));
+        let _target_filter = cx.subscribe(&target_filter, |_, _, _: &InputEvent, cx| cx.notify());
         let reader = store.clone();
         let loading = runtime.spawn(async move { reader.read().await });
         let work = Some(cx.spawn_in(window, async move |panel, cx| {
@@ -186,6 +194,8 @@ impl PolicyEditor {
             editing: None,
             work,
             _watch,
+            target_filter,
+            _target_filter,
             filter,
             _filter,
             kind: Kind::Groups,
@@ -270,7 +280,17 @@ impl McpPanel {
                                 McpScopeState::Configured(scope) => scope.clone(),
                                 _ => McpScope::default(),
                             };
+                            panel
+                                .policy
+                                .target_filter
+                                .update(cx, |field, cx| field.set_value("", window, cx));
                             panel.policy.editing = Some(Editing {
+                                all_assets: snapshot
+                                    .all_assets
+                                    .unwrap_or(matches!(snapshot.state, McpScopeState::Missing)),
+                                expanded: None,
+                                advanced: draft.is_restricted()
+                                    || matches!(snapshot.state, McpScopeState::Invalid),
                                 reviewed: snapshot.clone(),
                                 grants: snapshot.grants.clone(),
                                 draft,
@@ -324,19 +344,12 @@ impl McpPanel {
             draft.allow_local_fs = false;
         }
         if action == Action::Save
-            && !draft.is_restricted()
-            && matches!(&edit.reviewed.state, McpScopeState::Configured(before) if before.is_restricted())
-        {
-            edit.confirmation = Some(Action::Reset);
-            cx.notify();
-            return;
-        }
-        if action == Action::Save
             && edit.confirmation != Some(Action::Save)
-            && (edit
-                .grants
-                .iter()
-                .any(|grant| !edit.reviewed.grants.contains(grant))
+            && ((edit.all_assets && edit.reviewed.all_assets != Some(true))
+                || edit
+                    .grants
+                    .iter()
+                    .any(|grant| !edit.reviewed.grants.contains(grant))
                 || matches!(&edit.reviewed.state, McpScopeState::Configured(before) if loosens(before, &draft)))
         {
             edit.confirmation = Some(Action::Save);
@@ -356,6 +369,7 @@ impl McpPanel {
             cx.notify();
             return;
         }
+        let all_assets = action == Action::Save && edit.all_assets;
         let reviewed = edit.reviewed.clone();
         let grants = if action == Action::Save {
             edit.grants.clone()
@@ -367,7 +381,11 @@ impl McpPanel {
         let work = self.runtime.spawn(async move {
             match action {
                 Action::Recover => store.recover(&reviewed, draft).await,
-                Action::Save | Action::Reset => store.save_access(&reviewed, draft, grants).await,
+                Action::Save | Action::Reset => {
+                    store
+                        .save_mode(&reviewed, draft, grants, Some(all_assets))
+                        .await
+                }
             }
         });
         self.policy.work = Some(cx.spawn_in(window, async move |panel, cx| {
@@ -472,7 +490,12 @@ impl McpPanel {
                     .child(active),
             )
             .child(div().text_color(theme.muted).child(format!(
-                "后台资产 {} 台 · 编辑授权范围可设置按需连接及 sudo",
+                "{} · 已授权 {} 台 · 普通权限不含 sudo",
+                if self.policy.store.current().all_assets == Some(true) {
+                    "全部可用资产"
+                } else {
+                    "按资产授权"
+                },
                 self.authorized.len()
             )))
             .children(self.policy.status.as_ref().map(|(status, error)| {
@@ -521,40 +544,232 @@ impl McpPanel {
             .iter()
             .filter(|grant| !self.targets.iter().any(|t| t.identity == grant.identity))
             .count();
-        div().flex().flex_col().gap_2().p_3().rounded(px(8.)).bg(theme.panel_alt)
-            .child(div().font_weight(gpui_kit::FontWeight::SEMIBOLD).child("Agent 按需连接与 sudo"))
-            .child(div().text_color(theme.muted).child("授权后自动共享资产信息、服务状态及 uptime、uname -a、df -h、whoami。其余命令逐次确认。分组、标签和排除规则仍生效。"))
-            .child(div().text_color(theme.muted).child("免密仅用服务器免密规则。有效认证允许服务器复用现有授权。单次密码仅用于指定服务操作。"))
-            .children(self.targets.is_empty().then_some("尚无可用资产。请先保存连接并核实、记住主机指纹。"))
-            .child(div().id("mcp-agent-targets").max_h(px(204.)).overflow_y_scroll().flex().flex_col().gap_2()
-            .children(self.targets.iter().enumerate().map(|(index,target)|{
-                let key=&target.identity;
-                let selected=edit.grants.iter().find(|g|&g.identity==key).map(|g|g.sudo);
-                let name=format!("{}  ·  {}@{}:{}",safe_label(&target.metadata.name),safe_label(&target.username),safe_label(&target.host),target.port);
-                div().flex().flex_col().gap_1().flex_none().child(div().child(name))
-                .child(row().children([
-                    (None,"关闭"),(Some(SudoPolicy::Disabled),"普通权限"),(Some(SudoPolicy::Passwordless),"仅免密"),
-                    (Some(SudoPolicy::Server),"有效认证"),(Some(SudoPolicy::Once),"单次密码")
-                ].into_iter().enumerate().map(|(option,(value,label))|{
-                    let identity=key.clone();
-                    pointer_button(("mcp-agent-mode",index*5+option)).label(label).small().outline().selected(selected==value)
-                        .disabled_with_cursor(busy)
-                        .on_click(cx.listener(move |panel,_,_,cx|{
-                            if let Some(edit)=&mut panel.policy.editing && !edit.stale && edit.confirmation.is_none(){
-                                edit.grants.retain(|grant|grant.identity!=identity);
-                                if let Some(sudo)=value{edit.grants.push(AgentGrant{identity:identity.clone(),sudo});}
-                                cx.notify();
-                            }
+        let query = self
+            .policy
+            .target_filter
+            .read(cx)
+            .value()
+            .trim()
+            .to_lowercase();
+        let mut list = div()
+            .id("mcp-agent-targets")
+            .max_h(px(240.))
+            .overflow_y_scroll()
+            .flex()
+            .flex_col()
+            .gap_2();
+        let mut count = 0;
+        for (index, target) in self.targets.iter().enumerate() {
+            let key = &target.identity;
+            let name = safe_label(&target.metadata.name);
+            let address = format!(
+                "{}@{}:{}",
+                safe_label(&target.username),
+                safe_label(&target.host),
+                target.port
+            );
+            if !format!("{name} {address}").to_lowercase().contains(&query) {
+                continue;
+            }
+            count += 1;
+            let selected = edit
+                .grants
+                .iter()
+                .find(|g| &g.identity == key)
+                .map(|g| g.sudo);
+            let enabled = edit.all_assets || selected.is_some();
+            let mode = selected.unwrap_or(SudoPolicy::Disabled);
+            let expanded = edit.expanded.as_ref() == Some(key);
+            let identity = key.clone();
+            let toggle = key.clone();
+            let modes = [
+                (SudoPolicy::Disabled, "不提权"),
+                (SudoPolicy::Passwordless, "仅免密"),
+                (SudoPolicy::Server, "服务器认证"),
+                (SudoPolicy::Once, "单次密码"),
+                (SudoPolicy::Saved, "本机代用"),
+            ];
+            let label = modes.iter().find(|(m, _)| *m == mode).unwrap().1;
+            list = list.child(
+                div()
+                    .flex_none()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .p_2()
+                    .rounded(px(6.))
+                    .bg(theme.panel)
+                    .child(
+                        row()
+                            .items_center()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .flex()
+                                    .flex_col()
+                                    .child(div().truncate().child(name))
+                                    .child(div().truncate().text_color(theme.muted).child(address)),
+                            )
+                            .when(!edit.all_assets, |r| {
+                                r.child(
+                                    pointer_button(("mcp-agent-enable", index))
+                                        .small()
+                                        .outline()
+                                        .selected(enabled)
+                                        .label(if enabled { "已允许" } else { "允许" })
+                                        .disabled_with_cursor(busy)
+                                        .on_click(cx.listener(move |panel, _, _, cx| {
+                                            if let Some(e) = &mut panel.policy.editing
+                                                && !e.stale
+                                                && e.confirmation.is_none()
+                                            {
+                                                e.grants.retain(|g| g.identity != toggle);
+                                                if !enabled {
+                                                    e.grants.push(AgentGrant {
+                                                        identity: toggle.clone(),
+                                                        sudo: SudoPolicy::Disabled,
+                                                    });
+                                                }
+                                                e.expanded = None;
+                                                cx.notify();
+                                            }
+                                        })),
+                                )
+                            })
+                            .when(enabled, |r| {
+                                r.child(
+                                    pointer_button(("mcp-agent-sudo", index))
+                                        .small()
+                                        .outline()
+                                        .selected(expanded)
+                                        .label(format!("sudo · {label}"))
+                                        .disabled_with_cursor(busy)
+                                        .on_click(cx.listener(move |panel, _, _, cx| {
+                                            if let Some(e) = &mut panel.policy.editing {
+                                                e.expanded = (!expanded).then(|| identity.clone());
+                                                cx.notify();
+                                            }
+                                        })),
+                                )
+                            }),
+                    )
+                    .when(enabled && expanded, |r| {
+                        r.child(row().children(modes.into_iter().enumerate().map(
+                            |(option, (value, label))| {
+                                let identity = key.clone();
+                                pointer_button(("mcp-agent-mode", index * 5 + option))
+                                    .label(label)
+                                    .small()
+                                    .outline()
+                                    .selected(mode == value)
+                                    .disabled_with_cursor(busy)
+                                    .on_click(cx.listener(move |panel, _, _, cx| {
+                                        if let Some(e) = &mut panel.policy.editing
+                                            && !e.stale
+                                            && e.confirmation.is_none()
+                                        {
+                                            e.grants.retain(|g| g.identity != identity);
+                                            if !e.all_assets
+                                                || value != SudoPolicy::Disabled
+                                                || selected.is_some()
+                                            {
+                                                e.grants.push(AgentGrant {
+                                                    identity: identity.clone(),
+                                                    sudo: value,
+                                                });
+                                            }
+                                            cx.notify();
+                                        }
+                                    }))
+                            },
+                        )))
+                        .child(div().text_color(theme.muted).child(match mode {
+                            SudoPolicy::Disabled => "仅使用登录账号权限。",
+                            SudoPolicy::Server => "使用服务器仍有效的 sudo 认证。",
+                            SudoPolicy::Passwordless => "仅执行服务器允许免密运行的操作。",
+                            SudoPolicy::Once => "仅限指定服务操作，每次审批时输入密码。",
+                            SudoPolicy::Saved => "自动管理资产中指定的服务，无需逐次确认。请先在编辑资产中设置密码和服务清单。",
                         }))
-                })))
-            })))
-            .children((missing>0).then(||pointer_button("mcp-grants-remove-missing").label(format!("移除 {missing} 项已失效的授权")).small().ghost().disabled_with_cursor(busy)
-                .on_click(cx.listener(|panel,_,_,cx|{
-                    if let Some(edit)=&mut panel.policy.editing && !edit.stale && edit.confirmation.is_none(){
-                        edit.grants.retain(|grant|panel.targets.iter().any(|t|t.identity==grant.identity));
-                        cx.notify();
-                    }
-                }))))
+                    }),
+            );
+        }
+        div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .p_3()
+            .rounded(px(8.))
+            .bg(theme.panel_alt)
+            .child(
+                row()
+                    .items_center()
+                    .child(
+                        div()
+                            .flex_1()
+                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                            .child("后台资产访问"),
+                    )
+                    .child(
+                        pointer_button("mcp-all-assets")
+                            .small()
+                            .outline()
+                            .selected(edit.all_assets)
+                            .label(if edit.all_assets {
+                                "全部授权 · 开"
+                            } else {
+                                "全部授权 · 关"
+                            })
+                            .disabled_with_cursor(busy)
+                            .on_click(cx.listener(|panel, _, _, cx| {
+                                if let Some(e) = &mut panel.policy.editing
+                                    && !e.stale
+                                    && e.confirmation.is_none()
+                                {
+                                    e.all_assets = !e.all_assets;
+                                    e.expanded = None;
+                                    cx.notify();
+                                }
+                            })),
+                    ),
+            )
+            .child(div().text_color(theme.muted).child(if edit.all_assets {
+                "当前和新增可用资产均允许普通访问。单独设置 sudo 会加入白名单。"
+            } else {
+                "仅允许白名单中的资产。点击「允许」加入，点击「已允许」移除。"
+            }))
+            .child("自动允许资产查询、服务状态和四条只读命令。除已指定的代管服务外，提权仍需审批。")
+            .when(!self.targets.is_empty(), |r| {
+                r.child(
+                    Input::new(&self.policy.target_filter)
+                        .small()
+                        .aria_label("搜索可用资产"),
+                )
+            })
+            .children((count == 0).then_some(if self.targets.is_empty() {
+                "暂无可用资产。请保存登录凭据并核实、记住主机指纹。"
+            } else {
+                "未找到匹配的资产。"
+            }))
+            .child(list)
+            .children((missing > 0).then(|| {
+                pointer_button("mcp-grants-remove-missing")
+                    .label(format!("移除 {missing} 项已失效的授权"))
+                    .small()
+                    .ghost()
+                    .disabled_with_cursor(busy)
+                    .on_click(cx.listener(|panel, _, _, cx| {
+                        if let Some(edit) = &mut panel.policy.editing
+                            && !edit.stale
+                            && edit.confirmation.is_none()
+                        {
+                            edit.grants.retain(|grant| {
+                                panel.targets.iter().any(|t| t.identity == grant.identity)
+                            });
+                            cx.notify();
+                        }
+                    }))
+            }))
     }
 
     fn render_policy_edit(&self, edit: &Editing, cx: &Context<Self>) -> impl IntoElement {
@@ -585,16 +800,17 @@ impl McpPanel {
         div().flex().flex_col().gap_2()
             .children(edit.confirmation.map(|action| {
                 let (notice, label) = match action {
-                    Action::Reset => ("清空将撤销后台授权、附加筛选和临时文件许可。当前会话的逐次审批仍保留。", "确认清空附加限制"),
+                    Action::Reset => ("清空将关闭全部授权并移除白名单、附加筛选和临时文件许可。", "确认清空附加限制"),
                     Action::Recover => ("将保留原损坏配置，并用当前选择恢复范围。以前的授权和本机文件许可全部撤销。", "确认恢复授权范围"),
+                    Action::Save if edit.all_assets => ("当前和以后新增的可用资产都将允许普通访问，排除规则仍生效。","确认保存范围变更"),
                     Action::Save => ("保存后将按下方选择变更后台访问、sudo 和文件权限。", "确认保存范围变更"),
                 };
                 let outcome = if action == Action::Reset {
-                    "当前会话仍需逐次确认。本次临时文件许可会关闭。"
+                    "白名单将为空，MCP 无法操作任何资产。"
                 } else if draft.allowed_groups.is_empty() && draft.allowed_tags.is_empty() {
-                    "没有勾选分组或标签。除明确排除项外，其他资产在成为当前已核实会话后均可能符合范围。"
+                    "未设置分组或标签。除明确排除项外，按上方访问模式授权。"
                 } else {
-                    "仅符合分组或标签要求且未被排除的当前已核实会话可以申请操作。"
+                    "只有符合分组或标签要求且未被排除的资产可以使用。"
                 };
                 let file_notice = if action != Action::Reset && draft.allow_local_fs {
                     "持久化范围允许本机文件传输。仍需单独开启当前会话的临时许可，逐次确认。"
@@ -603,7 +819,10 @@ impl McpPanel {
                 };
                 div().id("mcp-policy-confirmation").role(Role::Group)
                     .aria_label(format!("{notice} {outcome} {file_notice}"))
-                    .flex().flex_col().gap_1().child(notice).child(outcome).child(file_notice).child(row()
+                    .flex().flex_col().gap_1().child(notice).child(outcome).child(file_notice)
+                    .children(self.targets.iter().filter(|target|action==Action::Save && edit.grants.iter().any(|grant|grant.identity==target.identity && grant.sudo==SudoPolicy::Saved))
+                        .map(|target|div().text_color(WorkspaceTheme::read(cx).danger).child(format!("允许自动提权管理指定服务 · {} · {}@{}:{}",safe_label(&target.metadata.name),safe_label(&target.username),safe_label(&target.host),target.port))))
+                    .child(row()
                     .child(pointer_button("mcp-policy-confirm").label(label).danger().small().disabled_with_cursor(edit.stale)
                         .on_click(cx.listener(move |panel, _, window, cx| panel.save_policy(action, window, cx))))
                     .child(pointer_button("mcp-policy-cancel-confirm").label("取消本次确认").outline().small()
@@ -611,15 +830,28 @@ impl McpPanel {
                             if let Some(edit) = &mut panel.policy.editing { edit.confirmation = None; cx.notify(); }
                         }))))
             }))
-            .child("分组包含子组，分组和标签满足任意一项即可。两项都空时不按分组或标签限制。显式排除优先。")
-            .child("「未分组」包括未填写分组和显式使用该名称的资产。")
-            .children((missing > 0).then(|| format!("排除项中有 {missing} 项已删除或无法显示，仍生效。可在排除清单里按序号单独移除。")))
             .children(edit.stale.then(|| {
                 let message = "授权范围或资产清单已经变化，本次修改不能保存。请取消后重新读取。";
                 div().id("mcp-policy-stale").role(Role::Status).aria_label(message).child(message)
             }))
             .children((invalid && !edit.reviewed.can_recover()).then_some("无法安全保留现有配置，请先恢复文件的访问权限，再重新读取。"))
-            .when(!invalid && (!self.targets.is_empty() || !edit.grants.is_empty()),|body|body.child(self.render_grants(edit,busy,cx)))
+            .when(!invalid && edit.confirmation.is_none(),|body|body.child(self.render_grants(edit,busy,cx)))
+            .when(!invalid && edit.confirmation.is_none(), |body| body.child(pointer_button("mcp-advanced").small().ghost()
+                .label(if edit.advanced {"收起分组、排除与文件权限"} else {"展开分组、排除与文件权限"})
+                .disabled_with_cursor(busy).on_click(cx.listener(|panel,_,_,cx|{
+                    if let Some(e)=&mut panel.policy.editing {e.advanced=!e.advanced;cx.notify();}
+                }))))
+            .child(row()
+                .child(pointer_button("mcp-policy-cancel-edit").small().outline().label("取消范围编辑")
+                    .disabled_with_cursor(self.policy.work.is_some()).on_click(cx.listener(|panel, _, _, cx| panel.cancel_policy_edit(cx))))
+                .children((!invalid).then(|| pointer_button("mcp-policy-reset").small().ghost().label("清空附加限制")
+                    .disabled_with_cursor(busy).on_click(cx.listener(|panel, _, window, cx| panel.save_policy(Action::Reset, window, cx)))))
+                .child(pointer_button("mcp-policy-save").small().primary().label(if invalid { "审阅恢复授权范围" } else { "保存授权范围" })
+                    .disabled_with_cursor(busy || (invalid && !edit.reviewed.can_recover())).on_click(cx.listener(move |panel, _, window, cx| panel.save_policy(if invalid { Action::Recover } else { Action::Save }, window, cx)))))
+            .when(edit.advanced && edit.confirmation.is_none(),|body|body
+            .child("分组包含子组，分组和标签满足任意一项即可。两项都空时不按分组或标签限制。显式排除优先。")
+            .child("「未分组」包括未填写分组和显式使用该名称的资产。")
+            .children((missing > 0).then(|| format!("排除项中有 {missing} 项已删除或无法显示，仍生效。可在排除清单里按序号单独移除。")))
             .child(row().children(Kind::ALL.into_iter().enumerate().map(|(index, (kind, name))| {
                 pointer_button(("mcp-policy-kind", index)).label(name).small().outline().selected(kind == self.policy.kind)
                     .on_click(cx.listener(move |panel, _, window, cx| {
@@ -652,13 +884,7 @@ impl McpPanel {
                     }
                 })))
             .child("持久化设置只控制附加范围。仍需开启当前会话的临时许可、选择文件并逐次确认。")
-            .child(row()
-                .child(pointer_button("mcp-policy-cancel-edit").small().outline().label("取消范围编辑")
-                    .disabled_with_cursor(self.policy.work.is_some()).on_click(cx.listener(|panel, _, _, cx| panel.cancel_policy_edit(cx))))
-                .children((!invalid).then(|| pointer_button("mcp-policy-reset").small().ghost().label("清空附加限制")
-                    .disabled_with_cursor(busy).on_click(cx.listener(|panel, _, window, cx| panel.save_policy(Action::Reset, window, cx)))))
-                .child(pointer_button("mcp-policy-save").small().primary().label(if invalid { "审阅恢复授权范围" } else { "保存授权范围" })
-                    .disabled_with_cursor(busy || (invalid && !edit.reviewed.can_recover())).on_click(cx.listener(move |panel, _, window, cx| panel.save_policy(if invalid { Action::Recover } else { Action::Save }, window, cx)))))
+            )
     }
 }
 

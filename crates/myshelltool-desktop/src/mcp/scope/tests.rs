@@ -359,3 +359,81 @@ async fn agent_grants_are_local_revision_bound_and_never_authorize_gui_files() {
     assert!(!channel.agent_allowed(Some(&id)));
     assert!(store.save(&saved, policy()).await.is_err());
 }
+
+#[tokio::test]
+async fn access_mode_requires_an_explicit_policy_and_missing_saved_policy_fails_closed() {
+    let profile = Profile::new();
+    let store = McpScopeStore::for_profile(&profile.0);
+    let first = store.read().await;
+    assert_eq!(first.state, McpScopeState::Missing);
+    assert_eq!(first.all_assets, None);
+    let restricted = store
+        .save_mode(&first, policy(), vec![], Some(false))
+        .await
+        .unwrap();
+    assert_eq!(store.read().await.all_assets, Some(false));
+    store
+        .save_mode(&restricted, policy(), vec![], Some(true))
+        .await
+        .unwrap();
+    assert_eq!(store.read().await.all_assets, Some(true));
+    fs::remove_file(profile.0.join(FILE)).unwrap();
+    let invalid = store.read().await;
+    assert_eq!(invalid.state, McpScopeState::Invalid);
+    assert_eq!(invalid.all_assets, Some(false));
+}
+
+#[cfg(windows)]
+#[test]
+fn service_credential_is_local_scoped_and_transactional() {
+    use crate::auth::{IdentityStore, ServiceCredential};
+    let profile = Profile::new();
+    let store = IdentityStore::new(profile.0.clone()).unwrap();
+    let asset: ConnectionAsset = serde_json::from_value(serde_json::json!({
+        "id":"synthetic-service", "name":"fixture", "host":"fixture.invalid", "port":22,
+        "username":"fixture", "auth_method":"password","group":"", "status":"idle", "last_connected":"", "tags":[]
+    }))
+    .unwrap();
+    let current = ServiceCredential::for_asset(&store, &asset);
+    let value = zeroize::Zeroizing::new(format!("{:032x}", rand::random::<u128>()));
+    let edit = |units: &str, password: &str, ok: bool| {
+        ServiceCredential::edit(&store, Some(&asset), Some(&asset), units, password, || {
+            if ok {
+                Ok(())
+            } else {
+                Err("synthetic transaction failure".into())
+            }
+        })
+    };
+    assert!(edit("*.service", &value, true).is_err());
+    edit("sample.service", &value, true).unwrap();
+    assert!(current.password_for("other.service").is_err());
+    assert!(current.password_for("sample.service").unwrap().as_str() == value.as_str());
+    assert!(edit("other.service", "", false).is_err());
+    assert_eq!(current.services().unwrap(), "sample.service");
+    let mut changed = asset.clone();
+    changed.username = "alternate".into();
+    assert!(
+        ServiceCredential::for_asset(&store, &changed)
+            .password_for("sample.service")
+            .is_err()
+    );
+    let encrypted = fs::read(
+        fs::read_dir(profile.0.join("sudo-credentials"))
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path(),
+    )
+    .unwrap();
+    assert!(
+        !encrypted
+            .windows(value.len())
+            .any(|w| w == value.as_bytes())
+    );
+    assert!(edit("", "", false).is_err());
+    assert_eq!(current.services().unwrap(), "sample.service");
+    edit("", "", true).unwrap();
+    assert!(current.password_for("sample.service").is_err());
+}

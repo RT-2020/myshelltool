@@ -111,12 +111,12 @@ fn service(key: &SigningKey, transport: &Arc<FakeTransport>, installed: Version)
 #[test]
 fn default_offline_build_has_version_and_notes_and_isolation_wins() {
     assert!(super::protocol::parse_stable_version(super::APP_VERSION).is_ok());
-    if super::APP_VERSION == "1.0.7" {
+    if super::APP_VERSION == "1.0.8" {
         assert!(super::protocol::valid_notes(super::EMBEDDED_NOTES));
         if super::BUILD_NOTES.is_none() {
             assert_eq!(
                 build_notes().and_then(|notes| notes.lines().next()),
-                Some("简化网关部署，隧道管理改用弹窗")
+                Some("独立管理跳板，发现局域网网关")
             );
         }
     }

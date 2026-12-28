@@ -3,6 +3,11 @@
 use super::*;
 use zeroize::Zeroizing;
 
+fn open_wizard(harness: &mut Harness) {
+    harness.click("网关与跳板");
+    harness.click("网关向导");
+}
+
 fn fill(harness: &mut Harness, label: &str, value: &str) {
     harness.draw();
     let center = harness
@@ -53,7 +58,7 @@ fn scroll_gateway(harness: &mut Harness, mode: &str, delta: f32) {
 fn gateway_preflight_stays_clickable_in_the_minimum_client_area() {
     let profile = Profile::new();
     let mut harness = Harness::open(&profile);
-    harness.click("网关向导");
+    open_wizard(&mut harness);
     assert!(harness.has_accessibility_text("运维电脑"));
     assert!(harness.has_accessibility_text("客户跳板机"));
     assert!(harness.has_accessibility_text("已有口令 relay"));
@@ -97,7 +102,7 @@ fn existing_relay_bundle_round_trip_uses_pickers_and_preserves_input_after_error
     let mut h = Harness::open(&profile);
     h.test
         .simulate_window_resize(h.window, size(px(1168.), px(900.)));
-    h.click("网关向导");
+    open_wizard(&mut h);
     h.click("已有口令 relay");
     fill(&mut h, "relay 主机名或 IPv4 地址", "relay.example");
     fill(
@@ -145,7 +150,7 @@ fn existing_relay_bundle_round_trip_uses_pickers_and_preserves_input_after_error
     h.click("确认添加或沿用跳板资产");
     wait_for_text(&mut h, "已保存跳板资产");
     h.click("关闭网关向导");
-    h.click("网关向导");
+    open_wizard(&mut h);
     h.click("导入加密包");
     h.click("选择文件");
     assert!(h.test.did_prompt_for_paths());
@@ -166,7 +171,7 @@ fn existing_relay_bundle_round_trip_uses_pickers_and_preserves_input_after_error
     h.click("查看本机运行状态");
     wait_for_text(&mut h, "网关未运行");
     h.click("关闭网关向导");
-    h.click("网关向导");
+    open_wizard(&mut h);
     h.click("导入加密包");
     assert!(!h.has_accessibility_text("复制启动命令"));
     h.click("查看本机运行状态");
@@ -179,7 +184,7 @@ fn existing_relay_bundle_round_trip_uses_pickers_and_preserves_input_after_error
 fn deployment_retries_keep_the_authorized_key_until_explicitly_discarded() {
     let profile = Profile::new();
     let mut h = Harness::open(&profile);
-    h.click("网关向导");
+    open_wizard(&mut h);
     fill(&mut h, "relay 主机名或 IPv4 地址", "relay.example");
     scroll_gateway(&mut h, "导出加密包", -220.);
     h.click("1  复制部署命令");
@@ -217,7 +222,7 @@ fn gateway_wizard_requires_separate_review_trust_asset_and_config_writes() {
     harness
         .test
         .simulate_window_resize(harness.window, size(px(1168.), px(1000.)));
-    harness.click("网关向导");
+    open_wizard(&mut harness);
     assert!(harness.has_accessibility_text("离线网关向导"));
     harness.click("口令配置");
     assert!(!harness.has_accessibility_text("部署准备步骤"));

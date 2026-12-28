@@ -212,7 +212,7 @@ pub(super) fn reorder_groups(
     super::asset_editor::validate_group(source, false)?;
     super::asset_editor::validate_group(target, false)?;
     let parent = group_parent(source);
-    let tree = tree(store, "", false);
+    let tree = tree(store, "", false, None);
     let mut siblings = tree
         .find(parent)
         .ok_or(invalid)?
@@ -361,6 +361,7 @@ pub(super) fn tree<'a>(
     store: &'a ConnectionAssetStore,
     query: &str,
     only_favorites: bool,
+    settings: Option<&crate::jump_settings::JumpSettings>,
 ) -> Group<'a> {
     let filter = Filter::parse(query);
     let mut root = Group::default();
@@ -370,6 +371,9 @@ pub(super) fn tree<'a>(
         root.child(group, order).declared |= !only_favorites && filter.declared(group);
     }
     for (order, asset) in store.assets.iter().enumerate() {
+        if crate::jump_settings::jump_only(asset, settings) {
+            continue;
+        }
         let path = if asset.group.is_empty() {
             UNGROUPED
         } else {
@@ -412,17 +416,17 @@ mod tests {
                 asset("misc", "", vec![]),
             ],
         };
-        let all = tree(&store, "", false);
+        let all = tree(&store, "", false, None);
         assert_eq!(all.children["运维"].count, 2);
         assert_eq!(all.children["运维"].children["空组"].count, 0);
         assert_eq!(all.children[UNGROUPED].count, 1);
-        let tagged = tree(&store, "tag:生产", false);
+        let tagged = tree(&store, "tag:生产", false, None);
         assert_eq!(
             tagged.children["运维"].children["数据库"].assets[0].id,
             "db"
         );
-        assert_eq!(tree(&store, "group:数据库", true).count, 1);
-        assert_eq!(tree(&store, "tag:未知", true).count, 0);
+        assert_eq!(tree(&store, "group:数据库", true, None).count, 1);
+        assert_eq!(tree(&store, "tag:未知", true, None).count, 0);
     }
 
     #[test]
@@ -443,10 +447,10 @@ mod tests {
                 .map(|item| item.path.clone())
                 .collect::<Vec<_>>()
         };
-        assert_eq!(paths(&tree(&store, "tag:selected", false)), ["Z", "A"]);
-        assert_eq!(paths(&tree(&store, "", false)), ["Z", "A", "C", UNGROUPED]);
+        assert_eq!(paths(&tree(&store, "tag:selected", false, None)), ["Z", "A"]);
+        assert_eq!(paths(&tree(&store, "", false, None)), ["Z", "A", "C", UNGROUPED]);
         reorder_groups(&mut store, "C", "A", GroupPlacement::Before).unwrap();
-        assert_eq!(paths(&tree(&store, "", false)), ["Z", "C", "A", UNGROUPED]);
+        assert_eq!(paths(&tree(&store, "", false, None)), ["Z", "C", "A", UNGROUPED]);
         assert_eq!(
             store.groups,
             [
@@ -459,10 +463,10 @@ mod tests {
             ]
         );
         reorder_groups(&mut store, "A/Root", "A/Peer", GroupPlacement::After).unwrap();
-        let all = tree(&store, "", false);
+        let all = tree(&store, "", false, None);
         assert_eq!(paths(all.find("A").unwrap()), ["A/Peer", "A/Root"]);
         assert!(all.find("A/Root/Empty").is_some() && all.find("C/Child").is_some());
-        assert_eq!(paths(&tree(&store, "tag:selected", false)), ["Z", "A"]);
+        assert_eq!(paths(&tree(&store, "tag:selected", false, None)), ["Z", "A"]);
         let previous = store.clone();
         assert!(reorder_groups(&mut store, "Z", "A/Peer", GroupPlacement::After).is_err());
         assert!(reorder_groups(&mut store, "Z", UNGROUPED, GroupPlacement::After).is_err());

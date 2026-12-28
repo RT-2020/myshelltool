@@ -39,6 +39,7 @@ impl Workbench {
         self.closing_prompt.is_some()
             || self.closing_drafts
             || self.asset_editor.is_open()
+            || self.jump_center.page.is_some()
             || self.asset_import.is_open()
             || self.trusted_hosts.is_open()
             || self.settings.is_open()

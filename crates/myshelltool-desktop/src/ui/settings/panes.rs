@@ -380,16 +380,30 @@ impl Workbench {
                     ),
                 ),
             )
+            .when(self.allow_remote, |page| {
+                page.child(
+                    section("主机信任", IconName::ShieldCheck, theme).child(
+                        action_row().child(
+                            secondary("trusted-hosts", cx)
+                                .label("已知主机")
+                                .on_click(cx.listener(|view, _, window, cx| {
+                                    if view.close_settings(window, cx) {
+                                        view.open_trusted_hosts(window, cx);
+                                    }
+                                })),
+                        ),
+                    ),
+                )
+            })
             .child(self.workspace_settings(draft, cx));
-        #[cfg(all(feature = "gateway", windows))]
         let page = page.child(
-            section("网关", IconName::Network, theme).child(
+            section("网关与跳板", IconName::Network, theme).child(
                 action_row().child(
                     secondary("open-gateway-settings", cx)
-                        .label("网关向导")
+                        .label("网关与跳板")
                         .on_click(cx.listener(|view, _, window, cx| {
                             if view.close_settings(window, cx) {
-                                view.open_gateway(window, cx);
+                                view.open_jump_center(super::super::jump_center::Page::Entries, window, cx);
                             }
                         })),
                 ),
@@ -431,6 +445,17 @@ impl Workbench {
                 "启动时打开上次保留的资产窗口和布局。SSH 连接需手动发起。",
                 theme,
             ))
+            .child(
+                action_row().child(
+                    secondary("native-window-list", cx)
+                        .label("原生窗口列表")
+                        .on_click(cx.listener(|view, _, window, cx| {
+                            if view.close_settings(window, cx) {
+                                view.open_window_list(window, cx);
+                            }
+                        })),
+                ),
+            )
             .child(
                 action_row().child(
                     secondary("save-workspace", cx)

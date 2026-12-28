@@ -4,7 +4,7 @@ use gpui_kit::component::{
     Sizable,
     button::ButtonVariants,
     checkbox::Checkbox,
-    input::{Input, InputContentType, InputState},
+    input::{Input, InputContentType, InputEvent, InputState},
     menu::{DropdownMenu, PopupMenuItem},
     scroll::ScrollableElement,
 };
@@ -26,8 +26,10 @@ use super::asset_tree::{edited_tags, favorite, tag_input};
 use super::controls::*;
 use super::{Target, Workbench};
 use crate::assets::{UNGROUPED, asset_metadata};
+use crate::jump_settings::{EntryIdentity, GroupRoute};
 
 const CREATE_FIELD_HEIGHT: f32 = 32.;
+const ASSET_FORM_MAX_HEIGHT: f32 = 680.;
 const AUTH_METHODS: [(AuthMethod, &str); 3] = [
     (AuthMethod::Password, "Password"),
     (AuthMethod::PrivateKey, "PrivateKey"),
@@ -50,6 +52,7 @@ fn parse_optional_seconds(value: &str) -> Result<Option<u32>, ()> {
 pub(super) enum Operation {
     SaveAsset(Option<String>),
     AddAssetInGroup(String),
+    CreateJump(String),
     MoveAsset(String),
     RemoveAsset { id: String, name: String },
     CreateGroup,
@@ -63,6 +66,7 @@ impl Operation {
         match self {
             Self::SaveAsset(Some(_)) => "编辑连接资产",
             Self::SaveAsset(None) | Self::AddAssetInGroup(_) => "新增连接资产",
+            Self::CreateJump(_) => "新增 SSH 跳板",
             Self::MoveAsset(_) => "移动连接资产",
             Self::RemoveAsset { .. } => "删除连接资产",
             Self::CreateGroup => "新建分组",
@@ -77,12 +81,21 @@ impl Operation {
     }
 
     fn creates_asset(&self) -> bool {
-        matches!(self, Self::SaveAsset(None) | Self::AddAssetInGroup(_))
+        matches!(self, Self::SaveAsset(None) | Self::AddAssetInGroup(_) | Self::CreateJump(_))
     }
+}
+
+#[derive(Clone)]
+pub(super) enum JumpChoice {
+    Saved(Option<String>),
+    Direct,
+    GroupDefault,
+    Entry(EntryIdentity),
 }
 
 pub(super) struct AssetEditor {
     operation: Option<Operation>,
+    advanced_expanded: bool,
     name: Entity<InputState>,
     address: Entity<InputState>,
     host: Entity<InputState>,
@@ -94,11 +107,13 @@ pub(super) struct AssetEditor {
     private_key_path: Entity<InputState>,
     managed_private_key: Entity<InputState>,
     key_picker: Option<Task<()>>,
-    jump: Entity<InputState>,
+    jump: JumpChoice,
     connect_timeout: Entity<InputState>,
     keepalive: Entity<InputState>,
     passphrase: Entity<InputState>,
     password: Entity<InputState>,
+    sudo_password: Entity<InputState>,
+    sudo_units: Entity<InputState>,
     secrets: AssetSecrets,
     method: AuthMethod,
     previous: Option<ConnectionAsset>,
@@ -117,8 +132,9 @@ impl AssetEditor {
     }
 
     pub(super) fn new(window: &mut Window, cx: &mut Context<Workbench>) -> Self {
-        Self {
+        let editor = Self {
             operation: None,
+            advanced_expanded: false,
             name: cx.new(|cx| InputState::new(window, cx)),
             address: cx.new(|cx| InputState::new(window, cx).placeholder("ssh user@host[:port]")),
             host: cx.new(|cx| InputState::new(window, cx)),
@@ -131,10 +147,14 @@ impl AssetEditor {
                 .new(|cx| InputState::new(window, cx).placeholder("本机私钥绝对路径")),
             managed_private_key: cx.new(|cx| InputState::new(window, cx)),
             key_picker: None,
-            jump: cx.new(|cx| InputState::new(window, cx).placeholder("已添加的跳板 host[:port]")),
+            jump: JumpChoice::Direct,
             connect_timeout: cx.new(|cx| InputState::new(window, cx).placeholder("默认")),
             keepalive: cx.new(|cx| InputState::new(window, cx).placeholder("30")),
             passphrase: cx.new(|cx| InputState::new(window, cx).masked(true)),
+            sudo_password: cx.new(|cx| InputState::new(window, cx).masked(true)),
+            sudo_units: cx.new(|cx| {
+                InputState::new(window, cx).placeholder("例如 nginx.service，多个服务用逗号分隔")
+            }),
             password: cx.new(|cx| InputState::new(window, cx).masked(true)),
             secrets: AssetSecrets::default(),
             method: AuthMethod::Password,
@@ -146,11 +166,110 @@ impl AssetEditor {
             save_focus: cx.focus_handle(),
             restore_focus: None,
             scroll: ScrollHandle::new(),
+        };
+        for field in [&editor.group, &editor.address, &editor.host, &editor.port, &editor.username] {
+            cx.subscribe(field, |_, _, _: &InputEvent, cx| cx.notify()).detach();
         }
+        editor
     }
 }
 
 impl Workbench {
+    pub(super) fn begin_new_jump(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.suspended_asset_editor.is_some() {
+            return;
+        }
+        if self.asset_editor.is_open() {
+            let child = AssetEditor::new(window, cx);
+            self.suspended_asset_editor = Some(std::mem::replace(&mut self.asset_editor, child));
+        }
+        self.show_asset_editor(
+            Operation::CreateJump(format!("native-{:032x}", rand::random::<u128>())),
+            window,
+            cx,
+        );
+    }
+
+    pub(super) fn set_editor_jump(&mut self, choice: JumpChoice, cx: &mut Context<Self>) {
+        if self.asset_editor.is_open() {
+            self.asset_editor.jump = choice;
+            self.asset_editor.error = None;
+            cx.notify();
+        }
+    }
+
+    pub(super) fn editor_route_target(&self, cx: &gpui_kit::App) -> Option<ConnectionAsset> {
+        let editor = &self.asset_editor;
+        let target = if editor.operation.as_ref()?.creates_asset() {
+            Target::validate(&editor.host.read(cx).value(), &editor.port.read(cx).value(), &editor.username.read(cx).value())
+        } else {
+            Target::parse_quick(&editor.address.read(cx).value())
+        }.ok()?;
+        Some(asset_metadata(
+            editor.previous.as_ref().map_or_else(String::new, |asset| asset.id.clone()),
+            editor.name.read(cx).value().to_string(),
+            target.host, target.port, target.username, editor.group.read(cx).value().trim().to_owned(),
+        ))
+    }
+
+    fn resolve_editor_jump(&self, asset: &ConnectionAsset) -> Result<Option<String>, String> {
+        let assets = &self.asset_book.entries().assets;
+        match &self.asset_editor.jump {
+            JumpChoice::Saved(value) => Ok(value.clone()),
+            JumpChoice::Direct => Ok(None),
+            JumpChoice::GroupDefault => {
+                match self.asset_book.jump_settings()?.default_for(&asset.group) {
+                    Some((_, GroupRoute::Jump(entry))) => super::jump::checked_choice(assets, asset, entry).map(Some),
+                    _ => Ok(None),
+                }
+            }
+            JumpChoice::Entry(entry) => super::jump::checked_choice(assets, asset, entry).map(Some),
+        }
+    }
+
+    fn asset_route_field(&self, theme: WorkspaceTheme, cx: &mut Context<Self>) -> impl IntoElement {
+        let choice = &self.asset_editor.jump;
+        let label = match choice {
+            JumpChoice::Saved(None) | JumpChoice::Direct => "直连".to_owned(),
+            JumpChoice::Saved(Some(value)) => format!("已保存 · {value}"),
+            JumpChoice::GroupDefault => {
+                let group = self.asset_editor.group.read(cx).value();
+                match self.asset_book.jump_settings() {
+                    Ok(settings) => settings.default_for(group.trim()).map_or_else(
+                        || "分组未设默认跳板 · 直连".into(),
+                        |(source, _)| format!("沿用「{source}」的默认路径"),
+                    ),
+                    Err(_) => "无法读取分组默认值".into(),
+                }
+            }
+            JumpChoice::Entry(entry) => entry.resolve(&self.asset_book.entries().assets)
+                .map_or_else(|| "所选跳板已变更，请重新选择".into(), |asset| asset.name.clone()),
+        };
+        div().flex().min_w_0().flex_1().flex_wrap().items_center().gap_2()
+            .child(div().flex().items_center().gap_2()
+                .child(icon(IconName::Network, 16., theme.accent))
+                .child(super::jump_center::presentation::label("连接路径", theme).font_weight(FontWeight::SEMIBOLD)))
+            .child(super::jump_center::presentation::label(label, theme).text_color(theme.muted))
+            .child(secondary("choose-asset-jump", cx).label("选择跳板")
+                .on_click(cx.listener(|view, _, window, cx| view.open_jump_center(super::jump_center::Page::Choose, window, cx))))
+    }
+
+    fn editor_path_preview(&self, theme: WorkspaceTheme, cx: &gpui_kit::App) -> Option<gpui_kit::Div> {
+        use super::jump_center::presentation::{route_track, warning};
+        self.editor_route_target(cx).and_then(|mut asset| {
+            asset.jump_host = match self.resolve_editor_jump(&asset) {
+                Ok(path) => path,
+                Err(error) => return Some(warning(error, theme).mx_3().mb_2()),
+            };
+            asset.jump_host.as_ref()?;
+            Some(match super::jump::preview_hops(&self.asset_book.entries().assets, &asset) {
+                Ok(hops) => div().mx_3().mb_2().px_3().py_2().rounded(px(6.)).bg(theme.panel)
+                    .child(route_track(&asset, &hops, theme)),
+                Err(error) => warning(error, theme).mx_3().mb_2(),
+            })
+        })
+    }
+
     pub(super) fn show_asset_editor(
         &mut self,
         operation: Operation,
@@ -179,7 +298,8 @@ impl Workbench {
         }
         let name = existing.map_or_else(String::new, |asset| asset.name.clone());
         let creating = operation.creates_asset();
-        let destination = creating.then(|| self.form.target(cx).ok()).flatten();
+        let destination = (creating && !matches!(operation, Operation::CreateJump(_)))
+            .then(|| self.form.target(cx).ok()).flatten();
         let address = existing
             .map(Target::from_asset)
             .map_or_else(String::new, |target| format!("ssh {}", target.title()));
@@ -219,6 +339,37 @@ impl Workbench {
         });
         editor.favorite = existing.is_some_and(favorite);
         editor.method = existing.map_or(AuthMethod::Password, |asset| asset.auth_method.clone());
+        let services = match (existing, &self.identity_store) {
+            (Some(asset), Ok(store)) if matches!(operation, Operation::SaveAsset(_)) => {
+                match myshelltool_desktop::auth::ServiceCredential::for_asset(store, asset)
+                    .services()
+                {
+                    Ok(units) => units,
+                    Err(_) => {
+                        self.window_notice =
+                            Some("本机 sudo 配置无法读取，已保留原数据并停止编辑。".into());
+                        cx.notify();
+                        return;
+                    }
+                }
+            }
+            _ => String::new(),
+        };
+        editor.sudo_password.update(cx, |input, cx| {
+            input.set_value("", window, cx);
+            input.set_placeholder(
+                if services.is_empty() {
+                    "独立密码，不使用 SSH 登录密码"
+                } else {
+                    "已保存，留空保留原密码"
+                },
+                window,
+                cx,
+            );
+        });
+        editor
+            .sudo_units
+            .update(cx, |input, cx| input.set_value(services, window, cx));
         editor.secrets = AssetSecrets::load(existing);
         let private_key = existing
             .and_then(|asset| asset.private_key_path.clone())
@@ -229,21 +380,13 @@ impl Workbench {
         editor
             .secrets
             .set_local_private_key_path(editor.private_key_path.read(cx).value().to_string());
-        let jump = existing
-            .and_then(|asset| asset.jump_host.clone())
-            .unwrap_or_default();
-        editor.jump.update(cx, |input, cx| {
-            input.set_placeholder(
-                if creating {
-                    "host 或 host:port，留空直连"
-                } else {
-                    "已添加的跳板 host[:port]"
-                },
-                window,
-                cx,
-            );
-            input.set_value(jump, window, cx);
-        });
+        editor.jump = if matches!(operation, Operation::CreateJump(_)) {
+            JumpChoice::Direct
+        } else if creating {
+            JumpChoice::GroupDefault
+        } else {
+            JumpChoice::Saved(existing.and_then(|asset| asset.jump_host.clone()))
+        };
         let timeout = existing
             .and_then(|asset| asset.connect_timeout_secs)
             .map(|value| value.to_string())
@@ -310,13 +453,14 @@ impl Workbench {
         editor.restore_focus = creating.then(|| window.focused(cx)).flatten();
         editor.scroll.set_offset(point(px(0.), px(0.)));
         let focus = match operation {
-            Operation::SaveAsset(_) | Operation::AddAssetInGroup(_) => editor.name.focus_handle(cx),
+            Operation::SaveAsset(_) | Operation::AddAssetInGroup(_) | Operation::CreateJump(_) => editor.name.focus_handle(cx),
             Operation::CreateGroup
             | Operation::CreateSubgroup(_)
             | Operation::RenameGroup(_)
             | Operation::MoveAsset(_) => editor.group.focus_handle(cx),
             _ => editor.cancel_focus.clone(),
         };
+        editor.advanced_expanded = false;
         editor.operation = Some(operation);
         focus.focus(window, cx);
         cx.notify();
@@ -334,9 +478,18 @@ impl Workbench {
         self.asset_editor
             .password
             .update(cx, |input, cx| input.set_value("", window, cx));
+        self.asset_editor
+            .sudo_password
+            .update(cx, |input, cx| input.set_value("", window, cx));
+        self.asset_editor
+            .sudo_units
+            .update(cx, |input, cx| input.set_value("", window, cx));
         self.asset_editor.operation = None;
         self.asset_editor.error = None;
-        if let Some(focus) = self.asset_editor.restore_focus.take() {
+        if let Some(parent) = self.suspended_asset_editor.take() {
+            self.asset_editor = parent;
+            self.asset_editor.modal_focus.focus(window, cx);
+        } else if let Some(focus) = self.asset_editor.restore_focus.take() {
             focus.focus(window, cx);
         }
         cx.notify();
@@ -349,10 +502,19 @@ impl Workbench {
         let Some(operation) = self.asset_editor.operation.clone() else {
             return;
         };
-        match self.apply_asset_operation(operation, cx) {
+        match self.apply_asset_operation(operation.clone(), cx) {
             Ok(()) => {
                 self.publish_assets_changed(cx);
                 self.close_asset_editor(window, cx);
+                if let Operation::CreateJump(id) = operation
+                    && let Some(asset) = crate::jump_settings::unique_asset(&self.asset_book.entries().assets, &id)
+                {
+                    if self.asset_editor.is_open() {
+                        self.asset_editor.jump = JumpChoice::Entry(EntryIdentity::of(asset));
+                    } else {
+                        self.open_jump_center(super::jump_center::Page::Entries, window, cx);
+                    }
+                }
             }
             Err(error) => {
                 self.asset_editor.error = Some(error);
@@ -371,7 +533,7 @@ impl Workbench {
             || self.asset_editor.method != AuthMethod::PrivateKey
             || !matches!(
                 self.asset_editor.operation,
-                Some(Operation::SaveAsset(_) | Operation::AddAssetInGroup(_))
+                Some(Operation::SaveAsset(_) | Operation::AddAssetInGroup(_) | Operation::CreateJump(_))
             )
         {
             return;
@@ -443,12 +605,13 @@ impl Workbench {
     ) -> Result<(), String> {
         let group = self.asset_editor.group.read(cx).value().trim().to_owned();
         match operation {
-            operation @ (Operation::SaveAsset(_) | Operation::AddAssetInGroup(_)) => {
+            operation @ (Operation::SaveAsset(_) | Operation::AddAssetInGroup(_) | Operation::CreateJump(_)) => {
                 let creating = operation.creates_asset();
-                let id = if let Operation::SaveAsset(id) = operation {
-                    id
-                } else {
-                    None
+                let as_jump_only = matches!(operation, Operation::CreateJump(_));
+                let id = match operation {
+                    Operation::SaveAsset(id) => id,
+                    Operation::CreateJump(id) => Some(id),
+                    _ => None,
                 };
                 let name = self.asset_editor.name.read(cx).value().trim().to_owned();
                 if name.is_empty() || name.chars().any(char::is_control) {
@@ -456,7 +619,7 @@ impl Workbench {
                 }
                 validate_group(&group, true)?;
                 let previous = self.asset_editor.previous.clone();
-                if id.is_some() && previous.is_none() {
+                if !creating && previous.is_none() {
                     return Err("资产已删除，请刷新后重试。".into());
                 }
                 if previous
@@ -510,15 +673,24 @@ impl Workbench {
                     asset.status = previous.status.clone();
                 }
                 asset.auth_method = self.asset_editor.method.clone();
-                let jump = self.asset_editor.jump.read(cx).value().trim().to_owned();
-                asset.jump_host = (!jump.is_empty()).then_some(jump);
+                asset.jump_host = self.resolve_editor_jump(&asset)?;
                 asset.connect_timeout_secs =
                     parse_optional_seconds(&self.asset_editor.connect_timeout.read(cx).value())
                         .map_err(|_| "连接超时请留空或填写大于 0 的秒数。")?;
                 asset.keepalive_interval_secs =
                     parse_optional_seconds(&self.asset_editor.keepalive.read(cx).value())
                         .map_err(|_| "保活间隔请留空或填写大于 0 的秒数。")?;
-                super::jump::validate_jump_setting(&self.asset_book.entries().assets, &asset)?;
+                let path_changed = previous.as_ref().is_none_or(|old|
+                    Target::from_asset(old) != Target::from_asset(&asset) || old.jump_host != asset.jump_host);
+                if path_changed {
+                    if let Some(previous) = &previous {
+                        self.guard_jump_change(previous, false)?;
+                    }
+                    super::jump::validate_jump_setting(&self.asset_book.entries().assets, &asset)?;
+                }
+                if creating || resets_credentials {
+                    super::jump_center::guard_duplicate_jump_endpoint(self.asset_book.entries(), &asset)?;
+                }
                 if asset.auth_method == AuthMethod::PrivateKey {
                     let value = self.asset_editor.private_key_path.read(cx).value();
                     let path = value.trim();
@@ -563,6 +735,12 @@ impl Workbench {
                         previous,
                         credentials,
                     },
+                    &self.asset_editor.sudo_units.read(cx).value(),
+                    &zeroize::Zeroizing::new(
+                        self.asset_editor.sudo_password.read(cx).text().to_string(),
+                    ),
+                    as_jump_only,
+                    (!creating && path_changed) || matches!(self.asset_editor.jump, JumpChoice::GroupDefault),
                 )
             }
             Operation::RemoveAsset { id, .. } => {
@@ -573,6 +751,7 @@ impl Workbench {
                     .filter(|asset| asset.id == id)
                     .ok_or("未找到要删除的资产。")?;
                 let identity = self.identity_store.as_ref().map_err(Clone::clone)?;
+                self.guard_jump_change(previous, true)?;
                 self.asset_book.delete_asset(identity, previous)
             }
             Operation::MoveAsset(id) => {
@@ -602,12 +781,14 @@ impl Workbench {
             }
             Operation::RenameGroup(old) => {
                 validate_group(&group, false)?;
-                self.asset_book.change(move |book| {
+                self.asset_book.change_with_jump_settings(move |book, settings| {
+                    super::jump_center::guard_group_change(settings, &old)?;
                     rename_asset_group(book, &old, &group)
                         .map_err(|_| "无法重命名分组，请检查新路径。".into())
                 })
             }
-            Operation::DissolveGroup(old) => self.asset_book.change(move |book| {
+            Operation::DissolveGroup(old) => self.asset_book.change_with_jump_settings(move |book, settings| {
+                super::jump_center::guard_group_change(settings, &old)?;
                 dissolve_asset_group(book, &old).map_err(|_| "无法解散分组。".into())
             }),
         }
@@ -628,15 +809,14 @@ impl Workbench {
         let close_focus = editor.close_focus.clone();
         let destructive = operation.destructive();
         let creating = operation.creates_asset();
+        let asset_form = creating || matches!(operation, Operation::SaveAsset(Some(_)));
         let viewport = window.viewport_size();
         let size = dialog_size(viewport, DIALOG_WIDTH);
-        let max_height = if creating {
-            (viewport.height - px(32.)).max(px(0.))
-        } else {
-            size.height
-        };
+        let form_height = (viewport.height - px(32.))
+            .min(px(ASSET_FORM_MAX_HEIGHT))
+            .max(px(0.));
         let (close_id, close_label) = if creating {
-            ("close-new-asset", "关闭新增连接资产")
+            ("close-new-asset", if matches!(operation, Operation::CreateJump(_)) { "关闭新增 SSH 跳板" } else { "关闭新增连接资产" })
         } else {
             ("close-asset-editor", "关闭资产操作")
         };
@@ -644,6 +824,11 @@ impl Workbench {
             primary("apply-asset-change").danger()
         } else {
             primary("apply-asset-change")
+        };
+        let cancel = if asset_form {
+            quiet("cancel-asset-change", theme.muted, cx)
+        } else {
+            secondary("cancel-asset-change", cx)
         };
         Some(
             Dialog::new(cx)
@@ -670,7 +855,8 @@ impl Workbench {
                     DialogPopup::new()
                         .w(size.width)
                         .max_w_full()
-                        .max_h(max_height)
+                        .when(asset_form, |popup| popup.h(form_height))
+                        .when(!asset_form, |popup| popup.max_h(size.height))
                         .overflow_hidden()
                         .border_1()
                         .border_color(theme.border)
@@ -693,6 +879,9 @@ impl Workbench {
                         .child(
                             div()
                                 .id("asset-editor-fields")
+                                .when(asset_form, |body| {
+                                    body.flex_1().role(Role::Region).aria_label("连接资产表单")
+                                })
                                 .min_h_0()
                                 .overflow_y_scroll()
                                 .flex()
@@ -702,8 +891,6 @@ impl Workbench {
                                 .py_4()
                                 .when(creating, |body| {
                                     body.gap_3()
-                                        .role(Role::Region)
-                                        .aria_label("连接资产表单")
                                         .child(self.new_asset_fields(size.width < px(460.), cx))
                                 })
                                 .when(!creating, |body| {
@@ -712,24 +899,24 @@ impl Workbench {
                                         size.width < px(460.),
                                         cx,
                                     ))
-                                    .children(
-                                        editor.error.clone().map(|error| {
-                                            div()
-                                                .id("asset-operation-error")
-                                                .role(Role::Alert)
-                                                .aria_label(error.clone())
-                                                .text_size(px(TEXT_SMALL))
-                                                .text_color(theme.danger)
-                                                .child(error)
-                                        }),
-                                    )
+                                })
+                                .when(!asset_form, |body| {
+                                    body.children(editor.error.clone().map(|error| {
+                                        div()
+                                            .id("asset-operation-error")
+                                            .role(Role::Alert)
+                                            .aria_label(error.clone())
+                                            .text_size(px(TEXT_SMALL))
+                                            .text_color(theme.danger)
+                                            .child(error)
+                                    }))
                                 })
                                 .vertical_scrollbar(&editor.scroll),
                         )
-                        .when(creating, |popup| {
+                        .when(asset_form, |popup| {
                             popup.children(editor.error.clone().map(|error| {
                                 div()
-                                    .id("new-asset-error")
+                                    .id("asset-form-error")
                                     .role(Role::Alert)
                                     .aria_label(error.clone())
                                     .flex_shrink_0()
@@ -744,8 +931,9 @@ impl Workbench {
                         })
                         .child(
                             dialog_footer(theme)
+                                .when(asset_form, |footer| footer.justify_between())
                                 .child(
-                                    secondary("cancel-asset-change", cx)
+                                    cancel
                                         .label("取消")
                                         .h(px(DIALOG_ACTION_HEIGHT))
                                         .px_4()
@@ -763,6 +951,7 @@ impl Workbench {
                                     })
                                     .h(px(DIALOG_ACTION_HEIGHT))
                                     .px_4()
+                                    .when(asset_form, |button| button.min_w(px(100.)))
                                     .track_focus(&editor.save_focus)
                                     .on_click(cx.listener(
                                         |view, _, window, cx| view.commit_asset_editor(window, cx),
@@ -840,7 +1029,7 @@ impl Workbench {
                     ))
                     .child(self.asset_auth_fields(false, cx))
                     .child(note(credential_hint.into()))
-                    .child(self.network_fields(compact, theme))
+                    .child(self.advanced_asset_fields(compact, theme, cx))
             }
             Operation::CreateGroup => body
                 .child(note(
@@ -1011,7 +1200,70 @@ impl Workbench {
                 favorite,
             ))
             .child(credentials)
-            .child(self.network_fields(compact, theme))
+            .child(self.advanced_asset_fields(compact, theme, cx))
+    }
+
+    fn advanced_asset_fields(
+        &self,
+        compact: bool,
+        theme: WorkspaceTheme,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let expanded = self.asset_editor.advanced_expanded;
+        let chevron = if expanded {
+            IconName::ChevronDown
+        } else {
+            IconName::ChevronRight
+        };
+        div()
+            .flex()
+            .flex_col()
+            .flex_shrink_0()
+            .rounded(px(RADIUS))
+            .border_1()
+            .border_color(theme.border)
+            .bg(theme.panel_alt)
+            .child(div().flex().flex_wrap().items_center().px_2().gap_2().min_h(px(44.))
+                .child(self.asset_route_field(theme, cx))
+                .child(secondary("asset-advanced-settings", cx)
+                    .flex_shrink_0()
+                    .accessibility_label("高级设置")
+                    .aria_expanded(expanded)
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .child(icon(chevron, 14., theme.muted)),
+                    )
+                    .label("高级设置")
+                    .on_click(cx.listener(|view, _, _, cx| {
+                        view.asset_editor.advanced_expanded = !view.asset_editor.advanced_expanded;
+                        cx.notify();
+                    })),
+            ))
+            .children(self.editor_path_preview(theme, cx))
+            .when(expanded, |section| {
+                section.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_4()
+                        .border_t_1()
+                        .border_color(theme.border)
+                        .p_3()
+                        .child(self.sudo_fields(theme))
+                        .child(self.network_fields(compact, theme)),
+                )
+            })
+    }
+
+    fn sudo_fields(&self, theme: WorkspaceTheme) -> impl IntoElement {
+        div().flex().flex_col().gap_2().flex_shrink_0()
+            .child(section_heading("MCP 服务管理（可选）",theme))
+            .child(editor_input("sudo 密码",Input::new(&self.asset_editor.sudo_password).content_type(InputContentType::Password),theme))
+            .child(editor_field("允许自动管理的服务",&self.asset_editor.sudo_units,theme))
+            .child(div().text_color(theme.muted).child("仅本机加密保存。MCP 授权中选择「本机代用」后，可自动启停、重启或重载指定服务。清空服务和密码后保存可移除凭据。"))
     }
 
     fn network_fields(&self, compact: bool, theme: WorkspaceTheme) -> impl IntoElement {
@@ -1022,7 +1274,6 @@ impl Workbench {
             .gap_2()
             .flex_shrink_0()
             .child(section_heading("网络设置（可选）", theme))
-            .child(editor_field("跳板机", &editor.jump, theme))
             .child(asset_field_row(
                 compact,
                 editor_field("连接超时（秒）", &editor.connect_timeout, theme),

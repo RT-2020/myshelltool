@@ -6,6 +6,17 @@ use std::{
 };
 use zeroize::Zeroizing;
 
+// Existing profiles without the access-mode field retain per-session approval.
+fn legacy_approval_profile() -> Profile {
+    let profile = Profile::new();
+    std::fs::create_dir_all(&profile.path).unwrap();
+    std::fs::write(profile.path.join("native-mcp-scope.json"), serde_json::to_vec(&serde_json::json!({
+        "schema":1,"revision":"a".repeat(32),"allowedGroups":[],"allowedTags":[],
+        "deniedAssetIds":[],"allowLocalFs":false,"denyAll":false
+    })).unwrap()).unwrap();
+    profile
+}
+
 fn await_frame(harness: &mut Harness, label: &str) {
     let deadline = Instant::now() + Duration::from_secs(8);
     loop {
@@ -179,7 +190,7 @@ fn mcp_scope_panel_filters_catalog_keeps_removed_exclusions_and_confirms_reset()
     harness.click("编辑附加授权范围");
     await_frame(&mut harness, "清空附加限制");
     harness.click("清空附加限制");
-    assert!(harness.has_accessibility_text("逐次审批仍保留"));
+    await_frame(&mut harness, "确认清空附加限制");
     harness.click("取消本次确认");
     assert!(
         matches!(store.current().state, McpScopeState::Configured(ref policy) if policy.is_restricted())
@@ -411,7 +422,7 @@ fn mcp_ssh_exec_reviews_target_and_command_before_running_on_the_saved_asset() {
     use myshelltool_desktop::transport::fixture;
     use serde_json::json;
 
-    let profile = Profile::new();
+    let profile = legacy_approval_profile();
     let mut harness = Harness::open(&profile);
     let (fixture, send) = start_saved_asset_mcp(&mut harness, false);
     let asset = current_asset(&mut harness, &send, 2);
@@ -462,7 +473,7 @@ fn mcp_service_control_requires_local_opt_in_and_discards_each_sudo_input() {
     const SUDO_INPUT: &str = "本次 sudo 密码";
     const PASSWORD: &str = "fixturesudopassword";
     const WRONG_PASSWORD: &str = "syntheticwrongpassword";
-    let profile = Profile::new();
+    let profile = legacy_approval_profile();
     let mut harness = Harness::open(&profile);
     let (fixture, send) = start_saved_asset_mcp(&mut harness, false);
     let asset = current_asset(&mut harness, &send, 2);
@@ -662,7 +673,7 @@ fn mcp_editor_write_waits_for_separate_gui_save_before_reporting_written() {
     use myshelltool_desktop::transport::fixture;
     const DOCUMENT: &str = "/demo/review-sample.txt";
     const ORIGINAL: &[u8] = b"Original sample prose.\n";
-    let profile = Profile::new();
+    let profile = legacy_approval_profile();
     let mut harness = Harness::open(&profile);
     harness
         .test
@@ -839,7 +850,7 @@ fn mcp_gui_file_approval_waits_for_verified_loopback_sftp_upload() {
         b"reviewed sample\n",
     )
     .unwrap();
-    let profile = Profile::new();
+    let profile = legacy_approval_profile();
     let mut harness = Harness::open(&profile);
     harness
         .test
@@ -985,7 +996,7 @@ fn mcp_gui_file_approval_waits_for_verified_loopback_sftp_upload() {
 fn mcp_scope_uses_virtual_clicks_to_sample_capacity_and_approve_a_real_host_fingerprint() {
     use serde_json::json;
     const PAGE_PATH: &str = "/demo/mcp-page.txt";
-    let profile = Profile::new();
+    let profile = legacy_approval_profile();
     let mut harness = Harness::open(&profile);
     harness
         .test
@@ -1229,6 +1240,11 @@ fn mcp_saved_grant_reuses_gui_then_opens_background_only_after_authorization() {
     h.test
         .simulate_window_resize(h.window, size(px(1250.), px(1820.)));
     h.click("编辑附加授权范围");
+    await_frame(&mut h, "全部授权 · 开");
+    h.click("全部授权 · 开");
+    await_frame(&mut h, "全部授权 · 关");
+    h.click("全部授权 · 关");
+    h.click("sudo · 不提权");
     await_frame(&mut h, "仅免密");
     h.click("仅免密");
     h.click("保存授权范围");
@@ -1291,6 +1307,9 @@ fn mcp_saved_grant_reuses_gui_then_opens_background_only_after_authorization() {
         h.update(|view, window, cx| view.open_mcp(window, cx));
         await_frame(h, "编辑附加授权范围");
         h.click("编辑附加授权范围");
+        let current = if label == "服务器认证" { "sudo · 仅免密" } else { "sudo · 服务器认证" };
+        await_frame(h, current);
+        h.click(current);
         await_frame(h, label);
         h.click(label);
         h.click("保存授权范围");
@@ -1299,7 +1318,7 @@ fn mcp_saved_grant_reuses_gui_then_opens_background_only_after_authorization() {
         await_frame(h, "已保存范围");
         h.click("关闭 MCP 面板");
     };
-    change_policy(&mut h, "有效认证");
+    change_policy(&mut h, "服务器认证");
     let stale = await_reply(&mut h, call(8, &asset, "whoami", false), "old grant");
     assert!(stale.contains("isError"));
     let asset = list(&mut h, 9, "server");
@@ -1308,7 +1327,7 @@ fn mcp_saved_grant_reuses_gui_then_opens_background_only_after_authorization() {
     h.click("批准并执行命令");
     let reply = await_reply(&mut h, request, "server-authorized sudo");
     assert!(reply.contains("server-authorized-account"));
-    change_policy(&mut h, "普通权限");
+    change_policy(&mut h, "不提权");
     let asset = list(&mut h, 11, "disabled");
     let reply = await_reply(&mut h, call(12, &asset, "whoami", true), "sudo disabled");
     assert!(reply.contains("未允许本次托管 sudo"));
@@ -1320,7 +1339,7 @@ fn mcp_saved_grant_reuses_gui_then_opens_background_only_after_authorization() {
 #[test]
 fn mcp_shell_managed_service_uses_one_local_password_and_never_passes_it_to_mcp() {
     use serde_json::json;
-    let profile = Profile::new();
+    let profile = legacy_approval_profile();
     let mut h = Harness::open(&profile);
     let (fixture, send) = start_saved_asset_mcp(&mut h, false);
     let asset = current_asset(&mut h, &send, 2);
@@ -1350,4 +1369,48 @@ fn mcp_shell_managed_service_uses_one_local_password_and_never_passes_it_to_mcp(
     assert_eq!(fixture.sudo_input_attempts_for_test(), 1);
     let audit = fs::read_to_string(profile.path.join("mcp-secrets/audit.json")).unwrap();
     assert!(!audit.contains("fixturesudopassword"));
+}
+
+#[test]
+fn saved_service_credential_runs_only_listed_service_without_prompt() {
+    use serde_json::json;
+    use myshelltool_desktop::auth::ServiceCredential;
+    let profile = Profile::new();
+    let mut h = Harness::open(&profile);
+    let (fixture, send) = start_saved_asset_mcp(&mut h, true);
+    h.read(|view, _| {
+        let asset = view.asset_book.entries().assets.iter().find(|a|a.id=="saved-maintenance-loopback").unwrap();
+        let store = view.identity_store.as_ref().unwrap();
+        ServiceCredential::edit(store, Some(asset), Some(asset), "sample.service", "fixturesudopassword", ||Ok(())).unwrap();
+    });
+    let list = |h:&mut Harness,id:u64| {
+        let request=send(json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":{"name":"list_assets","arguments":{}}}));
+        let response=await_reply(h,request,"automatic listing");
+        let message=response.lines().filter_map(|line|line.strip_prefix("data: ")).filter_map(|line|serde_json::from_str::<serde_json::Value>(line).ok()).find(|v|v["id"]==id).unwrap();
+        let data:serde_json::Value=serde_json::from_str(message["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(data["count"],1);
+        data["assets"][0].clone()
+    };
+    h.test.simulate_window_resize(h.window, size(px(1250.), px(1820.)));
+    h.click("编辑附加授权范围");
+    await_frame(&mut h,"sudo · 不提权");
+    h.click("sudo · 不提权");
+    h.click("本机代用");
+    h.click("保存授权范围");
+    await_frame(&mut h,"确认保存范围变更");
+    h.click("确认保存范围变更");
+    await_frame(&mut h,"已保存范围");
+    h.click("关闭 MCP 面板");
+    let asset=list(&mut h,3);
+    assert_eq!(asset["sudo"],"saved");
+    for (id,command,allowed) in [(4,"sudo systemctl restart other.service",false),(5,"sudo whoami",false),(6,"sudo systemctl restart sample.service",true)] {
+        let request=send(json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":{"name":"ssh_exec","arguments":{"asset_id":asset["id"],"command":command,"intent":"synthetic service review"}}}));
+        let reply=await_reply(&mut h, request, "saved service");
+        assert_eq!(reply.contains("verifiedService"),allowed);
+        assert!(!reply.contains("fixturesudopassword"));
+    }
+    assert_eq!(fixture.sudo_input_attempts_for_test(),1);
+    for file in ["mcp-secrets/audit.json","connection-assets.json","native-mcp-scope.json"] {
+        assert!(!fs::read_to_string(profile.path.join(file)).unwrap().contains("fixturesudopassword"));
+    }
 }

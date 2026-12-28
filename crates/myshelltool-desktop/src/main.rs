@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod assets;
+mod jump_settings;
 mod installation;
 mod preferences;
 mod ui;

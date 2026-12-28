@@ -64,6 +64,151 @@ impl<'de> Deserialize<'de> for Pins {
     }
 }
 
+/// Local-only service permission. The secret never crosses the desktop library boundary.
+pub struct ServiceCredential {
+    store: IdentityStore,
+    key: String,
+}
+
+impl ServiceCredential {
+    pub fn for_asset(store: &IdentityStore, asset: &myshelltool_core::ConnectionAsset) -> Self {
+        use sha2::{Digest, Sha256};
+        let mut digest = Sha256::new();
+        for field in [
+            &asset.id,
+            &asset.host,
+            &asset.username,
+            &asset.port.to_string(),
+            asset.jump_host.as_ref().unwrap_or(&String::new()),
+        ] {
+            digest.update((field.len() as u64).to_le_bytes());
+            digest.update(field.as_bytes());
+        }
+        Self {
+            store: store.clone(),
+            key: format!("sudo-{:x}", digest.finalize()),
+        }
+    }
+
+    fn read(&self) -> Result<Option<Zeroizing<String>>, String> {
+        let dir = self.store.0.join("sudo-credentials");
+        verify_directory(&dir)?;
+        let path = dir.join(format!("{}.cred", self.key));
+        read_dpapi_credential(&path, MAX_CREDENTIAL_BYTES)
+    }
+
+    pub fn services(&self) -> Result<String, String> {
+        self.read()?.map_or_else(
+            || Ok(String::new()),
+            |raw| {
+                let (units, _) = raw.split_once('\n').ok_or("本机 sudo 配置无效。")?;
+                Self::validate_units(units)?;
+                Ok(units.to_owned())
+            },
+        )
+    }
+
+    fn validate_units(units: &str) -> Result<(), String> {
+        if units.is_empty() || units.len() > 1024 {
+            return Err("请指定允许自动管理的 .service 服务，最多 1024 字节。".into());
+        }
+        for unit in units.split(',') {
+            crate::transport::service_control_command(
+                unit,
+                crate::transport::ServiceAction::Restart,
+            )?;
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "mcp")]
+    pub(crate) fn password_for(&self, unit: &str) -> Result<Zeroizing<String>, &'static str> {
+        let raw = self
+            .read()
+            .map_err(|_| "本机 sudo 配置不可读。")?
+            .ok_or("请先在资产中配置 sudo 密码。")?;
+        let (units, password) = raw.split_once('\n').ok_or("本机 sudo 配置无效。")?;
+        if Self::validate_units(units).is_err() || !units.split(',').any(|allowed| allowed == unit)
+        {
+            return Err("该服务不在资产的 sudo 服务清单中。");
+        }
+        crate::transport::validate_sudo_password(password)?;
+        Ok(Zeroizing::new(password.to_owned()))
+    }
+
+    pub fn edit<T>(
+        store: &IdentityStore,
+        previous: Option<&myshelltool_core::ConnectionAsset>,
+        next: Option<&myshelltool_core::ConnectionAsset>,
+        units: &str,
+        password: &str,
+        commit: impl FnOnce() -> Result<T, String>,
+    ) -> Result<T, String> {
+        let old = previous.map(|a| Self::for_asset(store, a));
+        let new = next.map(|a| Self::for_asset(store, a));
+        let changed = old.as_ref().map(|c| &c.key) != new.as_ref().map(|c| &c.key);
+        let previous_value = old.as_ref().map(Self::read).transpose()?.flatten();
+        let units = units
+            .trim()
+            .replace('，', ",")
+            .split(',')
+            .map(str::trim)
+            .collect::<Vec<_>>()
+            .join(",");
+        if !password.is_empty() {
+            crate::transport::validate_sudo_password(password)?;
+        }
+        let value = if units.is_empty() && password.is_empty() {
+            None
+        } else {
+            Self::validate_units(&units)?;
+            let password = if password.is_empty() {
+                if changed {
+                    return Err("连接身份已变化，请重新输入 sudo 密码或清空服务清单。".into());
+                }
+                previous_value
+                    .as_ref()
+                    .and_then(|v| v.split_once('\n'))
+                    .map(|(_, p)| p)
+                    .ok_or("请输入独立的 sudo 密码。")?
+            } else {
+                password
+            };
+            crate::transport::validate_sudo_password(password)?;
+            Some(Zeroizing::new(format!("{units}\n{password}")))
+        };
+        if changed
+            && let Some(new) = &new
+            && new.read()?.is_some()
+        {
+            return Err("目标已有本机 sudo 配置，已停止覆盖。".into());
+        }
+        if previous_value.is_none() && value.is_none() {
+            return commit();
+        }
+        let dir = store.0.join("sudo-credentials");
+        verify_directory(&dir)?;
+        let secrets = SecretStore::new(dir, Box::new(DpapiCodec));
+        let mut ids = old
+            .iter()
+            .chain(new.iter())
+            .map(|c| c.key.as_str())
+            .collect::<Vec<_>>();
+        ids.dedup();
+        secrets.with_rollback(&ids, || {
+            if (changed || value.is_none())
+                && let Some(old) = &old
+            {
+                secrets.delete(&old.key)?;
+            }
+            if let (Some(new), Some(value)) = (&new, value) {
+                secrets.save(&new.key, &value)?;
+            }
+            commit()
+        })
+    }
+}
+
 impl IdentityStore {
     /// Callers supply the same isolated directory used for the native asset book.
     /// Opening the store does not create files or touch the existing desktop client's data.

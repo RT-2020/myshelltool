@@ -70,9 +70,9 @@ impl Setup {
     }
 }
 
-fn validate_relay(host: &str, relay: u16, mount: u16) -> Result<(), String> {
+fn valid_relay_host(host: &str) -> bool {
     // Native ProxyJump accepts only a hostname or IPv4 as the jump identifier.
-    let valid_host = host.len() <= 253
+    host.len() <= 253
         && host.split('.').all(|label| {
             (1..=63).contains(&label.len())
                 && !label.starts_with('-')
@@ -80,8 +80,11 @@ fn validate_relay(host: &str, relay: u16, mount: u16) -> Result<(), String> {
                 && label
                     .bytes()
                     .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
-        });
-    if !valid_host || relay == 0 || mount == 0 || relay == mount {
+        })
+}
+
+fn validate_relay(host: &str, relay: u16, mount: u16) -> Result<(), String> {
+    if !valid_relay_host(host) || relay == 0 || mount == 0 || relay == mount {
         return Err("请输入 relay 主机名或 IPv4 地址，并使用两个不同的非零端口。".into());
     }
     Ok(())
@@ -206,6 +209,18 @@ pub(super) enum AssetResult {
 }
 
 impl JumpDraft {
+    pub(super) fn set_operator_host(&mut self, host: &str) -> Result<(), String> {
+        if !valid_relay_host(host) {
+            return Err("请输入运维电脑使用的主机名或 IPv4 地址。".into());
+        }
+        self.host = host.to_ascii_lowercase();
+        Ok(())
+    }
+
+    pub(super) fn endpoint(&self) -> String {
+        format!("{}:{}", self.host, self.port)
+    }
+
     fn new(
         runtime: &GatewayRuntimeConfig,
         key: AcceptedHostKey,
@@ -277,7 +292,7 @@ impl JumpDraft {
         &self,
         root: &Path,
         reuse_matching: bool,
-    ) -> Result<AssetResult, String> {
+    ) -> Result<(AssetResult, String), String> {
         let identities = IdentityStore::new(root.to_path_buf())?;
         let destination = endpoint(&self.host, self.port)?;
         require_pin(&identities, &destination, &self.key)?;
@@ -312,7 +327,7 @@ impl JumpDraft {
         if let Some(asset) = existing {
             if reuse_matching && self.matches_existing(asset, &identities)? {
                 require_pin(&identities, &destination, &self.key)?;
-                return Ok(AssetResult::Reused);
+                return Ok((AssetResult::Reused, asset.id.clone()));
             }
             return Err("已有同地址与端口的资产，无法直接沿用。请核对账号、密钥和允许的目标，向导不会覆盖。".into());
         }
@@ -322,14 +337,14 @@ impl JumpDraft {
             return Err("网关资产标识已存在，请重试。".into());
         }
         let asset = ConnectionAsset {
-            id,
+            id: id.clone(),
             name: format!("网关 {}", self.host),
             host: self.host.clone(),
             port: self.port,
             username: "gateway".into(),
             auth_method: AuthMethod::PrivateKey,
             private_key_path: None,
-            group: "网关".into(),
+            group: String::new(),
             tags: std::iter::once(GATEWAY_TAG.into())
                 .chain(
                     self.targets
@@ -359,7 +374,7 @@ impl JumpDraft {
                 },
             },
         )
-        .map(|_| AssetResult::Created)
+        .map(|_| (AssetResult::Created, id))
         .map_err(|_| "无法安全保存网关资产或托管私钥，现有资产已保留。".into())
     }
 }
@@ -381,15 +396,65 @@ pub fn verify_jump_target(asset: &ConnectionAsset, host: &str, port: u16) -> Res
     let ip = host
         .parse()
         .map_err(|_| "网关跳板目标须使用明确的 IP 地址。")?;
+    let rules = gateway_rules(asset)?;
+    if !rules.iter().any(|rule| rule.allows(ip, port)) {
+        return Err("下一跳地址或端口不在网关允许的范围内，连接未开始。".into());
+    }
+    Ok(())
+}
+
+fn gateway_rules(asset: &ConnectionAsset) -> Result<Vec<TargetRule>, String> {
     let rules: Vec<_> = asset
         .tags
         .iter()
         .filter_map(|tag| tag.strip_prefix(SCOPE_PREFIX))
         .collect();
-    let rules = restricted_targets(rules.into_iter())?;
-    if !rules.iter().any(|rule| rule.allows(ip, port)) {
-        return Err("下一跳地址或端口不在网关允许的范围内，连接未开始。".into());
+    restricted_targets(rules.into_iter())
+}
+
+pub fn gateway_scope(asset: &ConnectionAsset) -> Result<(), String> {
+    gateway_rules(asset).map(|_| ())
+}
+
+pub fn review_legacy_gateway_scope(
+    asset: &mut ConnectionAsset,
+    identities: &IdentityStore,
+    fingerprint: &str,
+    authorized_public_key: &str,
+    targets: &str,
+) -> Result<(), String> {
+    if asset.username != "gateway" || asset.auth_method != AuthMethod::PrivateKey
+        || !asset.tags.iter().any(|tag| tag == GATEWAY_TAG)
+        || asset.tags.iter().any(|tag| tag.starts_with(SCOPE_PREFIX))
+        || asset.private_key_path.is_some() || asset.credential_id.is_some()
+        || asset.passphrase_credential_id.is_some() || asset.jump_host.is_some()
+    {
+        return Err("只能为缺少范围的专用网关补录，没有改动原记录。".into());
     }
+    let end = endpoint(&asset.host, asset.port)?;
+    let fingerprint = fingerprint.trim();
+    if fingerprint.is_empty()
+        || !identities.trusted_hosts()?.iter().any(|pin| pin.endpoint == end && pin.key.fingerprint == fingerprint)
+    {
+        return Err("管理员提供的网关指纹与本机已信任的入口不符。".into());
+    }
+    let id = asset.private_key_credential_id.as_ref().ok_or("原入口缺少托管私钥。")?;
+    if id != &format!("{}:private_key", asset.id) {
+        return Err("托管私钥的引用与原入口不符。".into());
+    }
+    let private = identities.read_protected(id)?.ok_or("原入口的托管私钥不可用。")?;
+    let actual = keys::decode_private_key(&private, None).map_err(|_| "无法核对托管私钥的公开身份。")?;
+    let expected = public_key(authorized_public_key.trim())?;
+    if actual.public_key().key_data() != expected.key_data() {
+        return Err("管理员提供的授权公钥与原入口不符。".into());
+    }
+    if targets.len() > 4096 {
+        return Err("允许目标内容过长。".into());
+    }
+    let values: Vec<_> = targets.split(|c: char| c == ',' || c == '，' || c.is_whitespace())
+        .filter(|value| !value.is_empty()).collect();
+    let rules = restricted_targets(values.into_iter())?;
+    asset.tags.extend(display_rules(&rules).into_iter().map(|rule| format!("{SCOPE_PREFIX}{rule}")));
     Ok(())
 }
 

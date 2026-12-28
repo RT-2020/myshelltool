@@ -6,9 +6,90 @@ use myshelltool_desktop::auth::{
     AcceptedHostKey, AuthMethod, Authentication, IdentityStore, PrivateKeySource, SecretSource,
 };
 use myshelltool_desktop::transport::{JumpHost, NetworkSettings, RemoteForwardConfig};
-use std::{path::Path, rc::Rc};
+use std::{collections::{HashMap, HashSet, VecDeque}, path::Path, rc::Rc};
 
 use super::Target;
+
+pub(super) fn reference(asset: &ConnectionAsset) -> String {
+    format!("{}:{}", asset.host, asset.port)
+}
+
+// Walk configured edges, including those in a chain that cannot currently connect.
+pub(super) fn dependents<'a>(
+    assets: &'a [ConnectionAsset],
+    hop: &ConnectionAsset,
+) -> Vec<&'a ConnectionAsset> {
+    Dependencies::new(assets).for_entry(hop)
+}
+
+pub(super) struct Dependencies<'a>(HashMap<(String, u16), Vec<&'a ConnectionAsset>>);
+
+impl<'a> Dependencies<'a> {
+    pub fn new(assets: &'a [ConnectionAsset]) -> Self {
+        let mut edges = HashMap::<_, Vec<_>>::new();
+        for asset in assets {
+            if let Some((host, port)) = jump_host_of(asset).and_then(|value| parse_jump_host(value).ok()) {
+                edges.entry((normalized_host(&host), port)).or_default().push(asset);
+            }
+        }
+        Self(edges)
+    }
+
+    pub fn for_entry(&self, hop: &ConnectionAsset) -> Vec<&'a ConnectionAsset> {
+        let mut pending = VecDeque::from([(normalized_host(&hop.host), hop.port)]);
+        let mut visited = HashSet::new();
+        let mut ids = HashSet::from([hop.id.as_str()]);
+        let mut result = Vec::new();
+        while let Some(next) = pending.pop_front() {
+            if !visited.insert(next.clone()) { continue; }
+            for &asset in self.0.get(&next).into_iter().flatten() {
+                if !ids.insert(&asset.id) { continue; }
+                pending.push_back((normalized_host(&asset.host), asset.port));
+                result.push(asset);
+            }
+        }
+        result
+    }
+}
+
+pub(super) fn checked_choice(
+    assets: &[ConnectionAsset],
+    target: &ConnectionAsset,
+    entry: &crate::jump_settings::EntryIdentity,
+) -> Result<String, String> {
+    let hop = entry.resolve(assets).ok_or("所选跳板的身份已变化，请重新选择。")?;
+    let value = reference(hop);
+    let mut proposed = target.clone();
+    proposed.jump_host = Some(value.clone());
+    validate_jump_setting(assets, &proposed)?;
+    let chain = scoped_route(assets, &value, &Target::from_asset(target))?;
+    if chain.last().is_none_or(|resolved| resolved.id != hop.id) {
+        return Err("跳板引用无法唯一匹配所选入口。".into());
+    }
+    Ok(value)
+}
+
+pub(super) fn path_label(
+    assets: &[ConnectionAsset],
+    target: &ConnectionAsset,
+) -> Result<String, String> {
+    let mut steps = vec!["本机".to_owned()];
+    steps.extend(preview_hops(assets, target)?.into_iter().map(|hop| {
+        format!("{}（{}）", hop.name, Target::from_asset(hop).title())
+    }));
+    steps.push(Target::from_asset(target).title());
+    Ok(steps.join(" → "))
+}
+
+pub(super) fn preview_hops<'a>(
+    assets: &'a [ConnectionAsset],
+    target: &ConnectionAsset,
+) -> Result<Vec<&'a ConnectionAsset>, String> {
+    jump_host_of(target).map_or_else(
+        || Ok(Vec::new()),
+        |value| scoped_route(assets, value, &Target::from_asset(target)),
+    )
+}
 
 pub(super) fn normalized_host(host: &str) -> String {
     host.parse::<std::net::IpAddr>()

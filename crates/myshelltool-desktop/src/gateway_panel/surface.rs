@@ -335,17 +335,22 @@ impl GatewayPanel {
                     .on_click(cx.listener(move |panel, _, window, cx| panel.select_relay(secret, window, cx)))
             }))))
             .when(!is_import, |body| {
-                body.child(field(
-                    "relay 主机名或 IPv4 地址",
-                    &self.host,
-                    theme,
-                    disabled,
-                ))
+                body.child(row().items_end()
+                    .child(field("relay 主机名或 IPv4 地址", &self.host, theme, disabled))
+                    .child(pointer_button("gateway-mount-address-toggle").small().outline()
+                        .label(if self.separate_operator_host { "使用同一地址" } else { "区分两端地址" })
+                        .disabled_with_cursor(disabled)
+                        .on_click(cx.listener(|panel, _, _, cx| {
+                            panel.separate_operator_host = !panel.separate_operator_host;
+                            cx.notify();
+                        }))))
                 .child(
                     row()
                         .child(field("控制端口 · 跳板机连入", &self.relay_port, theme, disabled))
                         .child(field("挂载端口 · 运维电脑连入", &self.mount_port, theme, disabled)),
                 )
+                .when(self.separate_operator_host, |body| body
+                    .child(field("挂载地址 · 运维电脑连入", &self.operator_host, theme, disabled)))
                 .child(field(
                     "允许的目标（IP 或 CIDR 加端口，以逗号分隔）",
                     &self.targets,
@@ -407,6 +412,7 @@ impl GatewayPanel {
         cx: &mut Context<Self>,
     ) -> Div {
         let info = review.overview();
+        let mount_endpoint = review.jump().map_or_else(|| info.gateway.clone(), |jump| jump.endpoint());
         let can_save_jump = matches!(review, Review::Secret(_));
         let origin = match review {
             Review::Export(_) if self.use_relay_secret => {
@@ -429,7 +435,7 @@ impl GatewayPanel {
             .child(
                 div().flex().flex_col().gap(px(6.)).rounded_md().bg(theme.panel_alt).p(px(10.))
                     .child(review_item("gateway-relay-identity", "relay 主机身份", &info.relay, &info.relay_key, theme))
-                    .child(review_item("gateway-server-identity", "网关主机身份", &info.gateway, &info.gateway_key, theme))
+                    .child(review_item("gateway-server-identity", "挂载端口的网关身份", &mount_endpoint, &info.gateway_key, theme))
                     .child(Label::new(format!("挂载账号 {} · relay 监听地址 {}", info.relay_username, info.bind)).text_sm())
                     .child(Label::new("允许转发的 IP 网段与端口").text_sm().text_color(theme.muted))
                     .children(info.targets.iter().enumerate().map(|(index, rule)| {

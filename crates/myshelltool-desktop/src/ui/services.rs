@@ -1,6 +1,8 @@
+#[cfg(any(feature = "mcp", feature = "sync"))]
+use gpui_kit::AnyElement;
+use gpui_kit::Context;
 #[cfg(feature = "mcp")]
 use gpui_kit::Entity;
-use gpui_kit::{AnyElement, Context};
 #[cfg(any(feature = "mcp", feature = "sync"))]
 use gpui_kit::{AppContext, IntoElement, Window};
 
@@ -51,28 +53,6 @@ fn verified_mcp_session(view: &Workbench, id: usize) -> Option<&super::Session> 
 }
 
 impl Workbench {
-    pub(super) fn service_buttons(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
-        #[cfg(any(feature = "mcp", feature = "sync"))]
-        {
-            use super::controls::icon_button;
-            use gpui_kit::assets::IconName;
-            vec![
-                #[cfg(feature = "sync")]
-                icon_button("open-sync", IconName::CloudUpload, "资产同步", cx)
-                    .on_click(cx.listener(|view, _, window, cx| view.open_sync(window, cx)))
-                    .into_any_element(),
-                #[cfg(feature = "mcp")]
-                icon_button("open-mcp", IconName::Cable, "MCP", cx)
-                    .on_click(cx.listener(|view, _, window, cx| view.open_mcp(window, cx)))
-                    .into_any_element(),
-            ]
-        }
-        #[cfg(not(any(feature = "mcp", feature = "sync")))]
-        {
-            let _ = cx;
-            Vec::new()
-        }
-    }
     #[cfg(feature = "sync")]
     pub(super) fn ensure_sync_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         use myshelltool_desktop::sync_panel::{SyncPanel, SyncPanelEvent};
@@ -115,7 +95,7 @@ impl Workbench {
         }
     }
 
-    #[cfg(feature = "sync")]
+    #[cfg(all(feature = "sync", test))]
     pub(super) fn open_sync(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.ensure_sync_panel(window, cx);
         if let Some(panel) = &self.sync_panel {

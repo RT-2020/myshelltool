@@ -296,12 +296,138 @@ impl Harness {
 }
 
 #[test]
+fn jump_role_hides_only_the_explicit_entry_and_preserves_the_catalogue() {
+    use crate::assets::asset_metadata;
+    use super::jump_center::Page;
+    let profile = Profile::new();
+    let mut h = Harness::open(&profile);
+    h.update(|view, _, cx| {
+        let mut business = asset_metadata("business".into(), "Target for jump".into(),
+            "target.invalid".into(), 22, "ops".into(), "业务".into());
+        business.jump_host = Some("shared.invalid:22".into());
+        let shared = asset_metadata("shared".into(), "Shared connection".into(),
+            "shared.invalid".into(), 22, "ops".into(), "跳板测试".into());
+        view.asset_book.change(|book| {
+            book.assets.extend([business, shared]);
+            Ok(())
+        }).unwrap();
+        view.publish_assets_changed(cx);
+    });
+    h.click("网关与跳板");
+    assert!(h.has_accessibility_text("Shared connection"));
+    h.click("详情");
+    assert!(h.has_accessibility_text("当前角色 · 兼用"));
+    let path = profile.path.join("connection-assets.json");
+    let assets_before = fs::read(&path).unwrap();
+    h.click("仅作跳板");
+    assert!(h.has_accessibility_text("当前角色 · 仅作跳板"));
+    h.click_button_by_id("关闭", "close-jump-center");
+    h.update(|view, _, _| {
+        assert!(view.jump_only(&view.asset_book.entries().assets[1]));
+        let result = view.search_connections("Shared").remove(0);
+        assert!(result.label.ends_with("跳板"));
+    });
+    assert_eq!(fs::read(&path).unwrap(), assets_before);
+    drop(h);
+    let mut h = Harness::open(&profile);
+    h.update(|view, window, cx| {
+        assert!(view.jump_only(&view.asset_book.entries().assets[1]));
+        view.open_jump_center(Page::Role("shared".into()), window, cx);
+    });
+    h.click("兼作跳板");
+    assert!(h.has_accessibility_text("当前角色 · 兼用"));
+    assert_eq!(fs::read(&path).unwrap(), assets_before);
+}
+
+#[test]
+fn jump_batch_keeps_confirmation_visible_when_the_preview_scrolls() {
+    use crate::assets::asset_metadata;
+    use super::jump_center::Page;
+
+    let profile = Profile::new();
+    let mut h = Harness::open(&profile);
+    VisualTestContext::from_window(h.window, &h.test)
+        .simulate_window_resize(h.window, size(px(514.), px(470.)));
+    h.update(|view, window, cx| {
+        view.asset_book.change(|book| {
+            book.assets.push(asset_metadata(
+                "fixture-jump".into(), "Fixture SSH jump".into(),
+                "jump.invalid".into(), 22, "ops".into(), String::new(),
+            ));
+            for index in 0..8 {
+                let mut host = asset_metadata(
+                    format!("target-{index}"), format!("Target {index}"),
+                    format!("target-{index}.invalid"), 22, "ops".into(), "Fixture group".into(),
+                );
+                if index == 0 {
+                    host.jump_host = Some("jump.invalid:22".into());
+                }
+                book.assets.push(host);
+            }
+            Ok(())
+        }).unwrap();
+        view.publish_assets_changed(cx);
+        view.open_jump_center(Page::Group("Fixture group".into()), window, cx);
+    });
+    h.click("设置为直连");
+    h.click("应用到所选主机");
+    assert!(h.has_accessibility_text("当前路径"));
+    assert!(h.has_accessibility_text("拟用路径"));
+    assert!(h.has_accessibility_text("已选 0 台主机"));
+    h.click("选择");
+    assert!(h.has_accessibility_text("已选 1 台主机"));
+    let confirm = h.button_center("确认更新路径");
+    let position = h.button_center("取消选择");
+    VisualTestContext::from_window(h.window, &h.test).simulate_event(gpui_kit::ScrollEvent {
+        position,
+        delta: gpui_kit::ScrollDelta::Pixels(point(px(0.), px(-500.))),
+        ..Default::default()
+    });
+    assert_eq!(h.button_center("确认更新路径"), confirm);
+    h.click("确认更新路径");
+    assert!(h.read(|view, _| view.asset_book.entries().assets[1].jump_host.is_none()));
+}
+
+#[test]
+fn cancelling_inline_jump_creation_keeps_the_target_editor() {
+    use super::{asset_editor::Operation, jump_center::Page};
+    let profile = Profile::new();
+    let mut h = Harness::open(&profile);
+    h.update(|view, window, cx| {
+        view.show_asset_editor(Operation::SaveAsset(None), window, cx);
+        view.open_jump_center(Page::Choose, window, cx);
+    });
+    h.click("新增 SSH 跳板");
+    assert!(h.has_accessibility_text("新增 SSH 跳板"));
+    h.click("关闭新增 SSH 跳板");
+    assert!(h.has_accessibility_text("新增连接资产"));
+    assert!(!profile.path.join("connection-assets.json").exists());
+}
+
+#[test]
 fn new_asset_dialog_keeps_actions_visible_and_saves_the_validated_destination() {
     use super::Target;
     use super::asset_editor::Operation;
 
     let profile = Profile::new();
     let mut harness = Harness::open(&profile);
+    let scroll_form = |harness: &mut Harness, delta| {
+        let position = harness
+            .update(|_, window, _| window.harness_region_center("连接资产表单"))
+            .expect("asset form scroll area");
+        VisualTestContext::from_window(harness.window, &harness.test).simulate_event(
+            gpui_kit::ScrollEvent {
+                position,
+                delta: gpui_kit::ScrollDelta::Pixels(point(px(0.), px(delta))),
+                ..Default::default()
+            },
+        );
+        harness.draw();
+    };
+    let sudo_field = |harness: &mut Harness| {
+        harness.draw();
+        harness.update(|_, window, _| window.harness_input_center("sudo 密码"))
+    };
     harness.update(|view, window, cx| {
         view.form.fill(
             &Target {
@@ -329,6 +455,15 @@ fn new_asset_dialog_keeps_actions_visible_and_saves_the_validated_destination() 
         .expect("asset name input");
     assert_eq!(harness.cursor_at(input), CursorStyle::IBeam);
     assert!(harness.has_accessibility_text("新增连接资产"));
+    assert!(sudo_field(&mut harness).is_none());
+    harness.click("高级设置");
+    scroll_form(&mut harness, -300.);
+    assert!(sudo_field(&mut harness).is_some());
+    assert_eq!(harness.button_center("关闭新增连接资产"), close);
+    assert_eq!(harness.button_center("确认"), confirm);
+    scroll_form(&mut harness, 600.);
+    harness.click("高级设置");
+    assert!(sudo_field(&mut harness).is_none());
     harness.click("确认");
     assert!(harness.has_accessibility_text("请输入有效的资产名称。"));
     assert!(harness.read(|view, _| view.asset_book.entries().assets.is_empty()));
@@ -379,7 +514,18 @@ fn new_asset_dialog_keeps_actions_visible_and_saves_the_validated_destination() 
     let save = harness.button_center("保存");
     assert!(name.x < address.x && name.y == address.y);
     assert!(close.y < name.y && name.y < save.y && cancel.y == save.y && save.y < px(600.));
+    assert!(sudo_field(&mut harness).is_none());
+    harness.click("高级设置");
+    scroll_form(&mut harness, -300.);
+    assert!(sudo_field(&mut harness).is_some());
+    assert_eq!(harness.button_center("关闭资产操作"), close);
+    assert_eq!(harness.button_center("保存"), save);
+    scroll_form(&mut harness, 600.);
+    harness.click("高级设置");
+    assert!(sudo_field(&mut harness).is_none());
 
+    VisualTestContext::from_window(harness.window, &harness.test)
+        .simulate_click(name, Modifiers::default());
     harness.keys("ctrl-a");
     harness.test.simulate_input(harness.window, "Renamed asset");
     harness.click("保存");
@@ -558,7 +704,8 @@ fn isolated_workbench_has_no_startup_sync_and_exposes_only_the_disabled_panel() 
     assert!(h.read(|view, cx| {
         view.sync_panel.is_none() && view.desktop.blocks_automatic_sync(owner, cx)
     }));
-    h.click("资产同步");
+    h.click("设置");
+    h.click_button_by_id("同步", "settings-sync");
     assert!(h.read(|view, cx| {
         view.sync_panel.is_some() && view.desktop.blocks_automatic_sync(owner, cx)
     }));
@@ -713,7 +860,10 @@ fn named_asset_windows_restore_explicitly_without_connecting_and_keep_per_window
                 .update(cx, |view, cx| view.set_summary_collapsed(true, window, cx));
         })
         .unwrap();
-    harness.update(|view, window, cx| view.cycle_theme(window, cx));
+    harness.click("设置");
+    harness.click_button_by_id("外观", "settings-appearance");
+    harness.click("浅色");
+    harness.click("保存设置");
     harness.draw();
     first
         .update(&mut harness.test, |root, _, cx| {

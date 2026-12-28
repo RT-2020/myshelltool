@@ -7,7 +7,7 @@ mod identity;
 pub(crate) use dpapi::DpapiCodec;
 #[cfg(any(feature = "mcp", all(feature = "gateway", windows)))]
 pub(crate) use identity::read_bounded;
-pub use identity::{IdentityStore, TrustedHost};
+pub use identity::{IdentityStore, ServiceCredential, TrustedHost};
 #[cfg(any(feature = "mcp", all(feature = "gateway", windows)))]
 pub(crate) use identity::{read_dpapi_credential, verify_directory, verify_entry};
 

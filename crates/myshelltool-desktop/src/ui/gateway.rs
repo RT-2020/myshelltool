@@ -19,8 +19,10 @@ pub(super) fn is_gateway_target(asset: &ConnectionAsset, target: &Target) -> boo
 
 #[cfg(all(feature = "gateway", windows))]
 impl super::Workbench {
-    pub(super) fn open_gateway(
+    pub(super) fn open_gateway_for_jump(
         &mut self,
+        select_for_editor: bool,
+        source: Option<myshelltool_desktop::gateway_discovery::Candidate>,
         window: &mut gpui_kit::Window,
         cx: &mut gpui_kit::Context<Self>,
     ) {
@@ -40,10 +42,22 @@ impl super::Workbench {
             let runtime = self.runtime.handle().clone();
             let panel = cx.new(|cx| GatewayPanel::new(runtime, directory, window, cx));
             self.gateway_events = Some(cx.subscribe(&panel, |view, _, event, cx| match event {
-                GatewayPanelEvent::AssetsChanged => {
+                GatewayPanelEvent::AssetSaved { id, select_for_editor, source } => {
                     if view.asset_book.refresh().is_err() {
                         view.window_notice = Some("网关资产已保存，但无法刷新当前工作台。");
                     } else {
+                        if let Some(candidate) = source
+                            && let Err(error) = view.link_discovered_relay(id, candidate)
+                        {
+                            view.jump_center.error = Some(error);
+                            view.window_notice = Some("入口已保存，局域网网关关联未写入。可在发现页重新关联。");
+                        }
+                        if *select_for_editor
+                            && let Some(asset) = crate::jump_settings::unique_asset(&view.asset_book.entries().assets, id)
+                        {
+                            let entry = crate::jump_settings::EntryIdentity::of(asset);
+                            view.set_editor_jump(super::asset_editor::JumpChoice::Entry(entry), cx);
+                        }
                         view.publish_assets_changed(cx);
                     }
                     cx.notify();
@@ -52,7 +66,7 @@ impl super::Workbench {
             self.gateway_panel = Some(panel);
         }
         if let Some(panel) = &self.gateway_panel {
-            panel.update(cx, |view, cx| view.show(window, cx));
+            panel.update(cx, |view, cx| view.show(select_for_editor, source, window, cx));
         }
     }
 }

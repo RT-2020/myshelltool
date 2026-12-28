@@ -10,15 +10,14 @@ mod socks5;
 mod ssh_handler;
 mod tunnel;
 
+pub(crate) use diagnostics::validate_sudo_password;
 pub use diagnostics::{
     DiagnosticClient, JournalQuery, ProcessListQuery, ProcessListSnapshot, ProcessRow, ProcessSort,
     ServiceAction, journal_query_command, port_listen_command, service_control_command,
     service_status_command,
 };
 #[cfg(all(feature = "mcp", feature = "desktop"))]
-pub(crate) use diagnostics::{
-    MAX_SUDO_PASSWORD_BYTES, SUDO_LOGGING_UNSAFE, validate_sudo_password,
-};
+pub(crate) use diagnostics::{MAX_SUDO_PASSWORD_BYTES, SUDO_LOGGING_UNSAFE};
 pub use jump::JumpHost;
 pub use remote_forward::{RemoteForwardConfig, RemoteForwardOptions, start_remote_forward};
 pub use tunnel::{LocalForwardOptions, TunnelClient, TunnelError, TunnelHandle, TunnelState};

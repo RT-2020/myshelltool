@@ -46,6 +46,7 @@ impl Workbench {
             && !self.has_inflight_file_work(cx)
             && !self.editor.read(cx).has_unsaved(cx)
             && !self.asset_editor.is_open()
+            && self.jump_center.page.is_none()
             && !self.asset_import.is_open()
             && self.settings.allows_upgrade(requested_here, cx)
             && self.handoff.is_none()
