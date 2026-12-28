@@ -1,5 +1,5 @@
 # myshelltool-relay 镜像发布（ghcr）——网关模式的公网挂载点容器。
-# tag 触发（与发版同步）+ 手动触发；Dockerfile 在 docker/relay/。
+# relay 镜像使用独立的 v* 标签，也可手动触发。Dockerfile 在 docker/relay/。
 name: docker-relay
 
 on:

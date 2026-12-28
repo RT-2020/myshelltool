@@ -391,7 +391,7 @@ impl Workbench {
             settings,
             brand: Arc::new(Image::from_bytes(
                 ImageFormat::Png,
-                include_bytes!("../../../src-tauri/icons/32x32.png").to_vec(),
+                include_bytes!("../assets/32x32.png").to_vec(),
             )),
             host_key_focus: cx.focus_handle(),
             reject_host_key_focus: cx.focus_handle(),

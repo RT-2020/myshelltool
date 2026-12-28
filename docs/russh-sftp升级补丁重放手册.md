@@ -23,7 +23,7 @@
    编译不过 aws-lc-sys，lib 测试不需要它们；正式升级在 CI 验证全量）；
 6. 验收：cargo test --lib **3 个 myshelltool_tests 全过**（GBK 往返/合法 UTF-8 透传/trybuf 线上往返）——
    这是 fork 的核心契约，任何 russh-sftp 版本升级前后都必须绿；
-7. 替换 third-party/russh-sftp 后跑 myshelltool 全量（npm run build + cargo check --tests + UI 5 套）。
+7. 替换 `third-party/russh-sftp` 后，按 [AGENTS.md](../AGENTS.md#构建与验证)运行 Windows 原生构建、桌面测试及 GPUI 无窗口工作台测试。
 
 ## 演练记录（2026-09-22，2.3.0 → 2.4.0）
 

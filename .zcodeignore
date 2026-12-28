@@ -1,6 +1,5 @@
 node_modules/
 dist/
-src-tauri/target/
 target/
 .claude/
 # codegraph 本地索引

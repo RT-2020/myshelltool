@@ -8,7 +8,7 @@ param(
 
 $ErrorActionPreference = 'Stop'
 $portable = (Resolve-Path -LiteralPath $PortableDirectory).Path
-$icon = (Get-Item -LiteralPath (Join-Path $PSScriptRoot '../../../src-tauri/icons/icon.ico')).FullName
+$icon = (Get-Item -LiteralPath (Join-Path $PSScriptRoot '../assets/icon.ico')).FullName
 $installer = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($OutputInstaller)
 $installerReport = "$installer.contents.txt"
 $installerHash = "$installer.sha256"

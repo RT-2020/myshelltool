@@ -24,7 +24,7 @@ $scratchName = "headless-workbench-$([Guid]::NewGuid().ToString('N'))"
 $scratch = Join-Path $target $scratchName
 $harness = Join-Path $scratch 'crates/harness'
 $library = Join-Path $scratch 'gpui'
-$icons = Join-Path $scratch 'src-tauri/icons'
+$assets = Join-Path $harness 'assets'
 $shaderDirectory = if ($env:GPUI_SHADERS_DIR) { $env:GPUI_SHADERS_DIR } else { Join-Path $target 'gpui-shaders-0.3.0/debug' }
 if (-not (Test-Path -LiteralPath (Join-Path $shaderDirectory 'quad_vs.cso') -PathType Leaf)) {
     throw '请先运行原生开发构建以生成 debug shader，或设置 GPUI_SHADERS_DIR。'
@@ -39,10 +39,10 @@ foreach ($name in @('CARGO_TARGET_DIR', 'GPUI_SHADERS_DIR', 'PATH', 'OPENSSL_DIR
     $original[$name] = [Environment]::GetEnvironmentVariable($name)
 }
 try {
-    New-Item -ItemType Directory -Path $harness,$icons -Force | Out-Null
+    New-Item -ItemType Directory -Path $harness,$assets -Force | Out-Null
     Copy-Item -LiteralPath (Join-Path $desktop 'src') -Destination (Join-Path $harness 'src') -Recurse
     Copy-Item -LiteralPath (Join-Path $desktop 'Cargo.lock') -Destination $harness
-    Copy-Item -LiteralPath (Join-Path $repository 'src-tauri/icons/32x32.png') -Destination $icons
+    Copy-Item -LiteralPath (Join-Path $desktop 'assets/32x32.png') -Destination $assets
     Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'workbench_smoke.rs') -Destination (Join-Path $harness 'src/ui/headless.rs')
     foreach ($module in @('editor_workbench', 'settings_workbench', 'cross_window_workbench', 'reconnect_workbench', 'layout_workbench', 'resource_monitor_workbench', 'terminal_links_workbench')) {
         $source = Join-Path $PSScriptRoot "$module.rs"

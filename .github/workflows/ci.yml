@@ -1,8 +1,3 @@
-# 构建守护（v1.7）：push master / PR 时验证「构建没坏」，不产出安装包。
-#
-# 比 release.yml 轻量很多——只跑前端编译检查 + Rust 类型检查 + core 单测，
-# 把破坏挡在发版之前。完整 Tauri 打包只在 tag 触发的 release.yml 跑。
-
 name: CI
 
 on:
@@ -12,166 +7,61 @@ on:
     branches: [master]
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 jobs:
   build:
+    name: Native desktop (Windows)
     runs-on: windows-latest
     steps:
-      - name: Checkout
-        uses: actions/checkout@v4
+      - uses: actions/checkout@v4
 
-      - name: Setup Node
-        uses: actions/setup-node@v4
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
         with:
-          # Vite 7 engines 要求 ^20.19.0 || >=22.12.0，且 Node 20 已 EOL；
-          # 用 22 与本地 24 同处兼容区间，避免浮动 20.x 恰好命中过旧小版本。
-          node-version: 22
-          cache: npm
+          workspaces: crates/myshelltool-desktop -> target
 
-      - name: Setup Rust
-        uses: dtolnay/rust-toolchain@stable
+      - name: Build native desktop
+        run: ./crates/myshelltool-desktop/scripts/Build-NativeDesktop.ps1
 
-      - name: Cache Rust target
-        uses: Swatinem/rust-cache@v2
+      - name: Desktop tests
+        run: ./crates/myshelltool-desktop/scripts/Build-NativeDesktop.ps1 -Action test
+
+      - name: Headless workbench tests
+        run: ./crates/myshelltool-desktop/tests/headless/Test-Workbench.ps1
+
+  shared-tests:
+    name: Core and gateway (${{ matrix.os }})
+    strategy:
+      matrix:
+        os: [windows-latest, ubuntu-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
         with:
-          # test:core 用 --manifest-path 跑，其 target 在 core 自己目录下，
-          # 不补这一行则 core 的编译产物从未被缓存（每次 CI 全量重编）。
           workspaces: |
-            src-tauri -> target
-            crates/myshelltool-core -> crates/myshelltool-core/target
+            crates/myshelltool-core -> target
+            crates/myshelltool-gateway -> target
 
-      - name: Install JS deps
-        run: npm ci
+      - name: Core tests
+        run: cargo test --locked --manifest-path crates/myshelltool-core/Cargo.toml
 
-      - name: Frontend build (Vite)
-        run: npm run build
+      - name: Gateway tests
+        run: cargo test --locked --manifest-path crates/myshelltool-gateway/Cargo.toml
 
-      - name: Core unit tests
-        run: npm run test:core
-
-      - name: Rust type check (cargo check)
-        working-directory: src-tauri
-        run: cargo check
-
-      # 依赖漏洞可见性（v0.20/S6）：非阻断报告（生成 cargo-audit 报告 + npm 高危清单）。
-      # 不阻断 = 只暴露不挡门；发现高危时按 Dependabot PR / 升级 runbook 处理。
-      - name: cargo audit (non-blocking report)
+      - name: Dependency audit
+        if: runner.os == 'Linux'
         continue-on-error: true
-        run: |
-          cargo install cargo-audit --locked 2>/dev/null || true
-          cargo audit --file src-tauri/Cargo.lock 2>&1 | tee cargo-audit.log || true
-          cargo audit --file crates/myshelltool-core/Cargo.lock 2>&1 | tee core-audit.log || true
-
-      - name: npm audit high (non-blocking report)
-        continue-on-error: true
-        run: npm audit --audit-level=high || true
-
-  # UI 回归测试（v0.19 起进 CI）：5 套 Playwright 脚本全量串行。
-  # public 仓库标准 runner 免费不限分钟（GitHub 官方计费政策），Windows runner
-  # 与本地开发环境一致，避免跨平台浏览器差异引入的 flaky。
-  ui-tests:
-    runs-on: windows-latest
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-
-      - name: Setup Node
-        uses: actions/setup-node@v4
-        with:
-          node-version: 22
-          cache: npm
-
-      - name: Install JS deps
-        run: npm ci
-
-      - name: Install Playwright Chromium
-        run: npx playwright install chromium
-
-      - name: Start Vite dev server
         shell: bash
-        # 后台驻留供后续步骤使用；日志落盘供失败时上传
-        run: npm run dev > vite-dev.log 2>&1 &
-
-      - name: Run UI tests
-        run: node scripts/wait-for-dev.mjs && npm run test:ui
-
-      - name: Capture failure screenshot
-        if: failure()
-        continue-on-error: true
-        run: node scripts/ci-failure-screenshot.mjs
-
-      - name: Upload failure artifacts
-        if: failure()
-        uses: actions/upload-artifact@v4
-        with:
-          name: ui-test-failure
-          path: |
-            vite-dev.log
-            tests/screenshots/
-          if-no-files-found: ignore
-
-  # 跨平台可移植性护栏（v0.20/N1）：只守门，不发布非 Windows 产物。
-  # macos-latest 近期多次出现排队满 15 分钟被 GitHub 自动取消导致整条 CI 误报失败
-  # （50005890078、51011090550、51323598552、51325184502，均 0 步骤执行），
-  # 因此常规 push/PR 仅运行 ubuntu-latest；macOS 验证改为手动 workflow_dispatch 按需触发。
-  portability-linux:
-    name: portability (ubuntu-latest)
-    runs-on: ubuntu-latest
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-
-      - name: Setup Rust
-        uses: dtolnay/rust-toolchain@stable
-
-      - name: Cache Rust target
-        uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: |
-            src-tauri -> target
-            crates/myshelltool-core -> crates/myshelltool-core/target
-
-      # Tauri 2 Linux 系统依赖（webkit2gtk-4.1 栈）
-      - name: Install Linux system deps
         run: |
-          sudo apt-get update
-          sudo apt-get install -y libglib2.0-dev libgtk-3-dev libwebkit2gtk-4.1-dev libsoup-3.0-dev libjavascriptcoregtk-4.1-dev
-
-      - name: Core unit tests
-        run: cargo test --manifest-path crates/myshelltool-core/Cargo.toml
-
-      - name: src-tauri compile check
-        working-directory: src-tauri
-        run: cargo check
-
-      - name: src-tauri tests (real run)
-        working-directory: src-tauri
-        run: cargo test
-
-  portability-macos:
-    name: portability (macos-latest, manual)
-    if: github.event_name == 'workflow_dispatch'
-    runs-on: macos-latest
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-
-      - name: Setup Rust
-        uses: dtolnay/rust-toolchain@stable
-
-      - name: Cache Rust target
-        uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: |
-            src-tauri -> target
-            crates/myshelltool-core -> crates/myshelltool-core/target
-
-      - name: Core unit tests
-        run: cargo test --manifest-path crates/myshelltool-core/Cargo.toml
-
-      - name: src-tauri compile check
-        working-directory: src-tauri
-        run: cargo check
-
-      - name: src-tauri tests (real run)
-        working-directory: src-tauri
-        run: cargo test
+          cargo install cargo-audit --locked
+          for crate in myshelltool-desktop myshelltool-core myshelltool-gateway; do
+            cargo audit --file "crates/$crate/Cargo.lock" || status=1
+          done
+          exit "${status:-0}"

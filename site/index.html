@@ -23,7 +23,7 @@
 <meta property="og:title" content="myshelltool — Windows 桌面 SSH 运维客户端（内嵌 MCP Server）">
 <meta property="og:description" content="连接资产、终端、SFTP、隧道、资源监控同屏；内嵌 MCP Server，让 Claude Code、Cursor、Cline 复用同一套连接与安全护栏。MIT 开源，Windows 10 / 11 x64，免费下载。">
 <meta property="og:image" content="assets/og-cover.png">
-<meta property="og:image:alt" content="myshelltool 主界面：左侧连接资产树，中间终端与远程文件列表，右侧资源监控曲线。">
+<meta property="og:image:alt" content="原生工作台中的 SSH 回环终端、SFTP 文件面板和会话摘要。">
 <meta property="og:image:width" content="1200">
 <meta property="og:image:height" content="630">
 <meta property="og:image:type" content="image/png">
@@ -32,23 +32,23 @@
 <meta name="twitter:title" content="myshelltool — Windows 桌面 SSH 运维客户端（内嵌 MCP Server）">
 <meta name="twitter:description" content="连接资产、终端、SFTP、隧道、资源监控同屏；内嵌 MCP Server，让 Claude Code、Cursor、Cline 复用同一套连接与安全护栏。MIT 开源，Windows 10 / 11 x64，免费下载。">
 <meta name="twitter:image" content="assets/og-cover.png">
-<meta name="twitter:image:alt" content="myshelltool 主界面截图与产品定位文案">
+<meta name="twitter:image:alt" content="原生工作台中的 SSH 回环和 SFTP 测试。">
 <script type="application/ld+json">
 {
   "@context": "https://schema.org",
   "@type": "SoftwareApplication",
   "name": "myshelltool",
-  "version": "0.21.4",
+  "version": "1.0.7",
   "applicationCategory": "DeveloperApplication",
   "operatingSystem": "Windows 10, Windows 11",
   "description": "Windows 桌面 SSH 运维客户端：连接资产、终端、SFTP、隧道、资源监控同屏；内嵌 MCP Server，让 Claude Code、Cursor、Cline 这类 AI 工具复用同一套连接与安全护栏。MIT 开源。",
   "license": "https://github.com/RT-2020/myshelltool/blob/master/LICENSE",
-  "downloadUrl": "https://github.com/RT-2020/myshelltool/releases/download/v0.21.4/myshelltool_0.21.4_x64-setup.exe",
+  "downloadUrl": "https://github.com/RT-2020/myshelltool/releases/download/native-v1.0.7/myshelltool-native-1.0.7-windows-x86_64-setup.exe",
   "offers": {
     "@type": "Offer",
     "price": "0",
     "priceCurrency": "CNY",
-    "url": "https://github.com/RT-2020/myshelltool/releases/download/v0.21.4/myshelltool_0.21.4_x64-setup.exe"
+    "url": "https://github.com/RT-2020/myshelltool/releases/download/native-v1.0.7/myshelltool-native-1.0.7-windows-x86_64-setup.exe"
   }
 }
 </script>
@@ -62,7 +62,7 @@
     <a class="brand" href="#top">
       <img src="assets/icon-128.png" width="28" height="28" alt="" class="brand-mark">
       <span class="brand-name">myshelltool</span>
-      <span class="brand-ver">v0.21.4</span>
+      <span class="brand-ver">v1.0.7</span>
     </a>
     <nav class="site-nav" aria-label="主导航">
       <a href="#capability">能力</a>
@@ -89,26 +89,26 @@
           让 Claude Code、Cursor、Cline 这类 AI 工具复用你已经信任过的连接与安全护栏。
         </p>
         <div class="hero-actions">
-          <a class="btn btn-primary" href="https://github.com/RT-2020/myshelltool/releases/download/v0.21.4/myshelltool_0.21.4_x64-setup.exe">
+          <a class="btn btn-primary" href="https://github.com/RT-2020/myshelltool/releases/download/native-v1.0.7/myshelltool-native-1.0.7-windows-x86_64-setup.exe">
             下载 Windows 安装包
-            <span class="btn-meta">v0.21.4 · 8.6 MB</span>
+            <span class="btn-meta">v1.0.7 · 24.3 MB</span>
           </a>
           <a class="btn-link" href="https://github.com/RT-2020/myshelltool">在 GitHub 查看源码</a>
         </div>
-        <p class="hero-note">另有便携版 zip。系统要求 Windows 10 / 11 x64；需要 WebView2 运行时（Windows 11 自带）。</p>
+        <p class="hero-note">另有便携版 zip。适用于 Windows x64。</p>
       </div>
 
       <figure class="hero-shot">
-        <button type="button" class="shot-zoom" id="openShot" aria-label="查看原始尺寸截图">
+        <button type="button" class="shot-zoom" id="openShot" aria-label="查看原生工作台截图">
           <picture>
             <source srcset="assets/workspace.webp" type="image/webp">
-            <img src="assets/workspace.png" width="1361" height="796"
-                 alt="myshelltool 主界面：左侧连接资产树，中间 Debian 终端与远程文件列表，右侧资源监控与会话摘要。"
+            <img src="assets/workspace.png" width="1147" height="730"
+                 alt="原生工作台：左侧连接资产，中间 SSH 终端和 SFTP 文件列表，右侧会话摘要。"
                  fetchpriority="high" decoding="async">
           </picture>
           <span class="shot-badge">原始尺寸</span>
         </button>
-        <figcaption>一次真实连接：终端、<code>/home/debian</code> 文件列表与右侧资源曲线同时刷新。</figcaption>
+        <figcaption>原生工作台的隔离测试。终端和 SFTP 连接本机回环服务。</figcaption>
       </figure>
     </div>
   </section>
@@ -116,9 +116,9 @@
   <!-- 2 · 证据条（附属）：可核对的硬指标 -->
   <section class="stats" aria-label="项目规模">
     <div class="shell stats-grid">
-      <div class="stat"><span class="stat-num">26</span><span class="stat-label">个 MCP 工具（16 只读 / 6 写控 / 4 执行）</span></div>
+      <div class="stat"><span class="stat-num">MCP</span><span class="stat-label">本机 Streamable HTTP 服务</span></div>
       <div class="stat"><span class="stat-num">4</span><span class="stat-label">跳上限的 ProxyJump 链</span></div>
-      <div class="stat"><span class="stat-num">31</span><span class="stat-label">个 GitHub Release</span></div>
+      <div class="stat"><span class="stat-num">x64</span><span class="stat-label">Windows 原生版</span></div>
       <div class="stat"><span class="stat-num">MIT</span><span class="stat-label">许可，源码可审计</span></div>
     </div>
   </section>
@@ -128,8 +128,8 @@
     <div class="shell">
       <header class="section-head">
         <p class="eyebrow">能力</p>
-        <h2>工具该有的功能，都在，而且写清了边界</h2>
-        <p class="section-sub">下面是当前版本实测的能力面。带「上限」的地方就是硬上限，不是营销措辞。</p>
+        <h2>原生工作台功能</h2>
+        <p class="section-sub">连接、终端、文件与监控的支持范围。</p>
       </header>
 
       <table class="spec-table">
@@ -137,15 +137,15 @@
         <tbody>
           <tr><th scope="row">连接认证</th><td>密码、私钥（含 passphrase）、keyboard-interactive、SSH agent、双因子顺序认证链</td></tr>
           <tr><th scope="row">跳板</th><td>ProxyJump 链式跳板，<strong>上限 4 跳</strong>，每跳独立超时；中间任一跳断则下游全断</td></tr>
-          <tr><th scope="row">终端</th><td>xterm.js 6，多标签会话、UTF-8 中文、自动 fit、深浅主题、带稳定窗口判定的自动重连</td></tr>
-          <tr><th scope="row">文件传输</th><td>SFTP 上传 / 下载<strong>均可取消</strong>，目录整传，同名冲突三选，并发 1–5 可配</td></tr>
-          <tr><th scope="row">内置编辑器</th><td>CodeMirror 6，语法高亮、查找替换、JSON 校验、Markdown 分屏预览；<strong>单文件 ≤ 2 MiB</strong>，编码白色名单严格转码</td></tr>
+          <tr><th scope="row">终端</th><td>Alacritty Terminal，多标签会话、中文、终端查找和窗口大小调整</td></tr>
+          <tr><th scope="row">文件传输</th><td>本机与远端双栏，支持文件及目录上传、下载和冲突确认</td></tr>
+          <tr><th scope="row">内置编辑器</th><td>支持查找替换、JSON 校验、Markdown 预览、编码选择、草稿与冲突核对</td></tr>
           <tr><th scope="row">隧道</th><td>Local forwarding、Dynamic SOCKS5、remote 转发</td></tr>
-          <tr><th scope="row">资源监控</th><td>远端 <code>/proc</code> 采样 CPU / 内存 / 网络 / 磁盘；远端没有 <code>/proc</code> 时明确报错，<strong>不发假数据</strong></td></tr>
-          <tr><th scope="row">多窗口</th><td>资产可拖出为独立窗口，已连接终端标签可跨窗口迁移（scrollback 带颜色回放，vim / less 保持 alt 屏）</td></tr>
+          <tr><th scope="row">资源监控</th><td>通过 SFTP 采样 Linux CPU、内存、网络和磁盘数据</td></tr>
+          <tr><th scope="row">多窗口</th><td>支持打开独立窗口，并将会话标签移至其他工作区</td></tr>
           <tr><th scope="row">跨机同步</th><td>资产加密推到你自己账号的 secret Gist：Argon2id 派生密钥 + AES-256-GCM</td></tr>
-          <tr><th scope="row">网关模式</th><td>跳板机以 <code>--gateway</code> 常驻，经任意一台公网服务器（docker 一条命令即成挂载点）访问客户内网</td></tr>
-          <tr><th scope="row">交付形态</th><td>NSIS 安装包 / 便携 zip / 源码构建（Tauri 2 + Rust + Vue 3）</td></tr>
+          <tr><th scope="row">网关模式</th><td>跳板机以 <code>--gateway</code> 常驻，通过公网 relay 转发至已授权的内网范围</td></tr>
+          <tr><th scope="row">交付形态</th><td>NSIS 安装包 / 便携 zip / 源码构建（Rust + GPUI Kit）</td></tr>
         </tbody>
       </table>
     </div>
@@ -160,13 +160,13 @@
         <p class="eyebrow">差异化</p>
         <h2>同一个连接，人和 AI 都能用</h2>
         <p class="split-sub">
-          MCP Server 内嵌在 GUI 进程里（不是另一个 exe），随应用启停，只监听 localhost。
+          MCP Server 内嵌在 GUI 进程中，只监听本机回环。
           AI 工具拿到的是你已经配好、已经信任过 host key 的那批资产。
         </p>
         <ol class="split-steps">
           <li>在 GUI 的「MCP」面板复制完整 endpoint（URL 里内嵌 256-bit token）</li>
-          <li>粘进客户端配置，填一次就完事</li>
-          <li>拦截等级可在 Minimal / Strict 之间切换，改档即时生效</li>
+          <li>在本机客户端配置 Streamable HTTP 连接</li>
+          <li>在原生 MCP 面板核对资产及授权范围</li>
         </ol>
         <p class="split-note">
           没有 token 一律 401；token 泄露可在面板一键重置，旧配置立即失效。
@@ -184,15 +184,15 @@
 <pre><code id="mcpCode">{
   "mcpServers": {
     "myshelltool": {
-      "url": "http://127.0.0.1:41235/mcp/&lt;token&gt;"
+      "url": "&lt;完整连接地址&gt;"
     }
   }
 }</code></pre>
-        <p class="code-note">端口 release 默认 41235（被占用则 +1），debug 默认 41500；实际以面板显示的完整 URL 为准。</p>
+        <p class="code-note">从 MCP 面板复制完整连接地址，端口以面板显示为准。</p>
         <ul class="code-facts">
-          <li>16 个只读工具：资产、会话、磁盘、服务、端口、进程、日志、文件搜索</li>
-          <li>6 个写 / 控制：服务控制、隧道创建、长任务取消、远程文件读写上传下载</li>
-          <li>4 个执行 / 删除：单机与多机 Shell、后台长任务、文件删除</li>
+          <li>资产、会话、资源监控与诊断查询</li>
+          <li>受授权限制的服务管理和文件操作</li>
+          <li>支持已授权资产的 SSH 命令执行</li>
         </ul>
       </div>
     </div>
@@ -210,26 +210,26 @@
         <li class="step">
           <span class="step-num">1</span>
           <h3>下载安装包</h3>
-          <p><code>myshelltool_0.21.4_x64-setup.exe</code>，8.6 MB。不习惯安装就用便携版 zip，解压即用。</p>
+          <p><code>myshelltool-native-1.0.7-windows-x86_64-setup.exe</code>，24.3 MB。不习惯安装就用便携版 zip，解压即用。</p>
         </li>
         <li class="step">
           <span class="step-num">2</span>
           <h3>双击安装，打开应用</h3>
-          <p>首次启动是空工作台。点「+ 新增连接」建资产，或在底部输入框直接敲 <code>ssh user@host:port</code>。</p>
+          <p>打开工作台后新增连接资产，或选择已有连接。旧版用户可沿用兼容的本机资产与凭据。</p>
         </li>
         <li class="step">
           <span class="step-num">3</span>
           <h3>确认 host key 后连上</h3>
-          <p>首次连接弹指纹确认框，核对 SHA256 后信任即记入 known_hosts。指纹变更会阻止连接并警告。</p>
+          <p>首次连接弹指纹确认框，核对 SHA256 后可选择仅信任本次或记住指纹。指纹变更会阻止连接并警告。</p>
         </li>
       </ol>
 
       <div class="install-actions">
-        <a class="btn btn-primary" href="https://github.com/RT-2020/myshelltool/releases/download/v0.21.4/myshelltool_0.21.4_x64-setup.exe">
-          下载 v0.21.4 安装包
-          <span class="btn-meta">8.6 MB · x64</span>
+        <a class="btn btn-primary" href="https://github.com/RT-2020/myshelltool/releases/download/native-v1.0.7/myshelltool-native-1.0.7-windows-x86_64-setup.exe">
+          下载 v1.0.7 安装包
+          <span class="btn-meta">24.3 MB · x64</span>
         </a>
-        <a class="btn btn-quiet" href="https://github.com/RT-2020/myshelltool/releases/download/v0.21.4/myshelltool-0.21.4-portable.zip">下载便携版 zip</a>
+        <a class="btn btn-quiet" href="https://github.com/RT-2020/myshelltool/releases/download/native-v1.0.7/myshelltool-native-1.0.7-windows-x86_64-portable.zip">下载便携版 zip</a>
         <a class="btn-link" href="https://github.com/RT-2020/myshelltool/releases">全部版本</a>
       </div>
     </div>
@@ -241,8 +241,8 @@
     <div class="shell">
       <header class="section-head">
         <p class="eyebrow">安全模型</p>
-        <h2>凭据不出本机，AI 也不能例外</h2>
-        <p class="section-sub">这些不是承诺，是代码里的硬约束；每一条都能在源码和测试里查到。</p>
+        <h2>SSH 信任、凭据与 MCP 授权</h2>
+        <p class="section-sub">在客户端核对连接及资产授权，并在写入前审阅操作。</p>
       </header>
 
       <div class="sec-grid">
@@ -259,16 +259,16 @@
           <p>删除与覆盖弹窗确认；资产、凭据、同步状态、MCP 配置与日志全部走临时文件 + rename 原子替换。</p>
         </div>
         <div class="sec-card">
-          <h3>MCP 三级审批</h3>
-          <p>elicitation（客户端内确认）→ GUI 弹窗（60 秒超时）→ 失败即拒绝。不会是「超时就放行」。</p>
+          <h3>MCP 操作审批</h3>
+          <p>需要确认的请求在原生窗口展示。超过时限或身份无法核实时会拒绝。</p>
         </div>
         <div class="sec-card">
           <h3>命令逐段判定</h3>
-          <p>只读命令按 shell 词法分段后逐段过白名单，<code>df -h; cat /etc/shadow</code> 这类拼接不会因前缀相近漏过。</p>
+          <p>后台授权只预先允许明确列出的命令。其他请求按原生 MCP 策略确认或拒绝。</p>
         </div>
         <div class="sec-card">
           <h3>执行审计</h3>
-          <p>真实触发远程执行的调用逐条记录时间、资产、脱敏命令、决策与输出摘要，GUI 内可查、可搜索、可清空。</p>
+          <p>MCP 审计可在面板中查看或搜索。原生审计记录时间、操作名称与结果。</p>
         </div>
       </div>
     </div>
@@ -285,11 +285,11 @@
       <div class="faq-list">
         <details class="faq-item" open>
           <summary>支持 macOS 或 Linux 吗？</summary>
-          <p>前端与 Rust 后端本身跨平台，但界面、交互与构建流程按 Windows 校准，官方只发布 Windows x64 的 NSIS 安装包与便携 zip。其他平台可以自行从源码构建，未做验收。</p>
+          <p>官方提供 Windows x64 安装包和便携包。</p>
         </details>
         <details class="faq-item">
           <summary>Claude Desktop 能直连吗？</summary>
-          <p>不能。Claude Desktop 目前不支持 <code>streamable-http</code>，需要经 <code>mcp-remote</code> 桥接。Claude Code、Cursor、Cline 原生可用。</p>
+          <p>连接需要本机客户端支持 Streamable HTTP，配置前请核对客户端版本的接入方式。</p>
         </details>
         <details class="faq-item">
           <summary>我的资产数据会上传到作者服务器吗？</summary>
@@ -317,7 +317,7 @@
   <div class="shell footer-inner">
     <div class="footer-brand">
       <img src="assets/icon-128.png" width="24" height="24" alt="" class="brand-mark">
-      <span>myshelltool <span class="footer-ver">v0.21.4</span></span>
+      <span>myshelltool <span class="footer-ver">v1.0.7</span></span>
     </div>
     <nav class="footer-nav" aria-label="页脚导航">
       <a href="https://github.com/RT-2020/myshelltool">GitHub 仓库</a>
@@ -325,15 +325,15 @@
       <a href="https://github.com/RT-2020/myshelltool/blob/master/LICENSE">MIT 许可</a>
       <a href="https://github.com/RT-2020/myshelltool/blob/master/docs/mcp-setup.md">MCP 接入文档</a>
     </nav>
-    <p class="footer-copy">Windows 桌面 SSH 运维客户端。构建于 Tauri 2、Rust 与 Vue 3。</p>
+    <p class="footer-copy">Windows 桌面 SSH 运维客户端。使用 Rust 与 GPUI Kit 构建。</p>
   </div>
 </footer>
 
 <div class="mobile-bar" id="mobileBar" hidden>
-  <a class="btn btn-primary" href="https://github.com/RT-2020/myshelltool/releases/download/v0.21.4/myshelltool_0.21.4_x64-setup.exe">
+  <a class="btn btn-primary" href="https://github.com/RT-2020/myshelltool/releases/download/native-v1.0.7/myshelltool-native-1.0.7-windows-x86_64-setup.exe">
     下载安装包
   </a>
-  <span class="bar-meta">v0.21.4<br>8.6 MB · x64</span>
+  <span class="bar-meta">v1.0.7<br>24.3 MB · x64</span>
 </div>
 
 <script>
@@ -449,11 +449,11 @@
 
 <dialog class="lightbox" id="shotDialog" aria-label="产品截图原始尺寸">
   <form method="dialog" class="lightbox-bar">
-    <span class="lightbox-title">myshelltool 主界面 · 1361 × 796</span>
+    <span class="lightbox-title">原生工作台 · 1147 × 730</span>
     <button class="btn btn-small btn-quiet" value="close">关闭</button>
   </form>
-  <img src="assets/workspace.png" width="1361" height="796"
-       alt="myshelltool 主界面原始尺寸截图：连接资产树、终端、远程文件列表与资源监控同屏。">
+  <img src="assets/workspace.png" width="1147" height="730"
+       alt="原生工作台原始尺寸截图：SSH 回环终端、SFTP 文件和会话摘要。">
 </dialog>
 
 <script>

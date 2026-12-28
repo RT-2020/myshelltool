@@ -1,6 +1,4 @@
-# 手动触发原生 Windows 安装包云端签名：
-# 复用仓库已配置的 TAURI_SIGNING_PRIVATE_KEY / TAURI_SIGNING_PRIVATE_KEY_PASSWORD 生成 .sig 与 latest.json（兼容旧 Tauri 客户端），
-# 并使用独立的 MYSHELLTOOL_NATIVE_UPDATE_PRIVATE_KEY（32 字节 Ed25519 种子 Base64）生成 native-latest.json（供原生客户端在线更新验签）。
+# 使用 MYSHELLTOOL_NATIVE_UPDATE_PRIVATE_KEY 签发原生更新清单 native-latest.json。
 # 默认保持 make_latest=false，避免在本地验收通过前提前覆盖 releases/latest。
 
 name: Sign Native Release
@@ -109,15 +107,7 @@ jobs:
             console.log(`SHA-256 校验通过: ${setupFile} (${actual})`);
           '
 
-      - name: Install @tauri-apps/cli
-        shell: bash
-        run: |
-          set -euo pipefail
-          mkdir -p /tmp/tauri-cli
-          npm install --prefix /tmp/tauri-cli --no-save --no-audit --no-fund @tauri-apps/cli@2.11.2
-          /tmp/tauri-cli/node_modules/.bin/tauri --version
-
-      - name: Sign installer and generate latest.json
+      - name: Sign native-latest.json
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
@@ -125,41 +115,10 @@ jobs:
           VERSION: ${{ steps.meta.outputs.version }}
           SETUP_FILE: ${{ steps.meta.outputs.setup_file }}
           MYSHELLTOOL_NATIVE_UPDATE_PRIVATE_KEY: ${{ secrets.MYSHELLTOOL_NATIVE_UPDATE_PRIVATE_KEY }}
-          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
-          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         run: |
           set -euo pipefail
-          if [ -z "${TAURI_SIGNING_PRIVATE_KEY}" ]; then
-            echo "::error::缺少仓库 Secret TAURI_SIGNING_PRIVATE_KEY，中止签名。"
-            exit 1
-          fi
-
           if [ -z "${MYSHELLTOOL_NATIVE_UPDATE_PRIVATE_KEY:-}" ]; then
             echo "::error::缺少仓库 Secret MYSHELLTOOL_NATIVE_UPDATE_PRIVATE_KEY，中止签名。"
-            exit 1
-          fi
-
-          KEY_FILE="$(mktemp "${RUNNER_TEMP}/tauri-signing.XXXXXX")"
-          chmod 600 "$KEY_FILE"
-          trap 'rm -f "$KEY_FILE"' EXIT
-
-          KEY_FILE="$KEY_FILE" node -e '
-            const fs = require("fs");
-            const raw = process.env.TAURI_SIGNING_PRIVATE_KEY || "";
-            const trimmed = raw.trim();
-            if (!trimmed) {
-              console.error("TAURI_SIGNING_PRIVATE_KEY 去除空白后为空，中止签名。");
-              process.exit(1);
-            }
-            fs.writeFileSync(process.env.KEY_FILE, trimmed, { encoding: "utf8", mode: 0o600 });
-            console.log(`已准备临时私钥文件（trimmed_len=${trimmed.length}, raw_eq_trimmed=${raw === trimmed}）`);
-          '
-
-          env -u TAURI_SIGNING_PRIVATE_KEY /tmp/tauri-cli/node_modules/.bin/tauri signer sign -f "$KEY_FILE" "dist/${SETUP_FILE}"
-          rm -f "$KEY_FILE"
-
-          if [ ! -s "dist/${SETUP_FILE}.sig" ]; then
-            echo "::error::未生成非空签名文件 dist/${SETUP_FILE}.sig。"
             exit 1
           fi
 
@@ -174,11 +133,6 @@ jobs:
             const setupFile = process.env.SETUP_FILE;
             const setupBytes = fs.readFileSync(`dist/${setupFile}`);
             const sha256 = crypto.createHash("sha256").update(setupBytes).digest("hex");
-            const sig = fs.readFileSync(`dist/${setupFile}.sig`, "utf8").trim();
-            if (!sig) {
-              console.error("签名内容为空");
-              process.exit(1);
-            }
             const notes = fs.readFileSync("dist/release-notes.md", "utf8").replace(/\r\n/g, "\n").trim();
             if (!notes) {
               console.error("Release 正文为空，拒绝生成空 notes 的更新清单");
@@ -199,28 +153,6 @@ jobs:
             }
             const assetUrl = `https://github.com/${repo}/releases/download/${tag}/${setupFile}`;
 
-            // 1. Tauri updater compatible manifest (kept for legacy clients)
-            const manifest = {
-              version,
-              notes,
-              pub_date: new Date().toISOString(),
-              platforms: {
-                "windows-x86_64": {
-                  url: assetUrl,
-                  signature: sig
-                }
-              }
-            };
-            const outPath = "dist/latest.json";
-            fs.writeFileSync(outPath, JSON.stringify(manifest, null, 2) + "\n", "utf8");
-            const parsed = JSON.parse(fs.readFileSync(outPath, "utf8"));
-            if (!parsed.platforms?.["windows-x86_64"]?.signature) {
-              console.error("latest.json 缺少 windows-x86_64 签名字段");
-              process.exit(1);
-            }
-            console.log(`latest.json 已生成: version=${parsed.version}, sig_len=${parsed.platforms["windows-x86_64"].signature.length}, notes_len=${parsed.notes.length}`);
-
-            // 2. Native Ed25519 manifest (separate signing key & strict envelope)
             const seed = Buffer.from((process.env.MYSHELLTOOL_NATIVE_UPDATE_PRIVATE_KEY || "").trim(), "base64");
             if (seed.length !== 32) {
               console.error(`MYSHELLTOOL_NATIVE_UPDATE_PRIVATE_KEY 解码长度异常: ${seed.length}（应为 32 字节）`);
@@ -265,17 +197,14 @@ jobs:
             console.log(`native-latest.json 已生成: version=${version}, bytes=${setupBytes.length}, sha256=${sha256}, sig_len=${nativeEnvelope.signature.length}, pubkey=${publicKeyB64}`);
           '
 
-      - name: Upload signature and manifests to Release
+      - name: Upload native update manifest to Release
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ steps.meta.outputs.tag }}
-          SETUP_FILE: ${{ steps.meta.outputs.setup_file }}
         run: |
           set -euo pipefail
           gh release upload "$TAG" \
-            "dist/${SETUP_FILE}.sig" \
-            "dist/latest.json" \
             "dist/native-latest.json" \
             --clobber \
             --repo "$GITHUB_REPOSITORY"

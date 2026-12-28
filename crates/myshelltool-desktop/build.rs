@@ -1,7 +1,7 @@
 use std::{env, fs, path::PathBuf};
 
 fn main() {
-    const ICON: &str = "../../src-tauri/icons/icon.ico";
+    const ICON: &str = "assets/icon.ico";
 
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed={ICON}");
