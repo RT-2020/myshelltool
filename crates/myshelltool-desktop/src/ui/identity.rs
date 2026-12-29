@@ -105,7 +105,7 @@ impl Workbench {
                 AlertDialogPopup::new()
                     .w(size.width)
                     .max_w_full()
-                    .max_h(size.height)
+                    .h(size.height.min(px(390.)))
                     .overflow_hidden()
                     .flex()
                     .flex_col()
@@ -126,6 +126,7 @@ impl Workbench {
                     .child(
                         div()
                             .id("ssh-keyboard-fields")
+                            .flex_1()
                             .min_h_0()
                             .overflow_y_scroll()
                             .flex()
@@ -271,7 +272,7 @@ impl Workbench {
                 AlertDialogPopup::new()
                     .w(size.width)
                     .max_w_full()
-                    .max_h(size.height)
+                    .h(size.height.min(px(420.)))
                     .overflow_hidden()
                     .flex()
                     .flex_col()
@@ -300,6 +301,7 @@ impl Workbench {
                     .child(
                         div()
                             .id("host-key-details")
+                            .flex_1()
                             .min_h_0()
                             .overflow_y_scroll()
                             .flex()

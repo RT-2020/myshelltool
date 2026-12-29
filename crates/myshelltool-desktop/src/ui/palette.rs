@@ -6,7 +6,7 @@ use std::cell::Cell;
 use gpui_kit::component::{WindowExt, dialog::DialogId};
 use gpui_kit::{
     App, AppContext, Context, Entity, InputPreference, KeyDownEvent, Modifiers, ParentElement,
-    Subscription, Window, px,
+    Styled, Subscription, Window, px,
 };
 use myshelltool_desktop::{
     file_panel::LoadedFileMatch,
@@ -191,6 +191,7 @@ impl Workbench {
                 (window.viewport_size().width - px(72.)).min(px(660.)),
                 myshelltool_desktop::theme::WorkspaceTheme::read(cx),
             )
+            .h(px(540.))
             .title(mode.title())
             .keyboard(false)
             .close_button(false)

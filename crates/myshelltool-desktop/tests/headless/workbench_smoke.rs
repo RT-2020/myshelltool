@@ -958,6 +958,7 @@ fn remote_to_local_file_drag_uses_the_selected_folder_and_locates_it_without_ope
     let mut harness = Harness::open(&profile);
     let folder = profile.path.join("synthetic-downloads");
     fs::create_dir_all(&folder).unwrap();
+    fs::write(profile.path.join("default-pane.txt"), b"initial directory marker").unwrap();
     fs::write(folder.join("drop-marker.txt"), b"target marker").unwrap();
     harness
         .test
@@ -975,7 +976,19 @@ fn remote_to_local_file_drag_uses_the_selected_folder_and_locates_it_without_ope
             .loaded_remote_directory()
             == Some("/demo")
     });
+    assert!(harness.button_center("双栏").x < harness.button_center("仅远程").x);
+    let deadline = Instant::now() + Duration::from_secs(8);
+    while !harness.has_accessibility_text("default-pane.txt") {
+        assert!(Instant::now() < deadline, "default local directory did not load");
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert!(!harness.test.did_prompt_for_paths());
     harness.click("双栏");
+    assert!(harness.has_accessibility_text("default-pane.txt"));
+    harness.click("仅远程");
+    assert!(!harness.has_accessibility_text("default-pane.txt"));
+    harness.click("双栏");
+    assert!(harness.has_accessibility_text("default-pane.txt"));
     harness.click("选目录");
     assert!(harness.test.did_prompt_for_paths());
     harness
@@ -1303,6 +1316,7 @@ fn remote_workspace_shows_sort_filter_and_visible_selection_controls() {
             .loaded_remote_directory()
             == Some("/demo")
     });
+    harness.click("仅远程");
     assert!(harness.has_accessibility_text("筛选远端文件名"));
     assert!(harness.has_accessibility_text("修改时间"));
     harness.click("修改时间");

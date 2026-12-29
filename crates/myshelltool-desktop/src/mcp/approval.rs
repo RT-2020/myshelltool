@@ -330,13 +330,14 @@ impl AgentRoute {
         let Some((bound, sources)) = &state.agents else {
             return false;
         };
-        if revision != *bound || sources.is_empty() {
+        if revision != *bound
+            || matches!(policy, McpScopeState::Invalid)
+            || matches!(policy, McpScopeState::Configured(scope) if scope.deny_all)
+        {
             return false;
         }
         match self {
-            Self::List => sources
-                .iter()
-                .all(|source| scope::allows(policy, Some(source), None, false)),
+            Self::List => scope::allows_list(policy, sources),
             Self::Asset(id) => sources.iter().any(|source| {
                 source.0 == *id && scope::allows(policy, Some(source), Some(id), false)
             }),
@@ -347,6 +348,7 @@ impl AgentRoute {
 
 struct Pending {
     prompt: ApprovalPrompt,
+    route: AgentRoute,
     claimed: bool,
     cancellation: tokio_util::sync::CancellationToken,
     remote_approval: Option<RemoteApproval>,
@@ -364,10 +366,26 @@ struct State {
     epoch: u64,
     pending: Option<Pending>,
     agents: Option<(u64, AgentSources)>,
+    require_grant: bool,
     source_ready: bool,
     pages: super::pages::Leases,
     source: Option<(String, Option<McpScopeAsset>)>,
     authorized: Option<(u64, bool, bool)>,
+}
+
+impl State {
+    fn session_grant(&self, revision: u64) -> Option<&(String, Option<McpScopeAsset>)> {
+        let asset = self.source.as_ref()?.1.as_ref()?;
+        let (bound, sources) = self.agents.as_ref()?;
+        if *bound != revision {
+            return None;
+        }
+        sources.iter().find(|(_, candidate)| {
+            candidate
+                .as_ref()
+                .is_some_and(|saved| saved.same_asset(asset))
+        })
+    }
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -419,10 +437,25 @@ impl ApprovalChannel {
     }
 
     #[cfg(any(feature = "desktop", test))]
-    pub(crate) fn set_agents(&self, revision: u64, sources: Vec<(String, McpScopeAsset)>) {
+    pub(crate) fn set_agents(
+        &self,
+        revision: u64,
+        sources: Vec<(String, McpScopeAsset)>,
+        allow_empty_list: bool,
+    ) {
         if let Ok(mut state) = self.0.lock() {
+            if sources.is_empty()
+                && match &state.agents {
+                    None => !allow_empty_list,
+                    Some((bound, current)) => {
+                        allow_empty_list && *bound == revision && current.is_empty()
+                    }
+                }
+            {
+                return;
+            }
             invalidate(&mut state, &self.1, &self.2);
-            state.agents = (!sources.is_empty()).then(|| {
+            state.agents = (allow_empty_list || !sources.is_empty()).then(|| {
                 (
                     revision,
                     sources
@@ -461,12 +494,16 @@ impl ApprovalChannel {
 
     #[cfg(feature = "desktop")]
     pub(crate) fn scope_preview_allows(&self, requested: Option<&str>, local_files: bool) -> bool {
-        let policy = self
-            .scope_store()
-            .map_or(McpScopeState::Missing, |store| store.current().state);
+        let snapshot = self.scope_store().map(|store| store.current());
+        let policy = snapshot
+            .as_ref()
+            .map_or(&McpScopeState::Missing, |s| &s.state);
         self.0.lock().is_ok_and(|state| {
             state.source_ready
-                && scope::matches_session(&policy, state.source.as_ref(), requested)
+                && snapshot.as_ref().is_none_or(|s| {
+                    s.all_assets != Some(false) || state.session_grant(s.revision()).is_some()
+                })
+                && scope::matches_session(policy, state.source.as_ref(), requested)
                 && policy.permits_preview(
                     state.source.as_ref().and_then(|(_, asset)| asset.as_ref()),
                     local_files,
@@ -500,14 +537,15 @@ impl ApprovalChannel {
             .map_err(|_| scope::DENIED)?
             .as_ref()
             .map(|(store, _)| store.clone());
-        let locked = |revision, policy: &McpScopeState| {
+        let locked = |revision, policy: &McpScopeState, mode| {
             let mut state = self.0.lock().map_err(|_| "本机审批渠道不可用。")?;
+            state.require_grant = mode == Some(false);
             apply(revision, policy, &mut state)
         };
         if let Some(store) = store {
             store.checked(locked)
         } else {
-            locked(0, &McpScopeState::Missing)
+            locked(0, &McpScopeState::Missing, None)
         }
     }
 
@@ -517,7 +555,12 @@ impl ApprovalChannel {
         revision: u64,
         policy: &McpScopeState,
     ) -> (bool, bool) {
-        let read = state.source_ready && scope::allows(policy, state.source.as_ref(), None, false);
+        let read = state.source_ready
+            && (!state.require_grant
+                || state
+                    .session_grant(revision)
+                    .is_some_and(|source| scope::allows(policy, Some(source), None, false)))
+            && scope::allows(policy, state.source.as_ref(), None, false);
         let local = read && scope::local_files_allowed(policy);
         if let Some((previous_revision, previous_read, previous_local)) = state.authorized
             && (previous_revision != revision || previous_read != read || previous_local != local)
@@ -539,6 +582,12 @@ impl ApprovalChannel {
         let (read, local) = self.check_source(state, revision, policy);
         if !read
             || (local_files && !local)
+            || requested.is_some_and(|id| {
+                state
+                    .source
+                    .as_ref()
+                    .is_some_and(|(current, _)| id != current)
+            })
             || !scope::matches_session(policy, state.source.as_ref(), requested)
         {
             return Err(scope::DENIED);
@@ -662,10 +711,22 @@ impl ApprovalChannel {
         using_sudo: bool,
     ) -> Option<tokio_util::sync::CancellationToken> {
         self.with_policy(|revision, policy, state| {
-            self.check_source(state, revision, policy);
+            let (gui_allowed, _) = self.check_source(state, revision, policy);
+            let Some(request) = state.pending.as_ref().filter(|item| item.prompt.id == id) else {
+                return Ok(None);
+            };
+            let valid = match &request.route {
+                AgentRoute::Gui => gui_allowed,
+                route => route.check(state, revision, policy),
+            };
+            if !valid {
+                // A revoked source may still have a live response channel.
+                // Cancel the pending request instead of waiting for a timeout.
+                invalidate(state, &self.1, &self.2);
+                return Ok(None);
+            }
             Ok(state.pending.as_mut().and_then(|pending| {
-                if pending.prompt.id != id
-                    || pending.claimed
+                if pending.claimed
                     || pending.respond.is_closed()
                     || pending.cancellation.is_cancelled()
                 {
@@ -913,6 +974,7 @@ impl ApprovalChannel {
             prompt.id = guard.next_id;
             guard.pending = Some(Pending {
                 prompt: prompt.clone(),
+                route: route.clone(),
                 claimed: false,
                 cancellation,
                 remote_approval: remote_approval.cloned(),

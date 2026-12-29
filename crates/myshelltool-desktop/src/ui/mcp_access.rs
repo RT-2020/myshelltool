@@ -1,4 +1,5 @@
 use std::{
+    collections::HashMap,
     path::PathBuf,
     sync::{
         Arc,
@@ -7,7 +8,10 @@ use std::{
 };
 
 use myshelltool_core::{ConnectionAsset, ConnectionAssetStore, jump_chain::jump_host_of};
-use myshelltool_desktop::auth::{AcceptedHostKey, IdentityStore};
+use myshelltool_desktop::{
+    auth::{AcceptedHostKey, IdentityStore, TrustedHost},
+    mcp_panel::{AgentTarget, McpPolicyCatalog},
+};
 use sha2::{Digest, Sha256};
 
 use super::{Target, asset_tree, jump};
@@ -27,11 +31,17 @@ impl SavedMcpIdentity {
             Some(first) => jump::scoped_route(&store.assets, first, &target).ok()?,
             None => Vec::new(),
         };
+        for hop in &route {
+            asset_tree::unique_asset_index(store, &hop.id)?;
+        }
+        Self::from_route(asset, &route)
+    }
+
+    fn from_route(asset: &ConnectionAsset, route: &[&ConnectionAsset]) -> Option<Self> {
         let identities = std::iter::once(asset)
-            .chain(route)
+            .chain(route.iter().copied())
             .map(|hop| {
-                asset_tree::unique_asset_index(store, &hop.id)?;
-                Some((
+                (
                     &hop.id,
                     (&hop.host, hop.port, &hop.username, &hop.jump_host),
                     (
@@ -45,11 +55,93 @@ impl SavedMcpIdentity {
                         .iter()
                         .filter(|tag| myshelltool_desktop::gateway_asset::is_gateway_tag(tag))
                         .collect::<Vec<_>>(),
-                ))
+                )
             })
-            .collect::<Option<Vec<_>>>()?;
+            .collect::<Vec<_>>();
         Some(Self(digest(&identities)?))
     }
+
+    // Keep the byte representation used by existing agentAccess entries.
+    fn grant_identity(&self, trusted: &[(String, AcceptedHostKey)]) -> Option<String> {
+        let proof = trusted
+            .iter()
+            .map(|(endpoint, key)| (endpoint, &key.algorithm, &key.fingerprint))
+            .collect::<Vec<_>>();
+        Some(format!(
+            "{:x}",
+            Sha256::digest(serde_json::to_vec(&(self.0, proof)).ok()?)
+        ))
+    }
+}
+
+type CatalogCheck = Arc<dyn Fn() -> bool + Send + Sync>;
+
+#[derive(Default)]
+pub(super) struct McpDirectory {
+    pub(super) catalog: McpPolicyCatalog,
+    pub(super) targets: Vec<AgentTarget>,
+    pub(super) session_identity: Option<(String, CatalogCheck)>,
+}
+
+struct DirectoryIndex<'a> {
+    ids: HashMap<&'a str, usize>,
+    pins: HashMap<&'a str, &'a AcceptedHostKey>,
+}
+
+impl<'a> DirectoryIndex<'a> {
+    fn new(store: &'a ConnectionAssetStore, hosts: &'a [TrustedHost]) -> Self {
+        let mut ids = HashMap::new();
+        for asset in &store.assets {
+            *ids.entry(asset.id.as_str()).or_default() += 1;
+        }
+        Self {
+            ids,
+            pins: hosts
+                .iter()
+                .map(|host| (host.endpoint.as_str(), &host.key))
+                .collect(),
+        }
+    }
+
+    fn verify(
+        &self,
+        asset: &ConnectionAsset,
+        route: &[&ConnectionAsset],
+    ) -> Result<Vec<(String, AcceptedHostKey)>, &'static str> {
+        std::iter::once(asset)
+            .chain(route.iter().copied())
+            .enumerate()
+            .map(|(i, peer)| {
+                if self.ids.get(peer.id.as_str()) != Some(&1) {
+                    return Err("资产或跳板标识重复");
+                }
+                let mut target = Target::from_asset(peer);
+                target.host = jump::normalized_host(&target.host);
+                let endpoint = target.endpoint();
+                let key = self.pins.get(endpoint.as_str()).ok_or(if i == 0 {
+                    "待核实主机指纹"
+                } else {
+                    "待核实跳板指纹"
+                })?;
+                Ok((endpoint, (*key).clone()))
+            })
+            .collect()
+    }
+}
+
+fn matches_session_keys(session: &super::Session, trusted: &[(String, AcceptedHostKey)]) -> bool {
+    let Some(((_, key), jumps)) = trusted.split_first() else {
+        return false;
+    };
+    session.transport.as_ref().is_some_and(|transport| {
+        transport.is_active()
+            && transport.accepted_host_key().as_ref() == Some(key)
+            && (jumps.is_empty()
+                || session
+                    .reconnect_evidence
+                    .as_ref()
+                    .is_some_and(|proof| proof.matches_jump_keys(jumps)))
+    })
 }
 
 #[derive(Clone)]
@@ -61,6 +153,7 @@ pub(super) struct HostTrustProof {
 
 #[derive(Clone)]
 pub(super) struct McpAssetProof {
+    pub(super) catalog_check: Option<CatalogCheck>,
     profile: PathBuf,
     revision: [u8; 32],
     generation: u64,
@@ -82,6 +175,7 @@ impl McpAssetProof {
         host_trust: HostTrustProof,
     ) -> Option<Self> {
         Some(Self {
+            catalog_check: None,
             profile,
             revision: digest(store)?,
             generation: asset_generation.load(Ordering::Acquire),
@@ -102,18 +196,22 @@ impl McpAssetProof {
         if self.is_revoked() {
             return false;
         }
-        let current = crate::assets::read_profile_assets(&self.profile).is_ok_and(|store| {
-            self.matches(&store)
-                && (!self.host_trust.require_persisted
-                    || self.host_trust.identity.as_ref().is_some_and(|identity| {
-                        identity.trusted_hosts().is_ok_and(|hosts| {
-                            hosts.iter().any(|host| {
-                                host.endpoint == self.host_trust.endpoint
-                                    && host.key == self.host_key
+        let current = if let Some(check) = &self.catalog_check {
+            check()
+        } else {
+            crate::assets::read_profile_assets(&self.profile).is_ok_and(|store| {
+                self.matches(&store)
+                    && (!self.host_trust.require_persisted
+                        || self.host_trust.identity.as_ref().is_some_and(|identity| {
+                            identity.trusted_hosts().is_ok_and(|hosts| {
+                                hosts.iter().any(|host| {
+                                    host.endpoint == self.host_trust.endpoint
+                                        && host.key == self.host_key
+                                })
                             })
-                        })
-                    }))
-        });
+                        }))
+            })
+        };
         if !current {
             self.revoke();
         }
@@ -137,90 +235,132 @@ fn digest<T: serde::Serialize>(value: &T) -> Option<[u8; 32]> {
 }
 
 impl super::Workbench {
-    pub(super) fn mcp_targets(
+    pub(super) fn mcp_directory(
         &self,
+        store: &ConnectionAssetStore,
         cx: &gpui_kit::Context<Self>,
-    ) -> Vec<myshelltool_desktop::mcp_panel::AgentTarget> {
-        use myshelltool_desktop::{
-            mcp::McpScopeAsset,
-            mcp_panel::{AgentTarget, McpAssetMetadata},
-        };
+    ) -> McpDirectory {
+        use myshelltool_desktop::{mcp::McpScopeAsset, mcp_panel::McpAssetMetadata};
         use std::rc::Rc;
-        if self.asset_book.load_error().is_some() {
-            return vec![];
-        }
-        let (Ok(identity), Ok(profile)) = (&self.identity_store, self.asset_book.data_directory())
-        else {
-            return vec![];
+
+        let (Ok(identity), Ok(profile), Some(revision)) = (
+            &self.identity_store,
+            self.asset_book.data_directory(),
+            digest(store),
+        ) else {
+            return McpDirectory::default();
         };
         let Ok(hosts) = identity.trusted_hosts() else {
-            return vec![];
+            return McpDirectory::default();
         };
-        let store = self.asset_book.entries();
-        let revision = digest(store);
-        let entries = Rc::new(store.clone());
-        store
-            .assets
-            .iter()
-            .filter_map(|asset| {
-                let saved = SavedMcpIdentity::capture(store, asset)?;
-                let target = Target::from_asset(asset);
-                if !self.allow_remote
-                    && (self.fixture_target().as_ref() != Some(&target)
-                        || jump_host_of(asset).is_some())
-                {
-                    return None;
+        // The same immutable snapshot backs the tree, pending save and every
+        // agent binding. A stale snapshot cannot revive on a subsequent read.
+        let check: CatalogCheck = {
+            let identity = identity.clone();
+            let profile = profile.to_path_buf();
+            let pins = hosts.clone();
+            let assets = self.desktop.mcp_asset_generation.clone();
+            let trust = self.desktop.mcp_host_generation.clone();
+            let generation = (
+                assets.load(Ordering::Acquire),
+                trust.load(Ordering::Acquire),
+            );
+            let revoked = AtomicBool::new(false);
+            Arc::new(move || {
+                if revoked.load(Ordering::Acquire) {
+                    return false;
                 }
-                let mut trusted = vec![];
+                if generation
+                    != (
+                        assets.load(Ordering::Acquire),
+                        trust.load(Ordering::Acquire),
+                    )
+                    || !crate::assets::read_profile_assets(&profile)
+                        .is_ok_and(|values| digest(&values) == Some(revision))
+                    || !identity
+                        .trusted_hosts()
+                        .is_ok_and(|current| current == pins)
+                {
+                    revoked.store(true, Ordering::Release);
+                    return false;
+                }
+                !revoked.load(Ordering::Acquire)
+            })
+        };
+        let mut directory = McpDirectory {
+            catalog: McpPolicyCatalog::from_store(store),
+            ..Default::default()
+        };
+        directory.catalog.set_validation(check.clone());
+        let index = DirectoryIndex::new(store, &hosts);
+        let entries = Rc::new(store.clone());
+        let active = self.sessions.iter().find(|tab| {
+            Some(tab.id) == self.active_id && matches!(tab.state, super::SessionState::Connected)
+        });
+        let fixture = (!self.allow_remote)
+            .then(|| self.fixture_target())
+            .flatten();
+        for asset in &store.assets {
+            if myshelltool_desktop::gateway_asset::is_gateway_asset(asset) {
+                continue;
+            }
+            let target = Target::from_asset(asset);
+            let mut verified = None;
+            let result = (|| -> Result<AgentTarget, &'static str> {
                 let route = match jump_host_of(asset) {
-                    Some(first) => jump::scoped_route(&store.assets, first, &target).ok()?,
+                    Some(first) => jump::scoped_route(&store.assets, first, &target)
+                        .map_err(|_| "跳板链不可用")?,
                     None => vec![],
                 };
-                for item in std::iter::once(asset).chain(route) {
-                    let mut peer = Target::from_asset(item);
-                    peer.host = jump::normalized_host(&peer.host);
-                    let endpoint = peer.endpoint();
-                    let key = hosts
-                        .iter()
-                        .find(|host| host.endpoint == endpoint)?
-                        .key
-                        .clone();
-                    trusted.push((endpoint, key));
+                let trusted = index.verify(asset, &route)?;
+                let key = trusted[0].1.clone();
+                if !self.allow_remote
+                    && (fixture.as_ref() != Some(&target)
+                        || !route.is_empty()
+                        || self
+                            .fixture
+                            .as_ref()
+                            .is_none_or(|test| test.fingerprint() != key.fingerprint))
+                {
+                    return Err("隔离配置只允许本机回环服务");
                 }
-                let key = trusted.first()?.1.clone();
-                if !self.allow_remote && self.fixture.as_ref()?.fingerprint() != key.fingerprint {
-                    return None;
+                let saved =
+                    SavedMcpIdentity::from_route(asset, &route).ok_or("无法核实连接身份")?;
+                let identity_hash = saved.grant_identity(&trusted).ok_or("无法核实连接身份")?;
+                verified = Some(identity_hash.clone());
+                if active.is_some_and(|tab| {
+                    tab.asset_id.as_ref() == Some(&asset.id)
+                        && tab.target == target
+                        && tab.mcp_identity.as_ref() == Some(&saved)
+                        && matches_session_keys(tab, &trusted)
+                }) {
+                    directory.session_identity = Some((identity_hash.clone(), check.clone()));
                 }
-                let proof = trusted
-                    .iter()
-                    .map(|(endpoint, key)| (endpoint, &key.algorithm, &key.fingerprint))
-                    .collect::<Vec<_>>();
-                let identity_hash = format!(
-                    "{:x}",
-                    Sha256::digest(serde_json::to_vec(&(saved.0, proof)).ok()?)
-                );
+                jump::noninteractive_authentication(asset).map_err(|_| "缺少非交互登录配置")?;
+                for hop in route {
+                    jump::noninteractive_authentication(hop)
+                        .map_err(|_| "跳板缺少非交互登录配置")?;
+                }
                 let owner = cx.weak_entity();
                 let asset_id = asset.id.clone();
-                let source = asset.clone();
-                let expected = key.clone();
+                let expected = target.clone();
                 let gui = Rc::new(move |cx: &gpui_kit::App| {
                     let owner = owner.upgrade()?;
                     let view = owner.read(cx);
                     view.sessions.iter().find_map(|tab| {
-                        let transport = tab.transport.as_ref()?;
                         (tab.asset_id.as_ref() == Some(&asset_id)
                             && tab.mcp_identity.as_ref() == Some(&saved)
-                            && tab.target == Target::from_asset(&source)
+                            && tab.target == expected
                             && matches!(tab.state, super::SessionState::Connected)
-                            && transport.is_active()
-                            && transport.accepted_host_key().as_ref() == Some(&expected))
-                        .then(|| transport.diagnostic_client())
+                            && matches_session_keys(tab, &trusted))
+                        .then(|| {
+                            tab.transport
+                                .as_ref()
+                                .map(|client| client.diagnostic_client())
+                        })
+                        .flatten()
                     })
                 });
-                // Bind the connection to the reviewed immutable catalog. Reopening the
-                // file to choose credentials after approval could select a newer route.
-                jump::noninteractive_authentication(asset).ok()?;
-                jump::configured_route(&store.assets, asset, &target).ok()?;
                 let entry = asset.clone();
                 let endpoint = target.clone();
                 let catalog = entries.clone();
@@ -244,38 +384,14 @@ impl super::Workbench {
                             String,
                         >,
                     >);
-                let service_credential =
-                    myshelltool_desktop::auth::ServiceCredential::for_asset(identity, asset);
-                let profile = profile.to_path_buf();
-                let identity = identity.clone();
-                let asset_generation = self.desktop.mcp_asset_generation.clone();
-                let host_generation = self.desktop.mcp_host_generation.clone();
-                let version = (
-                    asset_generation.load(Ordering::Acquire),
-                    host_generation.load(Ordering::Acquire),
-                );
-                let expected_revision = revision?;
-                let scope_asset =
-                    McpScopeAsset::from_asset(asset).with_validation(Arc::new(move || {
-                        version
-                            == (
-                                asset_generation.load(Ordering::Acquire),
-                                host_generation.load(Ordering::Acquire),
-                            )
-                            && crate::assets::read_profile_assets(&profile)
-                                .is_ok_and(|store| digest(&store) == Some(expected_revision))
-                            && identity.trusted_hosts().is_ok_and(|hosts| {
-                                trusted.iter().all(|(address, key)| {
-                                    hosts
-                                        .iter()
-                                        .any(|host| host.endpoint == *address && host.key == *key)
-                                })
-                            })
-                    }));
-                Some(AgentTarget {
+                Ok(AgentTarget {
+                    scope_asset: McpScopeAsset::from_asset(asset)
+                        .with_identity(identity_hash.clone())
+                        .with_validation(check.clone()),
                     identity: identity_hash,
-                    service_credential,
-                    scope_asset,
+                    service_credential: myshelltool_desktop::auth::ServiceCredential::for_asset(
+                        identity, asset,
+                    ),
                     metadata: McpAssetMetadata {
                         name: asset.name.clone(),
                         group: asset.group.clone(),
@@ -287,8 +403,18 @@ impl super::Workbench {
                     gui,
                     background,
                 })
-            })
-            .collect()
+            })();
+            directory.catalog.set_asset_context(
+                &asset.id,
+                self.jump_only(asset),
+                verified,
+                result.as_ref().err().map(|s| s.to_string()),
+            );
+            if let Ok(target) = result {
+                directory.targets.push(target);
+            }
+        }
+        directory
     }
 }
 
@@ -296,6 +422,63 @@ impl super::Workbench {
 mod tests {
     use super::*;
     use crate::assets::{AssetBook, asset_metadata};
+
+    #[test]
+    fn catalog_grant_matches_legacy_identity_and_requires_every_hop_pin() {
+        let mut target = asset_metadata(
+            "asset".into(),
+            "回归".into(),
+            "db.invalid".into(),
+            22,
+            "demo".into(),
+            "生产".into(),
+        );
+        target.jump_host = Some("jump.invalid".into());
+        let hop = asset_metadata(
+            "hop".into(),
+            "入口".into(),
+            "jump.invalid".into(),
+            22,
+            "demo".into(),
+            "接入".into(),
+        );
+        let store = ConnectionAssetStore {
+            assets: vec![target, hop],
+            groups: vec![],
+        };
+        let (target, hop) = (&store.assets[0], &store.assets[1]);
+        let mut pins = [target, hop].map(|peer| TrustedHost {
+            endpoint: Target::from_asset(peer).endpoint(),
+            key: AcceptedHostKey {
+                algorithm: "ssh-ed25519".into(),
+                fingerprint: peer.id.clone(),
+            },
+        });
+        let index = DirectoryIndex::new(&store, &pins);
+        let route = [hop];
+        let trusted = index.verify(target, &route).unwrap();
+        let proof = trusted
+            .iter()
+            .map(|(endpoint, key)| (endpoint, &key.algorithm, &key.fingerprint))
+            .collect::<Vec<_>>();
+        let old = SavedMcpIdentity::capture(&store, target).unwrap().0;
+        let legacy = format!(
+            "{:x}",
+            Sha256::digest(serde_json::to_vec(&(old, proof)).unwrap())
+        );
+        let saved = SavedMcpIdentity::from_route(target, &route).unwrap();
+        assert_eq!(saved.grant_identity(&trusted).unwrap(), legacy);
+        assert!(
+            DirectoryIndex::new(&store, &pins[..1])
+                .verify(target, &route)
+                .is_err()
+        );
+        pins[1].key.fingerprint = "rotated".into();
+        let changed = DirectoryIndex::new(&store, &pins)
+            .verify(target, &route)
+            .unwrap();
+        assert_ne!(saved.grant_identity(&changed).unwrap(), legacy);
+    }
 
     #[test]
     fn mcp_identity_uses_unique_saved_id_and_full_route_but_excludes_presentation() {
@@ -467,7 +650,10 @@ mod tests {
             Ok(())
         })
         .unwrap();
-        let identity = IdentityStore::new(directory.clone()).unwrap();
+        let generation = Arc::new(AtomicU64::new(0));
+        let identity = IdentityStore::new(directory.clone())
+            .unwrap()
+            .with_trust_generation(generation.clone());
         let original = AcceptedHostKey {
             algorithm: "ssh-ed25519".into(),
             fingerprint: format!("SHA256:{}", "A".repeat(43)),
@@ -497,9 +683,16 @@ mod tests {
         )
         .unwrap();
         assert!(proof.is_current());
+        assert!(
+            !identity
+                .forget_host("unknown.invalid:22", &original.fingerprint)
+                .unwrap()
+        );
+        assert_eq!(generation.load(Ordering::Acquire), 0);
         identity
             .forget_host("mock.invalid:22", &original.fingerprint)
             .unwrap();
+        assert_eq!(generation.load(Ordering::Acquire), 1);
         assert!(!proof.is_current());
     }
 }

@@ -85,15 +85,8 @@ impl Workbench {
             .map_err(Clone::clone)
             .and_then(|store| store.forget_host(&host.endpoint, &host.key.fingerprint));
         self.refresh_trusted_hosts();
-        if result.is_ok() {
-            #[cfg(feature = "mcp")]
-            {
-                self.desktop
-                    .mcp_host_generation
-                    .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
-                self.revoke_mcp_session(cx);
-            }
-        }
+        #[cfg(feature = "mcp")]
+        self.refresh_mcp_trust(cx);
         if let Err(error) = result {
             self.trusted_hosts.error = Some(error);
         }
@@ -186,7 +179,7 @@ impl Workbench {
                     DialogPopup::new()
                         .w(size.width)
                         .max_w_full()
-                        .max_h(size.height)
+                        .h(size.height.min(px(520.)))
                         .overflow_hidden()
                         .flex()
                         .flex_col()
@@ -207,6 +200,7 @@ impl Workbench {
                         .child(
                             div()
                                 .id("trusted-host-list")
+                                .flex_1()
                                 .min_h_0()
                                 .overflow_y_scroll()
                                 .flex()

@@ -118,6 +118,8 @@ pub(super) struct AssetEditor {
     method: AuthMethod,
     previous: Option<ConnectionAsset>,
     error: Option<String>,
+    #[cfg(feature = "mcp")]
+    protection: Option<(String, String)>,
     modal_focus: FocusHandle,
     close_focus: FocusHandle,
     cancel_focus: FocusHandle,
@@ -160,6 +162,8 @@ impl AssetEditor {
             method: AuthMethod::Password,
             previous: None,
             error: None,
+            #[cfg(feature = "mcp")]
+            protection: None,
             modal_focus: cx.focus_handle(),
             close_focus: cx.focus_handle(),
             cancel_focus: cx.focus_handle(),
@@ -486,6 +490,8 @@ impl Workbench {
             .update(cx, |input, cx| input.set_value("", window, cx));
         self.asset_editor.operation = None;
         self.asset_editor.error = None;
+        #[cfg(feature = "mcp")]
+        { self.asset_editor.protection = None; }
         if let Some(parent) = self.suspended_asset_editor.take() {
             self.asset_editor = parent;
             self.asset_editor.modal_focus.focus(window, cx);
@@ -779,18 +785,32 @@ impl Workbench {
                     ensure_asset_group(book, &group).map_err(|_| "无法新建分组。".into())
                 })
             }
-            Operation::RenameGroup(old) => {
-                validate_group(&group, false)?;
-                self.asset_book.change_with_jump_settings(move |book, settings| {
-                    super::jump_center::guard_group_change(settings, &old)?;
-                    rename_asset_group(book, &old, &group)
-                        .map_err(|_| "无法重命名分组，请检查新路径。".into())
+            ref operation @ (Operation::RenameGroup(ref old) | Operation::DissolveGroup(ref old)) => {
+                let rename = matches!(operation, Operation::RenameGroup(_));
+                if rename {
+                    validate_group(&group, false)?;
+                }
+                #[cfg(feature = "mcp")]
+                let root = self.asset_book.data_directory()?.to_path_buf();
+                #[cfg(feature = "mcp")]
+                { self.asset_editor.protection = None; }
+                self.asset_book.change_with_jump_settings(|book, settings| {
+                    super::jump_center::guard_group_change(settings, old)?;
+                    #[cfg(feature = "mcp")]
+                    if let Err(conflict) = myshelltool_desktop::mcp::directory::guard_group_change(
+                        &root, book, old, rename.then_some(group.as_str()),
+                    ) {
+                        self.asset_editor.protection = conflict.protect.map(|path| (group.clone(), path));
+                        return Err(conflict.message);
+                    }
+                    if rename {
+                        rename_asset_group(book, old, &group)
+                            .map_err(|_| "无法重命名分组，请检查新路径。".into())
+                    } else {
+                        dissolve_asset_group(book, old).map_err(|_| "无法解散分组。".into())
+                    }
                 })
             }
-            Operation::DissolveGroup(old) => self.asset_book.change_with_jump_settings(move |book, settings| {
-                super::jump_center::guard_group_change(settings, &old)?;
-                dissolve_asset_group(book, &old).map_err(|_| "无法解散分组。".into())
-            }),
         }
     }
 
@@ -801,6 +821,21 @@ impl Workbench {
     ) -> Option<AnyElement> {
         let editor = &self.asset_editor;
         let operation = editor.operation.as_ref()?;
+        #[cfg(feature = "mcp")]
+        let protection = editor.protection.as_ref()
+            .filter(|(input, _)| input == editor.group.read(cx).value().trim())
+            .map(|(_, path)| {
+                let path = path.clone();
+                myshelltool_desktop::theme::pointer_button("mcp-protect-destination")
+                    .outline().label("先保护目标分组")
+                    .on_click(cx.listener(move |view, _, window, cx| {
+                        if let Some(panel) = view.prepare_mcp_panel(window, cx) {
+                            panel.update(cx, |panel, cx| panel.protect_group(path.clone(), window, cx));
+                        }
+                    }))
+            });
+        #[cfg(not(feature = "mcp"))]
+        let protection = None::<gpui_kit::Div>;
         let theme = WorkspaceTheme::read(cx);
         let weak = cx.weak_entity();
         let keyboard_view = weak.clone();
@@ -856,7 +891,7 @@ impl Workbench {
                         .w(size.width)
                         .max_w_full()
                         .when(asset_form, |popup| popup.h(form_height))
-                        .when(!asset_form, |popup| popup.max_h(size.height))
+                        .when(!asset_form, |popup| popup.h(size.height.min(px(280.))))
                         .overflow_hidden()
                         .border_1()
                         .border_color(theme.border)
@@ -879,8 +914,9 @@ impl Workbench {
                         .child(
                             div()
                                 .id("asset-editor-fields")
+                                .flex_1()
                                 .when(asset_form, |body| {
-                                    body.flex_1().role(Role::Region).aria_label("连接资产表单")
+                                    body.role(Role::Region).aria_label("连接资产表单")
                                 })
                                 .min_h_0()
                                 .overflow_y_scroll()
@@ -932,6 +968,7 @@ impl Workbench {
                         .child(
                             dialog_footer(theme)
                                 .when(asset_form, |footer| footer.justify_between())
+                                .children(protection)
                                 .child(
                                     cancel
                                         .label("取消")

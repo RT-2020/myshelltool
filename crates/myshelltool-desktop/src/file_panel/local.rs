@@ -21,7 +21,7 @@ use tokio_util::task::AbortOnDropHandle;
 
 use crate::{
     editor::EditorLocalFileDrag,
-    files::{DirectoryListing, EntryKind, list_local, list_local_below},
+    files::{DirectoryListing, EntryKind, list_default_local, list_local, list_local_below},
     theme::{ButtonCursorExt, MONO_FONT, WorkspaceTheme},
 };
 
@@ -32,6 +32,13 @@ use super::{
     view::{activates_file_row, file_icon_button, file_row, toolbar_button},
 };
 
+enum LocalLoad {
+    Desktop,
+    Profile(PathBuf),
+    SelectedRoot(PathBuf),
+    Below { root: PathBuf, path: PathBuf },
+}
+
 pub(super) struct LocalBrowser {
     pub open: bool,
     pub listing: Option<DirectoryListing>,
@@ -39,6 +46,8 @@ pub(super) struct LocalBrowser {
     pub(super) view: super::listing::ListingView,
     pub request: Option<Task<()>>,
     pub(super) root: Option<PathBuf>,
+    #[cfg(feature = "mcp")]
+    pub(super) root_selected: bool,
     pub(super) input: Entity<InputState>,
     pub(super) path_editing: bool,
     pub(super) filter_open: bool,
@@ -81,12 +90,14 @@ impl LocalBrowser {
             _ => {}
         });
         Self {
-            open: false,
+            open: true,
             listing: None,
             selected: BTreeSet::new(),
             view: super::listing::ListingView::new(true, window, cx),
             request: None,
             root: None,
+            #[cfg(feature = "mcp")]
+            root_selected: false,
             input,
             path_editing: false,
             filter_open: false,
@@ -113,6 +124,30 @@ impl LocalBrowser {
 }
 
 impl FilePanel {
+    pub(super) fn load_default_local_directory(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.local.open
+            || self.local.root.is_some()
+            || self.local.request.is_some()
+            || self.local.error.is_some()
+            || self.local.picker_open()
+        {
+            return;
+        }
+        let source = if self.isolated {
+            let Some(profile) = self.editor_profile.clone() else {
+                return;
+            };
+            LocalLoad::Profile(profile)
+        } else {
+            LocalLoad::Desktop
+        };
+        self.start_local_load(source, window, cx);
+    }
+
     fn local_breadcrumbs(&self, theme: WorkspaceTheme, cx: &mut Context<Self>) -> AnyElement {
         let loaded = self.local.listing.is_some();
         if self.local.path_editing {
@@ -336,27 +371,39 @@ impl FilePanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !choose_root
-            && !self
+        let source = if choose_root {
+            LocalLoad::SelectedRoot(path)
+        } else {
+            let Some(root) = self
                 .local
                 .root
                 .as_ref()
-                .is_some_and(|root| path.starts_with(root))
-        {
-            return;
-        }
+                .filter(|root| path.starts_with(root))
+            else {
+                return;
+            };
+            LocalLoad::Below {
+                root: root.clone(),
+                path,
+            }
+        };
+        self.start_local_load(source, window, cx);
+    }
+
+    fn start_local_load(&mut self, source: LocalLoad, window: &mut Window, cx: &mut Context<Self>) {
         self.local.generation = self.local.generation.wrapping_add(1);
         let generation = self.local.generation;
         self.local.error = None;
-        let root = if choose_root {
-            None
-        } else {
-            self.local.root.clone()
-        };
+        let replace_root = !matches!(&source, LocalLoad::Below { .. });
+        #[cfg(feature = "mcp")]
+        let root_selected = matches!(&source, LocalLoad::SelectedRoot(_));
         let request = AbortOnDropHandle::new(self.runtime.spawn(async move {
-            match root {
-                Some(root) => list_local_below(&root, &path).await,
-                None => list_local(Some(&path)).await,
+            match source {
+                LocalLoad::Desktop => list_default_local().await,
+                LocalLoad::Profile(path) | LocalLoad::SelectedRoot(path) => {
+                    list_local(Some(&path)).await
+                }
+                LocalLoad::Below { root, path } => list_local_below(&root, &path).await,
             }
         }));
         self.local.request = Some(cx.spawn_in(window, async move |panel, cx| {
@@ -369,16 +416,20 @@ impl FilePanel {
                 local.request = None;
                 match result {
                     Ok(Ok(listing))
-                        if choose_root
+                        if replace_root
                             || local
                                 .root
                                 .as_ref()
                                 .is_some_and(|root| Path::new(&listing.path).starts_with(root)) =>
                     {
-                        if choose_root {
+                        if replace_root {
                             local.root = Some(PathBuf::from(&listing.path));
+                            #[cfg(feature = "mcp")]
+                            {
+                                local.root_selected = root_selected;
+                            }
                         }
-                        if local.current_path() != Some(Path::new(&listing.path)) || choose_root {
+                        if local.current_path() != Some(Path::new(&listing.path)) || replace_root {
                             local.selected.clear();
                             local.view.anchor = None;
                             local.scroll = UniformListScrollHandle::new();

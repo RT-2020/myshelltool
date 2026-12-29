@@ -429,7 +429,7 @@ impl Workbench {
                     DialogPopup::new()
                         .w(size.width)
                         .max_w_full()
-                        .max_h(size.height)
+                        .h(size.height.min(px(640.)))
                         .overflow_hidden()
                         .flex()
                         .flex_col()
@@ -448,6 +448,7 @@ impl Workbench {
                         .child(
                             div()
                                 .id("asset-import-content")
+                                .flex_1()
                                 .min_h_0()
                                 .overflow_y_scroll()
                                 .flex()

@@ -254,9 +254,9 @@ impl Workbench {
     }
 
     #[cfg(feature = "mcp")]
-    pub(super) fn hide_settings_mcp(&mut self, _: &mut Window, cx: &mut Context<Self>) -> bool {
+    pub(super) fn hide_settings_mcp(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         if let Some(panel) = &self.mcp_panel {
-            panel.update(cx, |panel, cx| panel.hide_embedded(cx));
+            panel.update(cx, |panel, cx| panel.hide_embedded(window, cx));
         }
         true
     }
@@ -271,7 +271,7 @@ impl Workbench {
     }
 
     #[cfg(feature = "mcp")]
-    fn prepare_mcp_panel(
+    pub(super) fn prepare_mcp_panel(
         &mut self,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -279,7 +279,7 @@ impl Workbench {
         use super::mcp_access::{HostTrustProof, McpAssetProof, SavedMcpIdentity};
         use myshelltool_desktop::mcp::{McpScopeAsset, McpScopeStore};
         use myshelltool_desktop::mcp_panel::{
-            McpAssetMetadata, McpHostKey, McpPanel, McpPolicyCatalog, McpSessionAccess,
+            McpAssetMetadata, McpHostKey, McpPanel, McpSessionAccess,
         };
         let Ok(directory) = self
             .asset_book
@@ -323,15 +323,8 @@ impl Workbench {
             }));
         }
         let store = self.asset_book.reload().ok();
-        let catalog = store
-            .as_ref()
-            .map(McpPolicyCatalog::from_store)
-            .unwrap_or_default();
-        let targets = if store.is_some() {
-            self.mcp_targets(cx)
-        } else {
-            vec![]
-        };
+        let super::mcp_access::McpDirectory { catalog, targets, session_identity } =
+            store.as_ref().map(|store| self.mcp_directory(store, cx)).unwrap_or_default();
         panel.update(cx, |panel, cx| {
             panel.set_targets(targets, cx);
             panel.set_policy_catalog(catalog, cx);
@@ -343,7 +336,7 @@ impl Workbench {
             let key = session.transport.as_ref()?.accepted_host_key()?;
             let require_persisted_host =
                 matches!(session.host_trust, super::sessions::HostTrust::Remembered);
-            let proof = McpAssetProof::new(
+            let mut proof = McpAssetProof::new(
                 directory,
                 store,
                 key,
@@ -351,7 +344,11 @@ impl Workbench {
                 self.desktop.mcp_host_generation.clone(),
                 HostTrustProof {
                     identity: self.identity_store.as_ref().ok().cloned(),
-                    endpoint: session.target.endpoint(),
+                    endpoint: {
+                        let mut target = session.target.clone();
+                        target.host = super::jump::normalized_host(&target.host);
+                        target.endpoint()
+                    },
                     require_persisted: require_persisted_host,
                 },
             )?;
@@ -365,8 +362,13 @@ impl Workbench {
                     {
                         return None;
                     }
+                    let mut scope_asset = McpScopeAsset::from_asset(saved);
+                    if let Some((hash, check)) = session_identity {
+                        scope_asset = scope_asset.with_identity(hash);
+                        proof.catalog_check = Some(check);
+                    }
                     let validation = proof.clone();
-                    let scope_asset = McpScopeAsset::from_asset(saved)
+                    let scope_asset = scope_asset
                         .with_validation(std::sync::Arc::new(move || validation.is_current()));
                     (
                         Some((saved.name.clone(), saved.group.clone(), saved.tags.clone())),
@@ -588,6 +590,15 @@ impl Workbench {
     }
 
     #[cfg(feature = "mcp")]
+    pub(super) fn refresh_mcp_trust(&mut self, cx: &mut Context<Self>) {
+        let generation = self.desktop.mcp_host_generation.load(std::sync::atomic::Ordering::Acquire);
+        if self.observed_trust_generation != generation {
+            self.observed_trust_generation = generation;
+            self.refresh_mcp_asset_context(cx);
+        }
+    }
+
+    #[cfg(feature = "mcp")]
     pub(super) fn refresh_mcp_asset_context(&mut self, cx: &mut Context<Self>) {
         if self.mcp_asset_proof.as_ref().is_some_and(|proof| {
             self.asset_book.load_error().is_some() || !proof.matches(self.asset_book.entries())
@@ -595,16 +606,14 @@ impl Workbench {
             self.revoke_mcp_session(cx);
         }
         if let Some(panel) = &self.mcp_panel {
-            use myshelltool_desktop::mcp_panel::McpPolicyCatalog;
-            let catalog = if self.asset_book.load_error().is_none() {
-                McpPolicyCatalog::from_store(self.asset_book.entries())
+            let next = if self.asset_book.load_error().is_none() {
+                self.mcp_directory(self.asset_book.entries(), cx)
             } else {
-                McpPolicyCatalog::default()
+                Default::default()
             };
-            let targets = self.mcp_targets(cx);
             panel.update(cx, |panel, cx| {
-                panel.set_targets(targets, cx);
-                panel.set_policy_catalog(catalog, cx)
+                panel.set_targets(next.targets, cx);
+                panel.set_policy_catalog(next.catalog, cx)
             });
         }
     }

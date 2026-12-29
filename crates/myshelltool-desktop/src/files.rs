@@ -25,6 +25,8 @@ pub(crate) use editor::{
     review_editor_local_copy_destination, write_reviewed_editor_local_copy,
 };
 pub use editor::{FILE_EDITOR_LIMIT, FileSnapshot, read_local_snapshot, write_local_snapshot};
+#[cfg(feature = "desktop")]
+pub(crate) use local::list_default_local;
 pub use local::{
     create_local_dir, join_local_path, list_local, list_local_below, read_local, stat_local,
 };

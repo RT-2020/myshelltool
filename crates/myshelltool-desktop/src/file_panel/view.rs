@@ -74,7 +74,8 @@ fn view_pill(
         } else {
             FontWeight::NORMAL
         })
-        .label(label);
+        .label(label)
+        .aria_selected(active);
     if active {
         button.bg(theme.control).custom(
             theme
@@ -163,6 +164,17 @@ impl Render for FilePanel {
                             .border_1()
                             .border_color(theme.border)
                             .child(
+                                view_pill("toggle-local-pane", "双栏", self.local.open, theme, cx)
+                                    .on_click(cx.listener(|panel, _, window, cx| {
+                                        if !panel.local.open {
+                                            panel.local.open = true;
+                                            panel.load_default_local_directory(window, cx);
+                                            cx.notify();
+                                        }
+                                    })),
+                            )
+                            .child(div().w(px(1.)).h_full().bg(theme.border))
+                            .child(
                                 view_pill(
                                     "view-remote-only",
                                     "仅远程",
@@ -178,14 +190,6 @@ impl Render for FilePanel {
                                         }
                                     },
                                 )),
-                            )
-                            .child(div().w(px(1.)).h_full().bg(theme.border))
-                            .child(
-                                view_pill("toggle-local-pane", "双栏", self.local.open, theme, cx)
-                                    .on_click(cx.listener(|panel, _, _, cx| {
-                                        panel.local.open = !panel.local.open;
-                                        cx.notify();
-                                    })),
                             ),
                     )
                     .child(

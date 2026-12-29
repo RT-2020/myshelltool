@@ -1102,7 +1102,12 @@ impl FilePanel {
         use scoped_transfer::Direction;
         let client = self.client.clone()?;
         let remote_root = self.loaded_remote_directory()?;
-        if !self.local.open || self.local.request.is_some() || self.local.error.is_some() {
+        if !self.local.open
+            || !self.local.root_selected
+            || self.local.request.is_some()
+            || self.local.error.is_some()
+            || self.local.picker_open()
+        {
             return None;
         }
         let local_root = self.local.current_path()?;

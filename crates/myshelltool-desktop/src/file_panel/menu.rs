@@ -141,9 +141,10 @@ impl FilePanel {
             } else {
                 "显示本机面板"
             })
-            .on_click(move |_, _, cx| {
+            .on_click(move |_, window, cx| {
                 let _ = toggle.update(cx, |panel, cx| {
                     panel.local.open = !panel.local.open;
+                    panel.load_default_local_directory(window, cx);
                     cx.notify();
                 });
             }),

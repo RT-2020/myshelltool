@@ -16,7 +16,7 @@ use crate::auth::{read_bounded, verify_directory, verify_entry};
 use super::Operation;
 
 const MAX_AUDIT: usize = 1000;
-const MAX_BYTES: u64 = 256 * 1024;
+const MAX_BYTES: u64 = 2 * 1024 * 1024;
 const RETENTION_MS: u64 = 30 * 24 * 60 * 60 * 1000;
 const FILE: &str = "audit.json";
 pub(crate) const SUDO_CONFIRMED: &str = "sudo:confirmed";
@@ -86,6 +86,75 @@ pub struct McpAuditRecord {
     pub operation: Option<Operation>,
     #[serde(default)]
     pub parameter_summary: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub execution: Option<McpAuditExecution>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct McpAuditExecution {
+    pub intent: String,
+    pub command: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_code: Option<i64>,
+}
+
+impl McpAuditExecution {
+    pub(super) fn new(intent: &str, command: &str) -> Self {
+        Self {
+            intent: audit_text(intent),
+            command: audit_text(command),
+            exit_code: None,
+        }
+    }
+}
+
+fn audit_text(value: &str) -> String {
+    use myshelltool_core::redact::{redact_command, redact_output};
+    let lower = value.to_ascii_lowercase();
+    const HIDDEN: &str = "含敏感信息，已隐藏";
+    // Withhold credential-bearing text whose value may span shell tokens or lines.
+    if ["private key", "authorization:", "bearer ", "cookie", "password", "passwd",
+        "token", "secret", "credential", "api_key", "api-key", "apikey", "ghp_", "gho_",
+        "github_pat_", "sshpass", "identified", "口令", "密码", "令牌", "私钥"]
+        .iter()
+        .any(|marker| lower.contains(marker))
+        || value.split_whitespace().any(|word| {
+            word.contains("://") && word.split_once("://").is_some_and(|(_, rest)| {
+                rest.split('/').next().is_some_and(|authority| authority.contains('@'))
+            })
+        })
+    {
+        return HIDDEN.into();
+    }
+    if redact_command(value) != value
+        || redact_output(value) != value.strip_suffix('\n').unwrap_or(value)
+    {
+        // Do not leave fragments of a partially recognized credential in the record.
+        return HIDDEN.into();
+    }
+    value.into()
+}
+
+#[cfg(test)]
+#[test]
+fn execution_audit_keeps_readable_text_and_withholds_credential_values() {
+    let ordinary = McpAuditExecution::new("检查服务", "systemctl status demo.service");
+    assert_eq!(ordinary.intent, "检查服务");
+    assert_eq!(ordinary.command, "systemctl status demo.service");
+    let multiline = "printf '%s\\n' 'line 1'\nprintf '%s\\n' 'line 2'\n\n";
+    assert_eq!(McpAuditExecution::new("检查输出", multiline).command, multiline);
+    for credential in [
+        r#"curl -H "Authorization: Bearer SYNTHETIC_VALUE" https://example.invalid"#,
+        r#"curl -H 'Cookie: session=SYNTHETIC_VALUE' https://example.invalid"#,
+        r#"curl -u 'staff:SYNTHETIC_VALUE' https://example.invalid"#,
+        "curl https://fixture:SYNTHETIC_VALUE@example.invalid",
+        "sshpass -p SYNTHETIC_VALUE ssh fixture.invalid",
+        "tool --password=SYNTHETIC_VALUE",
+    ] {
+        let execution = McpAuditExecution::new("核对本次操作", credential);
+        assert!(!execution.command.contains("SYNTHETIC_VALUE"));
+    }
 }
 
 impl McpAuditRecord {
@@ -170,7 +239,7 @@ impl Audit {
         outcome: McpAuditOutcome,
         operation: Option<Operation>,
     ) -> bool {
-        self.record_operation_with_summary(outcome, operation, None)
+        self.record_operation_with_summary(outcome, operation, None, None)
     }
 
     pub(super) fn record_operation_with_summary(
@@ -178,6 +247,7 @@ impl Audit {
         outcome: McpAuditOutcome,
         operation: Option<Operation>,
         parameter_summary: Option<String>,
+        execution: Option<McpAuditExecution>,
     ) -> bool {
         let timestamp_ms = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -195,6 +265,7 @@ impl Audit {
             outcome,
             operation,
             parameter_summary,
+            execution,
         };
         if outcome == McpAuditOutcome::Unauthorized {
             // Unauthenticated clients cannot churn disk writes or displace
@@ -216,7 +287,7 @@ impl Audit {
             next.pop_front();
         }
         if let Some(path) = &self.path {
-            let result = serde_json::to_vec(&next).map_err(|_| ()).and_then(|bytes| {
+            let result = bounded_history(&mut next).map_err(|_| ()).and_then(|bytes| {
                 verify_entry(path, false).map_err(|_| ())?;
                 write_atomic(path, &bytes).map_err(|_| ())?;
                 Ok(bytes)
@@ -265,6 +336,19 @@ impl Audit {
     pub(super) fn finish(&self) {
         drop(self.state.lock());
     }
+}
+
+fn bounded_history(next: &mut VecDeque<McpAuditRecord>) -> serde_json::Result<Vec<u8>> {
+    let bytes = serde_json::to_vec(next)?;
+    let mut length = bytes.len() as u64;
+    if length <= MAX_BYTES {
+        return Ok(bytes);
+    }
+    while length > MAX_BYTES {
+        let Some(oldest) = next.pop_front() else { break };
+        length = length.saturating_sub(serde_json::to_vec(&oldest)?.len() as u64 + 1);
+    }
+    serde_json::to_vec(next)
 }
 
 fn entries(state: &State) -> Vec<McpAuditRecord> {

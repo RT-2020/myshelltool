@@ -1,5 +1,5 @@
 use gpui_kit::{
-    Context, FontWeight, Hsla, InteractiveElement, IntoElement, ParentElement, Role, SharedString,
+    ClipboardItem, Context, FontWeight, Hsla, InteractiveElement, IntoElement, ParentElement, Role, SharedString,
     StatefulInteractiveElement, Styled,
     component::{Sizable, button::ButtonVariants, input::Input},
     div,
@@ -20,7 +20,6 @@ use gpui_kit::assets::IconName;
 pub(super) const AUDIT_PAGE_INITIAL: usize = 30;
 const AUDIT_PAGE_STEP: usize = 50;
 const AUDIT_COL_OUTCOME: f32 = 82.;
-const AUDIT_COL_OPERATION: f32 = 112.;
 const AUDIT_COL_TIME: f32 = 104.;
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -62,10 +61,12 @@ impl AuditFilter {
         }
     }
 
-    fn matches(self, outcome: McpAuditOutcome) -> bool {
+    fn matches(self, record: &McpAuditRecord) -> bool {
+        let outcome = record.outcome;
+        let attention = needs_attention(record);
         match self {
             Self::All => true,
-            Self::Approved => matches!(
+            Self::Approved => !attention && matches!(
                 outcome,
                 McpAuditOutcome::StatusRead
                     | McpAuditOutcome::ApprovedRead
@@ -77,7 +78,7 @@ impl AuditFilter {
             ),
             Self::Refused => outcome == McpAuditOutcome::Refused,
             Self::Unauthorized => outcome == McpAuditOutcome::Unauthorized,
-            Self::Attention => matches!(
+            Self::Attention => attention || matches!(
                 outcome,
                 McpAuditOutcome::TransferCancelled
                     | McpAuditOutcome::TransferUnconfirmed
@@ -88,29 +89,10 @@ impl AuditFilter {
     }
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub(super) struct AuditRowKey {
-    timestamp_ms: u64,
-    outcome: McpAuditOutcome,
-    operation: Option<Operation>,
-    parameter_summary: Option<String>,
-}
-
-impl AuditRowKey {
-    fn from_record(record: &McpAuditRecord) -> Self {
-        Self {
-            timestamp_ms: record.timestamp_ms,
-            outcome: record.outcome,
-            operation: record.operation,
-            parameter_summary: record.parameter_summary.clone(),
-        }
-    }
-}
-
 pub(super) struct AuditViewState {
     pub(super) filter: AuditFilter,
     pub(super) visible: usize,
-    pub(super) expanded: Option<(usize, AuditRowKey)>,
+    expanded: Option<(usize, McpAuditRecord)>,
 }
 
 impl Default for AuditViewState {
@@ -131,6 +113,64 @@ impl AuditViewState {
 }
 
 impl McpPanel {
+    fn render_audit_row(
+        &self,
+        index: usize,
+        record: &McpAuditRecord,
+        theme: WorkspaceTheme,
+        cx: &Context<Self>,
+    ) -> impl IntoElement {
+        let key = (index, record.clone());
+        let expanded = self.audit_view.expanded.as_ref() == Some(&key);
+        let intent = record.execution.as_ref().map_or_else(
+            || record.operation.map_or("—", Operation::label).to_owned(),
+            |execution| execution.intent.clone(),
+        );
+        let command = record.execution.as_ref().map(|execution| execution.command.clone());
+        let result = execution_result(record);
+        let detail = record.operation.map_or("—", Operation::name);
+        let tone = if needs_attention(record) { theme.warn } else { outcome_tone(record.outcome, theme) };
+        div().id(("mcp-audit-entry", index)).when(index > 0, |row| {
+            row.border_t_1().border_color(theme.border_soft)
+        })
+        .child(div().flex().items_center().gap_2().min_h(px(32.)).px_2()
+            .bg(if expanded { theme.panel_alt } else { theme.panel })
+            .child(div().flex_1().min_w_0().child(
+                pointer_button(("mcp-audit-detail", index)).ghost().xsmall().w_full().px_0()
+                    .accessibility_label(format!("查看审计详情 · {intent}"))
+                    .tooltip(intent.clone())
+                    .child(div().min_w_0().flex_1().text_left().truncate().child(intent.clone()))
+                    .on_click(cx.listener(move |view, _, _, cx| {
+                        view.audit_view.expanded = (!expanded).then(|| key.clone());
+                        cx.notify();
+                    }))
+            ))
+            .child(div().flex_1().min_w_0().flex().gap_1().items_center()
+                .child(div().flex_1().min_w_0().truncate().font_family(MONO_FONT)
+                    .text_size(px(11.5)).child(command.as_deref().unwrap_or("—").replace(['\n','\t'], " ")))
+                .children(command.clone().map(|text| audit_copy(
+                    "copy-audit-command", "复制命令", text, theme, cx,
+                ))))
+            .child(div().id(("mcp-audit-outcome", index)).role(Role::Label)
+                .aria_label(result.clone()).w(px(AUDIT_COL_OUTCOME)).flex_shrink_0()
+                .truncate().text_size(px(11.5)).text_color(tone).child(result.clone()))
+            .child(div().w(px(AUDIT_COL_TIME)).flex_shrink_0().text_right()
+                .font_family(MONO_FONT).text_size(px(11.5)).text_color(theme.muted)
+                .child(format_timestamp_short(record.timestamp_ms))))
+        .when(expanded, |row| {
+            row.child(div().flex().flex_col().gap_1().p_2().bg(theme.panel_alt)
+                .child(detail_line("执行结果", format!("{result} · {}", record.outcome_label()), theme))
+                .child(detail_line("工具", detail, theme))
+                .child(detail_line("时间", format_timestamp_full(record.timestamp_ms), theme))
+                .child(detail_line("意图", intent.clone(), theme))
+                .child(audit_copy("copy-audit-intent", "复制意图", intent, theme, cx))
+                .children(command.map(|command| detail_line("执行命令", command, theme)))
+                .when(record.parameter_summary.is_some(), |body| {
+                    body.child(detail_line("摘要", summary_label(record), theme))
+                }))
+        })
+    }
+
     pub(super) fn render_audit_card(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = WorkspaceTheme::read(cx);
         let running = self.instance.is_some();
@@ -140,7 +180,7 @@ impl McpPanel {
             .read(cx)
             .value()
             .trim()
-            .to_ascii_lowercase();
+            .to_lowercase();
         let filter = self.audit_view.filter;
         let filtered: Vec<&McpAuditRecord> = self
             .recent
@@ -303,14 +343,9 @@ impl McpPanel {
                             .text_size(px(11.5))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(theme.muted)
-                            .child(div().w(px(AUDIT_COL_OUTCOME)).flex_shrink_0().child("结果"))
-                            .child(
-                                div()
-                                    .w(px(AUDIT_COL_OPERATION))
-                                    .flex_shrink_0()
-                                    .child("操作"),
-                            )
-                            .child(div().flex_1().min_w_0().child("参数摘要"))
+                            .child(div().flex_1().min_w_0().child("意图"))
+                            .child(div().flex_1().min_w_0().child("执行命令"))
+                            .child(div().w(px(AUDIT_COL_OUTCOME)).flex_shrink_0().child("执行结果"))
                             .child(
                                 div()
                                     .w(px(AUDIT_COL_TIME))
@@ -345,165 +380,7 @@ impl McpPanel {
                                 )
                             })
                             .children(filtered.iter().take(shown).enumerate().map(
-                                |(index, record)| {
-                                    let key = (index, AuditRowKey::from_record(record));
-                                    let is_open = self.audit_view.expanded.as_ref() == Some(&key);
-                                    let dot_color = outcome_tone(record.outcome, theme);
-                                    let outcome_full = record.outcome_label();
-                                    let outcome_text = outcome_short(record.outcome);
-                                    let op_label = record
-                                        .operation
-                                        .map_or("—", |operation| operation.label());
-                                    let op_tip = record
-                                        .operation
-                                        .map_or("无具体工具操作", |operation| {
-                                            operation.name()
-                                        });
-                                    let summary_text = summary_label(record);
-                                    let time_short = format_timestamp_short(record.timestamp_ms);
-                                    let time_full = format_timestamp_full(record.timestamp_ms);
-                                    let row_id =
-                                        SharedString::from(format!("mcp-audit-row-{index}"));
-                                    let toggle_key = key.clone();
-                                    let detail_op = record.operation.map_or_else(
-                                        || "无".to_owned(),
-                                        |op| format!("{}（{}）", op.label(), op.name()),
-                                    );
-                                    let detail_summary = if summary_text == "—" {
-                                        "无附加参数摘要".to_owned()
-                                    } else {
-                                        summary_text.clone()
-                                    };
-                                    div()
-                                        .when(index > 0, |wrap| {
-                                            wrap.border_t_1().border_color(theme.border_soft)
-                                        })
-                                        .child(
-                                            div()
-                                                .id(row_id)
-                                                .h(px(28.))
-                                                .px_2()
-                                                .flex()
-                                                .items_center()
-                                                .gap_2()
-                                                .cursor_pointer()
-                                                .bg(if is_open {
-                                                    theme.panel_alt
-                                                } else {
-                                                    theme.panel
-                                                })
-                                                .hover(move |style| style.bg(theme.hover))
-                                                .on_click(cx.listener(move |view, _, _, cx| {
-                                                    if view.audit_view.expanded.as_ref()
-                                                        == Some(&toggle_key)
-                                                    {
-                                                        view.audit_view.expanded = None;
-                                                    } else {
-                                                        view.audit_view.expanded =
-                                                            Some(toggle_key.clone());
-                                                    }
-                                                    cx.notify();
-                                                }))
-                                                .child(
-                                                    div()
-                                                        .w(px(AUDIT_COL_OUTCOME))
-                                                        .flex_shrink_0()
-                                                        .flex()
-                                                        .items_center()
-                                                        .child(
-                                                            div()
-                                                                .h(px(19.))
-                                                                .px_1()
-                                                                .rounded(px(4.))
-                                                                .border_1()
-                                                                .border_color(theme.border)
-                                                                .bg(theme.panel_alt)
-                                                                .flex()
-                                                                .items_center()
-                                                                .gap_1()
-                                                                .text_size(px(11.5))
-                                                                .text_color(theme.text)
-                                                                .child(
-                                                                    div()
-                                                                        .size(px(5.))
-                                                                        .flex_shrink_0()
-                                                                        .rounded_full()
-                                                                        .bg(dot_color),
-                                                                )
-                                                                .child(outcome_text),
-                                                        ),
-                                                )
-                                                .child(
-                                                    div()
-                                                        .w(px(AUDIT_COL_OPERATION))
-                                                        .flex_shrink_0()
-                                                        .min_w_0()
-                                                        .flex()
-                                                        .items_center()
-                                                        .child(
-                                                            div()
-                                                                .max_w_full()
-                                                                .truncate()
-                                                                .px_1()
-                                                                .rounded(px(4.))
-                                                                .bg(theme.panel_alt)
-                                                                .text_size(px(11.5))
-                                                                .text_color(theme.muted)
-                                                                .child(op_label),
-                                                        ),
-                                                )
-                                                .child(
-                                                    div()
-                                                        .flex_1()
-                                                        .min_w_0()
-                                                        .truncate()
-                                                        .text_size(px(12.))
-                                                        .font_family(MONO_FONT)
-                                                        .text_color(if summary_text == "—" {
-                                                            theme.muted
-                                                        } else {
-                                                            theme.text
-                                                        })
-                                                        .child(summary_text),
-                                                )
-                                                .child(
-                                                    div()
-                                                        .w(px(AUDIT_COL_TIME))
-                                                        .flex_shrink_0()
-                                                        .text_right()
-                                                        .font_family(MONO_FONT)
-                                                        .text_size(px(11.5))
-                                                        .text_color(theme.muted)
-                                                        .child(time_short),
-                                                ),
-                                        )
-                                        .when(is_open, |wrap| {
-                                            wrap.child(
-                                                div()
-                                                    .id(SharedString::from(format!(
-                                                        "mcp-audit-detail-{index}"
-                                                    )))
-                                                    .px_3()
-                                                    .py_2()
-                                                    .border_t_1()
-                                                    .border_color(theme.border_soft)
-                                                    .bg(theme.panel_alt)
-                                                    .flex()
-                                                    .flex_col()
-                                                    .gap_1()
-                                                    .text_size(px(12.))
-                                                    .child(detail_line("结果", outcome_full, theme))
-                                                    .child(detail_line("操作", detail_op, theme))
-                                                    .child(detail_line("时间", time_full, theme))
-                                                    .child(detail_line(
-                                                        "摘要",
-                                                        detail_summary,
-                                                        theme,
-                                                    ))
-                                                    .child(detail_line("工具标识", op_tip, theme)),
-                                            )
-                                        })
-                                },
+                                |(index, record)| self.render_audit_row(index, record, theme, cx),
                             ))
                             .when(matching > shown, |body| {
                                 let label = format!("加载更多（已显示 {shown} / {matching} 条）");
@@ -544,6 +421,37 @@ impl McpPanel {
                     ),
             )
     }
+}
+
+fn audit_copy(
+    id: &'static str,
+    label: &'static str,
+    text: String,
+    theme: WorkspaceTheme,
+    cx: &gpui_kit::App,
+) -> gpui_kit::component::button::Button {
+    pointer_button(id).ghost().xsmall().compact()
+        .custom(theme.button_style(cx))
+        .icon(IconName::Copy).accessibility_label(label).tooltip(label)
+        .on_click(move |_, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(text.clone())))
+}
+
+fn needs_attention(record: &McpAuditRecord) -> bool {
+    record.execution.as_ref().and_then(|execution| execution.exit_code).is_some_and(|code| code != 0)
+        || matches!(record.parameter_summary.as_deref(), Some(crate::mcp::COMMAND_UNCONFIRMED | crate::mcp::SUDO_UNCONFIRMED))
+}
+
+fn execution_result(record: &McpAuditRecord) -> String {
+    if let Some(code) = record.execution.as_ref().and_then(|execution| execution.exit_code) {
+        return if code == 0 { "成功 · 0".into() } else { format!("退出码 {code}") };
+    }
+    if needs_attention(record) {
+        return "待核对".into();
+    }
+    if record.execution.is_some() && matches!(record.operation, Some(Operation::ServiceStatus | Operation::ServiceControl)) {
+        return "已核实".into();
+    }
+    outcome_short(record.outcome).into()
 }
 
 fn detail_line(
@@ -629,7 +537,7 @@ pub(super) fn summary_label(record: &McpAuditRecord) -> String {
 }
 
 pub(super) fn audit_matches(record: &McpAuditRecord, query: &str, filter: AuditFilter) -> bool {
-    if !filter.matches(record.outcome) {
+    if !filter.matches(record) {
         return false;
     }
     if query.is_empty() {
@@ -641,6 +549,11 @@ pub(super) fn audit_matches(record: &McpAuditRecord, query: &str, filter: AuditF
                 || operation.label().to_ascii_lowercase().contains(query)
         })
         || summary_label(record).to_ascii_lowercase().contains(query)
+        || execution_result(record).contains(query)
+        || record.execution.as_ref().is_some_and(|execution| {
+            execution.intent.to_lowercase().contains(query)
+                || execution.command.to_lowercase().contains(query)
+        })
 }
 
 fn format_timestamp_full(timestamp_ms: u64) -> String {
@@ -726,6 +639,7 @@ mod tests {
             outcome: McpAuditOutcome::ApprovedServiceMutation,
             operation: Some(Operation::ServiceControl),
             parameter_summary: Some(crate::mcp::SUDO_CONFIRMED.into()),
+            execution: None,
         };
         assert_eq!(summary_label(&confirmed), "sudo 已核实");
 
@@ -749,6 +663,7 @@ mod tests {
             outcome: McpAuditOutcome::Refused,
             operation: Some(Operation::SftpUpload),
             parameter_summary: Some("target=/tmp/demo.txt".into()),
+            execution: None,
         };
         assert!(audit_matches(&record, "", AuditFilter::All));
         assert!(audit_matches(&record, "", AuditFilter::Refused));

@@ -23,7 +23,10 @@ const MAX_TRUST_BYTES: u64 = 1024 * 1024;
 const MAX_CREDENTIAL_BYTES: u64 = 1024 * 1024;
 
 #[derive(Clone)]
-pub struct IdentityStore(Arc<PathBuf>);
+pub struct IdentityStore(
+    Arc<PathBuf>,
+    #[cfg(feature = "mcp")] Option<Arc<std::sync::atomic::AtomicU64>>,
+);
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct TrustedHost {
@@ -217,7 +220,18 @@ impl IdentityStore {
             return Err("原生认证配置必须位于本机绝对路径。".into());
         }
         verify_directory(&directory)?;
-        Ok(Self(Arc::new(directory)))
+        Ok(Self(
+            Arc::new(directory),
+            #[cfg(feature = "mcp")]
+            None,
+        ))
+    }
+
+    /// Publish actual trust-file writes, even if authentication subsequently fails.
+    #[cfg(feature = "mcp")]
+    pub fn with_trust_generation(mut self, generation: Arc<std::sync::atomic::AtomicU64>) -> Self {
+        self.1 = Some(generation);
+        self
     }
 
     /// Reuse core's asset transaction for password, passphrase and managed-key writes.
@@ -344,6 +358,10 @@ impl IdentityStore {
             }
             write_atomic(self.0.join(TRUST_FILE), &bytes)
                 .map_err(|_| "无法保存 SSH 主机信任记录，已保留原文件。")?;
+            #[cfg(feature = "mcp")]
+            if let Some(generation) = &self.1 {
+                generation.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+            }
         }
         Ok(result)
     }

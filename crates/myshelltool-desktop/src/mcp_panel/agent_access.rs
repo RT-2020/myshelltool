@@ -71,9 +71,6 @@ impl McpPanel {
                 sudo,
             });
         }
-        if self.authorized.is_empty() && next.is_empty() {
-            return;
-        }
         self.approvals.set_agents(
             snapshot.revision(),
             next.iter()
@@ -84,6 +81,7 @@ impl McpPanel {
                     )
                 })
                 .collect(),
+            snapshot.all_assets == Some(true),
         );
         self.authorized = next;
     }
@@ -209,10 +207,7 @@ impl McpPanel {
             let _=self.approvals.respond(prompt.id,Err("该资产未允许本次托管 sudo。单次密码仅支持 systemctl 对具名 .service 的启停、重启和重载。"));
             return true;
         }
-        if self.authorized.is_empty() {
-            return false;
-        }
-        if prompt.operation == Operation::ListAssets {
+        if prompt.operation == Operation::ListAssets && self.approvals.agent_allowed(None) {
             let mut assets = vec![];
             let mut groups = std::collections::BTreeSet::new();
             for binding in &self.authorized {

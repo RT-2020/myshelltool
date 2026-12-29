@@ -331,6 +331,7 @@ impl SyncPanel {
                     .is_none_or(|active| Some(active) == shown.get());
             let theme = WorkspaceTheme::read(cx);
             workbench_dialog(dialog, px(690.), theme)
+                .h(px(650.))
                 .title("GitHub Gist 同步")
                 .keyboard(false)
                 .close_button(false)

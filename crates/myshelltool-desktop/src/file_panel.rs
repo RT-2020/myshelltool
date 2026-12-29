@@ -30,6 +30,7 @@ use self::transfers::{Transfer, TransferState};
 
 pub struct FilePanel {
     runtime: Handle,
+    isolated: bool,
     client: Option<FileClient>,
     connection_generation: u64,
     directory_generation: u64,
@@ -73,7 +74,7 @@ pub struct FilePanel {
 }
 
 impl FilePanel {
-    pub fn new(runtime: Handle, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(runtime: Handle, isolated: bool, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let directory_input = cx.new(|cx| InputState::new(window, cx).placeholder("远程路径"));
         let _path_events = cx.subscribe_in(
             &directory_input,
@@ -99,6 +100,7 @@ impl FilePanel {
         );
         Self {
             runtime,
+            isolated,
             client: None,
             connection_generation: 0,
             directory_generation: 0,
@@ -149,6 +151,7 @@ impl FilePanel {
             .update(cx, |input, cx| input.set_value("", window, cx));
         self.load_directory(None, window, cx);
         self.initial_listing = Some(self.directory_generation);
+        self.load_default_local_directory(window, cx);
     }
 
     pub fn set_editor_context(

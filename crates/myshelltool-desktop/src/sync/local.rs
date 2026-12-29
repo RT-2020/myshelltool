@@ -556,6 +556,12 @@ impl Profile {
     ) -> Result<(ProtectedVault, usize), String> {
         sync::validate_vault(vault)?;
         let mut normalized = native_vault(vault)?;
+        #[cfg(feature = "mcp")]
+        crate::mcp::directory::guard_restore(
+            &self.root,
+            &local.assets,
+            &normalized.0.assets_store,
+        )?;
         // A metadata-only backup can change labels and groups while the source
         // machine's secrets remain local. Reattach only the same SSH identity.
         // An explicit restore may remove an asset, but never deletes its files.

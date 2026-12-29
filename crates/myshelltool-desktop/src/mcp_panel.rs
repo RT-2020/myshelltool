@@ -179,7 +179,7 @@ impl McpPanel {
         })
         .detach();
         let audit_search =
-            cx.new(|cx| InputState::new(window, cx).placeholder("搜索结果、操作或参数摘要"));
+            cx.new(|cx| InputState::new(window, cx).placeholder("搜索意图、命令或结果"));
         let audit_filter = cx.subscribe(&audit_search, |view, _, event, cx| {
             if matches!(event, InputEvent::Change) {
                 view.audit_view.reset_page();
@@ -246,13 +246,13 @@ impl McpPanel {
         }
     }
 
-    pub fn hide_embedded(&mut self, cx: &mut Context<Self>) {
+    pub fn hide_embedded(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.embedded {
             return;
         }
         self.embedded = false;
         self.dismiss_approval_panel(cx);
-        self.cancel_policy_edit(cx);
+        self.close_policy_dialog(window, cx);
         if let Some(request) = self.approvals.pending() {
             let _ = self
                 .approvals
@@ -282,7 +282,8 @@ impl McpPanel {
             let shown = shown.clone();
             let header_panel = panel.clone();
             let theme = WorkspaceTheme::read(cx);
-            workbench_dialog(dialog, px(560.), theme)
+            workbench_dialog(dialog, px(720.), theme)
+                .h(px(780.))
                 .title(
                     div()
                         .w_full()
@@ -343,7 +344,7 @@ impl McpPanel {
         if let Some(dialog) = self.dialog.take() {
             self.refuse_quick_review();
             self.dismiss_approval_panel(cx);
-            self.cancel_policy_edit(cx);
+            self.close_policy_dialog(window, cx);
             window.close_dialog_by_id(dialog, cx);
         }
     }
@@ -1375,7 +1376,9 @@ impl Render for McpPanel {
             .gap_3()
             .when(!self.embedded, |panel| {
                 panel
-                    .max_h((window.viewport_size().height - px(120.)).max(px(180.)))
+                    .role(Role::Region)
+                    .aria_label("MCP 面板内容")
+                    .max_h((window.viewport_size().height - px(160.)).clamp(px(120.), px(660.)))
                     .pr_1()
                     .overflow_y_scroll()
             })

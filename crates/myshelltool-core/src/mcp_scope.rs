@@ -1,30 +1,56 @@
-//! MCP 授权范围（scope）判定内核（MCP服务设计-v3 §3.2，阶段 B1）。
+//! MCP 资产范围判定。调用方另行核对身份授权、会话、文件许可和具体操作审批。
 //!
-//! ## 为什么在 core
-//!
-//! `level` 回答「这个动作要不要确认」；scope 回答「**这台机器允不允许碰**」——
-//! 运维不会把生产库钥匙交给 AI，此前只有全给或全不给。判定是安全判据
-//! （涉及审批/授权的拒绝语义），按项目纪律放 core 真跑单测（src-tauri
-//! 测试二进制本机跑不起来）；config.rs / tools.rs 只做 IO 与收口接线。
-//!
-//! ## 判定语义（红线：形态 E——不靠形状猜测）
-//!
-//! - 分组匹配**必须按路径组件**比较：`allowed_groups = ["生产"]` 不得匹配
-//!   `生产测试`（字符串前缀会撞出「生产测试」这种前缀子串组）。`asset.group`
-//!   本就是 `/` 分隔的多级路径，按组件逐级比对，**前缀层级即子树授权**
-//!   （`["生产"]` 授权 `生产/数据库`——运维语义：授权整个生产组）。
-//! - 优先级：`deny_all` > `denied_asset_ids` > (`allowed_groups` ∪ `allowed_tags`
-//!   并集；两者都空 = 不限制) > 默认拒绝（配置了 allow 列表但资产既不在组
-//!   也不带标签 → 拒）。
-//! - 默认（无任何配置）= 全部允许：scope 是**收紧**维度，用户没表达偏好时
-//!   不替用户拒绝（与 McpConfig::default 的产品哲学一致；fail-closed 只用于
-//!   「配置存在但不可信」——由 config.rs 在读盘层置 deny_all）。
+//! - 路径以 `/` 分隔，父组覆盖子树。「生产」包含「生产/数据库」，不包含「生产测试」。
+//! - 依次检查 `deny_all`、`denied_asset_ids`、允许组与标签的并集（双空不限制）、
+//!   每一条命中的分组排除。例外只能抵消所属分组的排除。
+//! - 空范围不附加限制。读取或验证策略失败时，存储层必须拒绝共享。
 
 use serde::{Deserialize, Serialize};
 
 use crate::asset_store::ConnectionAsset;
 
-/// 授权范围配置（mcp-config.json 的 scope 字段）。
+/// 按完整路径持续排除一棵子树。每个例外仅代表一份已经核实的连接身份。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct DeniedGroup {
+    pub path: String,
+    pub except_identities: Vec<String>,
+}
+
+impl DeniedGroup {
+    pub fn excludes(&self, group: &str, identity: Option<&str>) -> bool {
+        group_matches(&self.path, group_or_default(group))
+            && !identity.is_some_and(|id| self.except_identities.iter().any(|item| item == id))
+    }
+}
+
+fn group_or_default(group: &str) -> &str {
+    if group.trim().is_empty() {
+        "未分组"
+    } else {
+        group
+    }
+}
+
+/// 用于目录和规则的唯一键，大小写保持原样，拒绝空组件及控制字符。
+pub fn canonical_group_path(path: &str) -> Option<String> {
+    if path.chars().any(char::is_control) {
+        return None;
+    }
+    let mut result = String::with_capacity(path.len());
+    for part in path.split('/').map(str::trim) {
+        if part.is_empty() {
+            return None;
+        }
+        if !result.is_empty() {
+            result.push('/');
+        }
+        result.push_str(part);
+    }
+    Some(result)
+}
+
+/// 可复用于目录预览和运行时请求的范围规则。
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct McpScope {
@@ -34,9 +60,11 @@ pub struct McpScope {
     /// 允许访问的标签（资产 tags 命中任一即可）；空 = 不按标签限制。
     #[serde(default)]
     pub allowed_tags: Vec<String>,
-    /// 显式拒绝的资产 id（优先级最高）。
+    /// 显式拒绝的资产 ID，移组后继续生效。
     #[serde(default)]
     pub denied_asset_ids: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub denied_groups: Vec<DeniedGroup>,
     /// 是否允许 sftp_upload / sftp_download 触及本机文件系统。
     #[serde(default)]
     pub allow_local_fs: bool,
@@ -66,6 +94,7 @@ impl McpScope {
     pub fn is_restricted(&self) -> bool {
         self.deny_all
             || !self.denied_asset_ids.is_empty()
+            || !self.denied_groups.is_empty()
             || !self.allowed_groups.is_empty()
             || !self.allowed_tags.is_empty()
     }
@@ -82,6 +111,8 @@ pub enum ScopeVerdict {
     DeniedId,
     /// 配置了 allow 列表但资产既不在授权组也不带授权标签。
     DeniedNoMatch,
+    /// 继承一条或多条分组排除，当前身份没有对应例外。
+    DeniedGroup,
     /// 本机 FS 触及未被授权（allow_local_fs=false）。
     DeniedLocalFs,
 }
@@ -94,6 +125,7 @@ impl ScopeVerdict {
             Self::DeniedAll => "deny_all",
             Self::DeniedId => "denied_id",
             Self::DeniedNoMatch => "denied_no_match",
+            Self::DeniedGroup => "denied_group",
             Self::DeniedLocalFs => "denied_local_fs",
         }
     }
@@ -103,33 +135,52 @@ impl ScopeVerdict {
     }
 }
 
-/// 判定某资产是否可访问。
-///
-/// 优先级：deny_all > denied_id > (groups ∪ tags 并集，两者都空 = 不限制) > 默认拒绝。
+/// 未提供已核实身份时，不可使用分组例外。
 pub fn evaluate(scope: &McpScope, asset: &ConnectionAsset) -> ScopeVerdict {
+    evaluate_with_identity(scope, asset, None)
+}
+
+pub fn evaluate_with_identity(
+    scope: &McpScope,
+    asset: &ConnectionAsset,
+    identity: Option<&str>,
+) -> ScopeVerdict {
+    evaluate_fields(scope, &asset.id, &asset.group, &asset.tags, identity)
+}
+
+/// 目录预览与实际授权使用相同的最小字段集，身份摘要须由调用方核实。
+pub fn evaluate_fields(
+    scope: &McpScope,
+    id: &str,
+    group: &str,
+    tags: &[String],
+    identity: Option<&str>,
+) -> ScopeVerdict {
     if scope.deny_all {
         return ScopeVerdict::DeniedAll;
     }
-    if scope.denied_asset_ids.iter().any(|id| id == &asset.id) {
+    if scope.denied_asset_ids.iter().any(|denied| denied == id) {
         return ScopeVerdict::DeniedId;
     }
-    let groups_empty = scope.allowed_groups.is_empty();
-    let tags_empty = scope.allowed_tags.is_empty();
-    if groups_empty && tags_empty {
-        // 未按组/标签限制（denied 列表已在上面处理）
-        return ScopeVerdict::Allowed;
+    let group = group_or_default(group);
+    if (!scope.allowed_groups.is_empty() || !scope.allowed_tags.is_empty())
+        && !scope.allowed_groups.iter().any(|g| group_matches(g, group))
+        && !tags.iter().any(|t| scope.allowed_tags.contains(t))
+    {
+        return ScopeVerdict::DeniedNoMatch;
     }
-    let group_hit = !groups_empty
-        && scope
-            .allowed_groups
-            .iter()
-            .any(|g| group_matches(g, &asset.group));
-    let tag_hit = !tags_empty && asset.tags.iter().any(|t| scope.allowed_tags.contains(t));
-    if group_hit || tag_hit {
-        ScopeVerdict::Allowed
-    } else {
-        ScopeVerdict::DeniedNoMatch
+    // 目录树可能省略空组件，畸形路径不能因与显示路径不同而绕开排除。
+    if !scope.denied_groups.is_empty()
+        && (group.split('/').any(|part| part.trim().is_empty())
+            || group.chars().any(char::is_control)
+            || scope
+                .denied_groups
+                .iter()
+                .any(|rule| rule.excludes(group, identity)))
+    {
+        return ScopeVerdict::DeniedGroup;
     }
+    ScopeVerdict::Allowed
 }
 
 /// 本机文件系统触及判定（sftp_upload 读本机 / sftp_download 写本机）。
@@ -164,6 +215,9 @@ pub fn denied_message(verdict: ScopeVerdict) -> String {
         ScopeVerdict::DeniedNoMatch => {
             "访问被拒绝：该资产不在 MCP 授权范围内（不在允许的分组/标签内）。请换用 list_assets 查看可访问的资产，或让用户在 MCP 面板调整授权范围。".to_string()
         }
+        ScopeVerdict::DeniedGroup => {
+            "访问被拒绝：当前分组未获 MCP 授权，请在 MCP 面板核对分组规则。".to_string()
+        }
         ScopeVerdict::DeniedLocalFs => {
             "访问被拒绝：MCP 授权范围未开放本机文件系统触及（allowLocalFs=false）。上传/下载需要让用户在 MCP 面板显式开放。".to_string()
         }
@@ -175,18 +229,10 @@ pub fn denied_message(verdict: ScopeVerdict) -> String {
 /// **不匹配** `生产测试`（防形状猜测/前缀子串碰撞）。空 allowed 组串不匹配任何
 /// 分组（显式空串是配置噪音，按不命中处理，不 panic 不放行）。
 pub fn group_matches(allowed_group: &str, asset_group: &str) -> bool {
-    if allowed_group.is_empty() {
-        return false;
-    }
-    let allowed: Vec<&str> = allowed_group.split('/').collect();
-    let actual: Vec<&str> = asset_group.split('/').collect();
-    if actual.len() < allowed.len() {
-        return false;
-    }
-    allowed
-        .iter()
-        .zip(actual.iter())
-        .all(|(a, b)| component_eq(a, b))
+    let mut actual = asset_group.split('/');
+    allowed_group
+        .split('/')
+        .all(|part| actual.next().is_some_and(|other| component_eq(part, other)))
 }
 
 /// 单个组件比较：去首尾空白后全等（分组名含 `/` 只能作为层级分隔符，这是
@@ -341,12 +387,146 @@ mod tests {
             scope: McpScope,
         }
         let w: Wrap = serde_json::from_str(json).expect("旧配置必须可读");
+        assert_eq!(w.level, "minimal");
         assert_eq!(w.scope, McpScope::unrestricted());
     }
 
     #[test]
     fn scope_serializes_camel_case() {
         let json = serde_json::to_string(&McpScope::deny_all()).unwrap();
-        assert!(json.contains("\"denyAll\":true"), "camelCase 字段缺失: {json}");
+        assert!(
+            json.contains("\"denyAll\":true"),
+            "camelCase 字段缺失: {json}"
+        );
+        assert!(!json.contains("deniedGroups"));
+    }
+
+    fn exclude(path: &str) -> DeniedGroup {
+        DeniedGroup {
+            path: path.into(),
+            except_identities: vec![],
+        }
+    }
+
+    #[test]
+    fn excluded_subtree_tracks_new_and_moved_assets_without_rewriting_ids() {
+        let mut items = vec![
+            asset("A", "生产/数据库", &["核心"]),
+            asset("B", "生产/数据库", &["报表"]),
+            asset("C", "生产/数据库/容灾", &[]),
+            asset("D", "生产/应用", &[]),
+            asset("E", "生产测试/数据库", &["报表"]),
+            asset("F", "测试", &[]),
+        ];
+        let mut scope = McpScope {
+            denied_asset_ids: vec!["C".into()],
+            ..Default::default()
+        };
+        let identity = "b".repeat(64);
+        let allowed = |scope: &McpScope, items: &[ConnectionAsset]| {
+            items
+                .iter()
+                .filter(|item| {
+                    let proof = (item.id == "B").then_some(identity.as_str());
+                    evaluate_with_identity(scope, item, proof).is_allowed()
+                })
+                .map(|item| item.id.as_str())
+                .collect::<String>()
+        };
+        assert_eq!(allowed(&scope, &items), "ABDEF");
+        scope.denied_groups.push(exclude("生产/数据库"));
+        assert_eq!(allowed(&scope, &items), "DEF");
+        scope.denied_groups[0]
+            .except_identities
+            .push(identity.clone());
+        assert_eq!(allowed(&scope, &items), "BDEF");
+        items.push(asset("G", "生产/数据库", &[]));
+        items[5].group = "生产/数据库/容灾".into();
+        assert_eq!(allowed(&scope, &items), "BDE");
+        items[0].group = "测试".into();
+        items[2].group = "测试".into();
+        assert_eq!(allowed(&scope, &items), "ABDE");
+        scope.denied_groups.clear();
+        assert_eq!(allowed(&scope, &items), "ABDEFG");
+        scope.denied_groups.push(exclude("生产/数据库"));
+        assert_eq!(allowed(&scope, &items), "ADE");
+        assert_eq!(scope.denied_asset_ids, ["C"]);
+    }
+
+    #[test]
+    fn every_exclusion_requires_its_own_verified_exception_and_preserves_legacy_denials() {
+        let identity = "b".repeat(64);
+        let mut replica = asset("B", " 生产 / 数据库 /只读", &["报表"]);
+        let mut scope = McpScope {
+            allowed_groups: vec!["生产/应用".into()],
+            allowed_tags: vec!["报表".into()],
+            denied_groups: vec![exclude("生产/数据库"), exclude("生产")],
+            ..Default::default()
+        };
+        let decide = |scope: &McpScope, item: &ConnectionAsset| {
+            evaluate_with_identity(scope, item, Some(&identity))
+        };
+        scope.denied_groups[0]
+            .except_identities
+            .push(identity.clone());
+        assert_eq!(decide(&scope, &replica), ScopeVerdict::DeniedGroup);
+        scope.denied_groups.reverse();
+        assert_eq!(decide(&scope, &replica), ScopeVerdict::DeniedGroup);
+        scope.denied_groups[0]
+            .except_identities
+            .push(identity.clone());
+        assert_eq!(decide(&scope, &replica), ScopeVerdict::Allowed);
+        assert_eq!(evaluate(&scope, &replica), ScopeVerdict::DeniedGroup);
+        assert_eq!(
+            evaluate_with_identity(&scope, &replica, Some(&"a".repeat(64))),
+            ScopeVerdict::DeniedGroup
+        );
+        scope.denied_groups.push(exclude("生产/数据库/只读"));
+        assert_eq!(decide(&scope, &replica), ScopeVerdict::DeniedGroup);
+        scope.denied_groups.pop();
+        scope.denied_groups.push(exclude("测试"));
+        replica.group = "测试".into();
+        assert_eq!(decide(&scope, &replica), ScopeVerdict::DeniedGroup);
+        replica.group = "生产/数据库".into();
+        assert_eq!(decide(&scope, &replica), ScopeVerdict::Allowed);
+        replica.tags.clear();
+        assert_eq!(decide(&scope, &replica), ScopeVerdict::DeniedNoMatch);
+        scope.denied_asset_ids.push(replica.id.clone());
+        assert_eq!(decide(&scope, &replica), ScopeVerdict::DeniedId);
+        scope.deny_all = true;
+        assert_eq!(decide(&scope, &replica), ScopeVerdict::DeniedAll);
+    }
+
+    #[test]
+    fn group_only_policy_restricts_local_files_and_handles_ungrouped_and_malformed_paths() {
+        assert_eq!(
+            canonical_group_path(" Prod / 模板 ").as_deref(),
+            Some("Prod/模板")
+        );
+        for path in ["", "a/", " /a", "a//b", "a/ /b", "a/\tb"] {
+            assert_eq!(canonical_group_path(path), None);
+        }
+        let mut scope = McpScope {
+            denied_groups: vec![exclude("未分组"), exclude("Prod/模板")],
+            ..Default::default()
+        };
+        for group in ["", " ", "未分组", "Prod / 模板/子组", "Prod//模板"] {
+            assert_eq!(
+                evaluate(&scope, &asset("H", group, &[])),
+                ScopeVerdict::DeniedGroup
+            );
+        }
+        for group in ["prod/模板", "Prod/模板二", "Prod", "测试"] {
+            assert_eq!(
+                evaluate(&scope, &asset("H", group, &[])),
+                ScopeVerdict::Allowed
+            );
+        }
+        assert_eq!(evaluate_local_fs(&scope), ScopeVerdict::DeniedLocalFs);
+        scope.allow_local_fs = true;
+        assert_eq!(evaluate_local_fs(&scope), ScopeVerdict::Allowed);
+        scope.allow_local_fs = false;
+        scope.denied_groups.clear();
+        assert_eq!(evaluate_local_fs(&scope), ScopeVerdict::Allowed);
     }
 }

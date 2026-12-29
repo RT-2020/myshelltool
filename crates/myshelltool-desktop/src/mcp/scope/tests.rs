@@ -2,6 +2,8 @@ use super::*;
 use crate::mcp::{ApprovalChannel, Operation, editor_write, transfers};
 use std::sync::atomic::{AtomicBool, Ordering};
 
+mod group_rules;
+
 struct Profile(PathBuf);
 
 impl Profile {
@@ -55,6 +57,7 @@ fn native_mcp_scope_document_rejects_duplicates_and_keeps_group_case_sensitive()
             id: "a".into(),
             group: "Prod".into(),
             tags: Vec::new(),
+            identity: None,
             validation: Some(Arc::new(|| true)),
         }
         .matches(&McpScope {
@@ -69,6 +72,7 @@ fn asset(id: &str, group: &str, tags: &[&str]) -> McpScopeAsset {
         id: id.into(),
         group: group.into(),
         tags: tags.iter().map(|tag| (*tag).into()).collect(),
+        identity: None,
         validation: Some(Arc::new(|| true)),
     }
 }
@@ -328,7 +332,7 @@ async fn agent_grants_are_local_revision_bound_and_never_authorize_gui_files() {
     let current = allowed.clone();
     let target = asset("approved", "演示", &[])
         .with_validation(Arc::new(move || current.load(Ordering::Acquire)));
-    channel.set_agents(saved.revision(), vec![(id.clone(), target)]);
+    channel.set_agents(saved.revision(), vec![(id.clone(), target)], false);
     assert!(channel.agent_allowed(Some(&id)));
     assert!(!channel.scope_allows(Some(&id), true));
     let args = serde_json::json!({"asset_id":id,"path":"/tmp/approved.txt"});
@@ -361,12 +365,12 @@ async fn agent_grants_are_local_revision_bound_and_never_authorize_gui_files() {
 }
 
 #[tokio::test]
-async fn access_mode_requires_an_explicit_policy_and_missing_saved_policy_fails_closed() {
+async fn missing_policy_uses_all_assets_and_missing_saved_policy_fails_closed() {
     let profile = Profile::new();
     let store = McpScopeStore::for_profile(&profile.0);
     let first = store.read().await;
     assert_eq!(first.state, McpScopeState::Missing);
-    assert_eq!(first.all_assets, None);
+    assert_eq!(first.all_assets, Some(true));
     let restricted = store
         .save_mode(&first, policy(), vec![], Some(false))
         .await

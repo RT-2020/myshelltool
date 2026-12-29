@@ -10,13 +10,15 @@ pub fn workbench_dialog(dialog: Dialog, width: Pixels, theme: WorkspaceTheme) ->
     dialog
         .centered()
         .width(width)
+        // GPUI caps the outer height to the viewport and scrolls the body.
+        .h(px(380.))
         .bg(theme.panel)
         .border_color(theme.border)
         .rounded(px(12.))
         .px_5()
         .pt_4()
         .pb_0()
-        .entrance(DialogEntrance::FadeSlide)
+        .entrance(DialogEntrance::None)
         .overlay_closable(false)
 }
 

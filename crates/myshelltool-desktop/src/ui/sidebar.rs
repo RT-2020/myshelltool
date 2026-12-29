@@ -27,6 +27,40 @@ use crate::assets::UNGROUPED;
 const GROUP_HEIGHT: f32 = 34.;
 const MAX_GUIDE_DEPTH: usize = 5;
 const GROUP_ACTION_SLOT: f32 = 22.;
+const ASSET_GAP: f32 = 2.;
+const ASSET_PITCH: f32 = ROW_HEIGHT + ASSET_GAP;
+
+/// While MCP covers the sidebar, skip constructing off-screen controls.
+/// The same scroll handle, row heights and group expansion remain in use.
+struct BackgroundRows {
+    top: f32,
+    bottom: f32,
+    next: f32,
+    margin: f32,
+}
+
+impl BackgroundRows {
+    fn assets(&mut self, depth: usize, count: usize) -> std::ops::Range<usize> {
+        // A nested group contributes either its parent's top padding or a sibling gap.
+        if depth > 0 {
+            self.next += ASSET_GAP;
+        }
+        let first = self.next + GROUP_HEIGHT + ASSET_GAP;
+        self.next += GROUP_HEIGHT + ASSET_PITCH * count as f32;
+        let start = ((self.top - first) / ASSET_PITCH).floor() as usize;
+        let end = ((self.bottom - first) / ASSET_PITCH).ceil() as usize;
+        start.min(count)..end.min(count)
+    }
+}
+
+fn skipped_height(count: usize) -> Option<f32> {
+    // The flex column contributes the final gap between this spacer and the next row.
+    (count > 0).then_some(count as f32 * ASSET_PITCH - ASSET_GAP)
+}
+
+fn skipped_assets(count: usize) -> Option<gpui_kit::Div> {
+    skipped_height(count).map(|height| div().h(px(height)).flex_none())
+}
 
 impl Workbench {
     pub(super) fn sidebar(
@@ -261,6 +295,23 @@ impl Workbench {
 
     fn connection_history(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = WorkspaceTheme::read(cx);
+        #[cfg(feature = "mcp")]
+        let covered = self
+            .mcp_panel
+            .as_ref()
+            .is_some_and(|panel| panel.read(cx).covers_asset_sidebar());
+        #[cfg(not(feature = "mcp"))]
+        let covered = false;
+        let mut background = (covered && self.asset_book.load_error().is_none()).then(|| {
+            let top = -f32::from(self.asset_history_scroll.offset().y);
+            let margin = f32::from(window.rem_size()) * 0.25;
+            BackgroundRows {
+                top: top - ASSET_PITCH,
+                bottom: top + f32::from(window.viewport_size().height) + ASSET_PITCH,
+                next: margin, // connection-history pt_1
+                margin,
+            }
+        });
         let query = self.asset_filter.read(cx).value();
         let normalized = query.trim().to_lowercase();
         let book = self.asset_book.entries();
@@ -281,6 +332,7 @@ impl Workbench {
         let empty = matches.is_empty() && groups.children.is_empty();
         div()
             .id("connection-history")
+            .track_scroll(&self.asset_history_scroll)
             .flex_1()
             .min_h_0()
             .overflow_y_scroll()
@@ -317,7 +369,7 @@ impl Workbench {
             .children(
                 groups
                     .ordered_children()
-                    .map(|group| self.asset_group(group, 0, filtered, window, cx)),
+                    .map(|group| self.asset_group(group, 0, filtered, &mut background, window, cx)),
             )
             .when(empty && self.asset_book.load_error().is_none(), |list| {
                 list.child(
@@ -454,11 +506,26 @@ impl Workbench {
         group: &Group<'_>,
         depth: usize,
         filtered: bool,
+        background: &mut Option<BackgroundRows>,
         window: &Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let theme = WorkspaceTheme::read(cx);
         let expanded = filtered || !self.collapsed_asset_groups.contains(&group.path);
+        let count = if expanded { group.assets.len() } else { 0 };
+        let visible = if let Some(rows) = background {
+            let range = rows.assets(depth, count);
+            let height = GROUP_HEIGHT + ASSET_PITCH * count as f32;
+            if (!expanded || group.children.is_empty())
+                && (rows.next <= rows.top || rows.next - height >= rows.bottom)
+            {
+                rows.next += rows.margin;
+                return div().h(px(height)).mb_1().flex_none().into_any_element();
+            }
+            range
+        } else {
+            0..count
+        };
         let path = SharedString::from(group.path.clone());
         let hover_group = SharedString::from(format!("asset-group-hover:{path}"));
         let group_key = path.clone();
@@ -608,7 +675,7 @@ impl Workbench {
                 .into_any_element()
         };
         let has_children = !group.assets.is_empty() || !group.children.is_empty();
-        div()
+        let node = div()
             .flex()
             .flex_col()
             .mb_1()
@@ -618,8 +685,8 @@ impl Workbench {
                     div()
                         .flex()
                         .flex_col()
-                        .gap(px(2.))
-                        .pt(px(2.))
+                        .gap(px(ASSET_GAP))
+                        .pt(px(ASSET_GAP))
                         .when(depth < MAX_GUIDE_DEPTH, |children| {
                             children
                                 .ml(px(14.))
@@ -627,20 +694,23 @@ impl Workbench {
                                 .border_l_1()
                                 .border_color(theme.border_soft)
                         })
+                        .children(skipped_assets(visible.start))
                         .children(
-                            group
-                                .assets
+                            group.assets[visible.clone()]
                                 .iter()
                                 .map(|asset| self.asset_row(asset, window, cx)),
                         )
-                        .children(
-                            group.ordered_children().map(|group| {
-                                self.asset_group(group, depth + 1, filtered, window, cx)
-                            }),
-                        ),
+                        .children(skipped_assets(count - visible.end))
+                        .children(group.ordered_children().map(|group| {
+                            self.asset_group(group, depth + 1, filtered, background, window, cx)
+                        })),
                 )
             })
-            .into_any_element()
+            .into_any_element();
+        if let Some(rows) = background {
+            rows.next += rows.margin; // mb_1
+        }
+        node
     }
 
     fn asset_row(
@@ -1408,4 +1478,62 @@ fn form_field(label: &'static str, input: Input, theme: WorkspaceTheme) -> impl 
         field(input.aria_label(label), theme, theme.control, theme.border),
     )
     .text_color(theme.text)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn background_rows_preserve_visible_edges_and_spacer_height() {
+        for (top, bottom, expected) in [
+            (-34., 40., 0..0),
+            (39., 40.5, 0..1),
+            (40., 74., 0..1),
+            (74., 108., 1..2),
+            (74., 108.5, 1..3),
+            (141., 230., 2..3),
+            (142., 230., 3..3),
+        ] {
+            let mut rows = BackgroundRows {
+                top,
+                bottom,
+                next: 4.,
+                margin: 4.,
+            };
+            let range = rows.assets(0, 3);
+            assert_eq!(range, expected);
+            let mut height = 34. + range.len() as f32 * (32. + 2.);
+            for count in [range.start, 3 - range.end] {
+                if let Some(spacer) = skipped_height(count) {
+                    height += 2. + spacer;
+                }
+            }
+            assert_eq!(height, 136.);
+            assert_eq!(rows.next, 140.);
+        }
+        assert_eq!(skipped_height(0), None);
+    }
+
+    #[test]
+    fn background_rows_count_collapsed_headers_nested_gaps_and_filtered_assets() {
+        let mut rows = BackgroundRows {
+            top: 175.,
+            bottom: 200.,
+            next: 3.5,
+            margin: 3.5,
+        };
+        assert_eq!(rows.assets(0, 1), 1..1);
+        assert_eq!(rows.next, 71.5);
+        // A collapsed or empty subgroup contributes only its gap, header and margin.
+        assert_eq!(rows.assets(1, 0), 0..0);
+        rows.next += rows.margin;
+        assert_eq!(rows.next, 111.);
+        // Searching forces expansion and uses the filtered list of direct matches.
+        assert_eq!(rows.assets(1, 2), 0..2);
+        rows.next += rows.margin * 2.;
+        assert_eq!(rows.next, 222.);
+        assert_eq!(rows.assets(0, 1_000), 0..0);
+        assert_eq!(rows.next, 34_256.);
+    }
 }

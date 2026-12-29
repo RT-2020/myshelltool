@@ -4,7 +4,7 @@ use std::{sync::Arc, time::Instant};
 
 use gpui_kit::component::{WindowExt, dialog::DialogId};
 use gpui_kit::{
-    AnyWindowHandle, Context, EventEmitter, ParentElement, PromptButton, PromptLevel, Task, Window,
+    AnyWindowHandle, Context, EventEmitter, ParentElement, PromptButton, PromptLevel, Styled, Task, Window,
     px,
 };
 use tokio::{runtime::Handle, sync::watch};
@@ -106,6 +106,7 @@ impl UpdatePanel {
                 (window.viewport_size().width - px(80.)).min(px(680.)),
                 crate::theme::WorkspaceTheme::read(cx),
             )
+            .h(px(580.))
             .title("关于与更新")
             .overlay_closable(false)
             .on_close(move |_, _, cx| {

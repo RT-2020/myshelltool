@@ -117,6 +117,8 @@ pub struct Workbench {
     #[cfg(feature = "mcp")]
     mcp_session: Option<usize>,
     #[cfg(feature = "mcp")]
+    observed_trust_generation: u64,
+    #[cfg(feature = "mcp")]
     mcp_asset_proof: Option<mcp_access::McpAssetProof>,
     #[cfg(feature = "mcp")]
     mcp_scope_watch: Option<Task<()>>,
@@ -127,6 +129,7 @@ pub struct Workbench {
     selected_target: Option<Target>,
     hovered_asset_id: Option<String>,
     asset_filter: Entity<InputState>,
+    asset_history_scroll: gpui_kit::ScrollHandle,
     asset_favorites_only: bool,
     collapsed_asset_groups: std::collections::BTreeSet<String>,
     quick_connect: Entity<InputState>,
@@ -242,6 +245,10 @@ impl Workbench {
             .data_directory()
             .map_err(str::to_owned)
             .and_then(|directory| IdentityStore::new(directory.to_path_buf()));
+        #[cfg(feature = "mcp")]
+        let identity_store = identity_store.map(|store| {
+            store.with_trust_generation(desktop.mcp_host_generation.clone())
+        });
         let editor = cx.new(|_| {
             EditorWorkspace::new(
                 runtime.handle().clone(),
@@ -371,6 +378,8 @@ impl Workbench {
             #[cfg(feature = "mcp")]
             mcp_session: None,
             #[cfg(feature = "mcp")]
+            observed_trust_generation: desktop.mcp_host_generation.load(std::sync::atomic::Ordering::Acquire),
+            #[cfg(feature = "mcp")]
             mcp_asset_proof: None,
             #[cfg(feature = "mcp")]
             mcp_scope_watch: None,
@@ -381,6 +390,7 @@ impl Workbench {
             selected_target: None,
             hovered_asset_id: None,
             asset_filter,
+            asset_history_scroll: gpui_kit::ScrollHandle::new(),
             asset_favorites_only: false,
             collapsed_asset_groups,
             quick_connect,

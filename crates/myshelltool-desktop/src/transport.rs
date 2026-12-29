@@ -519,6 +519,17 @@ pub struct ReconnectEvidence {
     route: Vec<PeerProof>,
 }
 
+#[cfg(feature = "mcp")]
+impl ReconnectEvidence {
+    /// Match the live SSH route, in order, without exposing credential proofs.
+    pub fn matches_jump_keys(&self, trusted: &[(String, AcceptedHostKey)]) -> bool {
+        self.route.len() == trusted.len()
+            && self.route.iter().zip(trusted).all(|(hop, (endpoint, key))| {
+                hop.endpoint == *endpoint && hop.key == *key
+            })
+    }
+}
+
 enum ReconnectPolicy {
     Verified(ReconnectEvidence),
     #[cfg(test)]

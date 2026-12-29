@@ -545,7 +545,8 @@ impl Workbench {
             .ok()
             .map(std::path::Path::to_path_buf);
         let files = cx.new(|cx| {
-            let mut panel = FilePanel::new(self.runtime.handle().clone(), window, cx);
+            let mut panel =
+                FilePanel::new(self.runtime.handle().clone(), self.test_profile, window, cx);
             panel.set_editor_context(profile_directory, None);
             panel.set_editor_workspace(self.editor.clone());
             panel.set_transfer_concurrency(self.preferences.transfer_limit, window, cx);
@@ -637,7 +638,8 @@ impl Workbench {
         session.files = session.files.update(cx, |old, cx| {
             old.detach(cx);
             cx.new(|cx| {
-                let mut panel = FilePanel::new(self.runtime.handle().clone(), window, cx);
+                let mut panel =
+                    FilePanel::new(self.runtime.handle().clone(), self.test_profile, window, cx);
                 panel.set_editor_context(profile, None);
                 panel.set_editor_workspace(self.editor.clone());
                 panel.set_transfer_concurrency(self.preferences.transfer_limit, window, cx);
@@ -905,8 +907,8 @@ impl Workbench {
                 .as_ref()
                 .map(|key| format!("{}\n{}", session.target.title(), key.fingerprint));
             session.files.update(cx, |panel, cx| {
-                panel.attach(files, window, cx);
                 panel.set_editor_context(profile_directory, identity);
+                panel.attach(files, window, cx);
                 if let Some(key) = key {
                     panel.set_transfer_remote_identity(
                         &session.target.host,
@@ -1046,6 +1048,8 @@ impl Workbench {
     }
 
     pub(super) fn poll_events(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        #[cfg(feature = "mcp")]
+        self.refresh_mcp_trust(cx);
         let mut state_changed = false;
         let mut active_transport = false;
         let may_follow = self.file_drop.is_none() && !self.shortcuts_blocked(window, cx);
@@ -1171,8 +1175,8 @@ impl Workbench {
                             .map(|key| format!("{}\n{}", session.target.title(), key.fingerprint));
                         let profile = editor_profile.clone();
                         session.files.update(cx, |panel, cx| {
-                            panel.attach(files, window, cx);
                             panel.set_editor_context(profile, identity);
+                            panel.attach(files, window, cx);
                             if let Some(key) = key {
                                 panel.set_transfer_remote_identity(
                                     &session.target.host,

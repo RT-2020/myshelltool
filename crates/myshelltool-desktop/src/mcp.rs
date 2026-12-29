@@ -4,6 +4,7 @@
 mod acceptance;
 mod approval;
 mod audit;
+pub mod directory;
 mod file_search;
 mod preview;
 mod probe;
@@ -22,7 +23,9 @@ pub use approval::{ApprovalChannel, ApprovalPrompt, Operation};
 use audit::Audit;
 pub use audit::export as export_audit;
 pub use audit::history as audit_history;
-pub use audit::{McpAuditOutcome, McpAuditRecord};
+pub use audit::{McpAuditExecution, McpAuditOutcome, McpAuditRecord};
+#[cfg(feature = "desktop")]
+pub(crate) use audit::COMMAND_UNCONFIRMED;
 pub(crate) use audit::{SUDO_CONFIRMED, SUDO_UNCONFIRMED};
 pub(crate) use file_search::CACHE_LIMIT as FILE_SEARCH_CACHE_LIMIT;
 pub use file_search::FileSearch;
@@ -1381,7 +1384,7 @@ mod tests {
             let cancellation = approvals.claim_diagnostic(prompt.id, false).unwrap();
             assert!(approvals.claim_diagnostic(prompt.id, false).is_none());
             assert!(approvals.pending().is_none());
-            assert!(approvals.respond(prompt.id, Ok(serde_json::json!({"synthetic":"approved"}))));
+            assert!(approvals.respond(prompt.id, Ok(serde_json::json!({"synthetic":"approved","exit_code":7}))));
             assert!(worker.await.unwrap().contains("synthetic"));
             assert!(cancellation.is_cancelled());
         }
@@ -1390,6 +1393,10 @@ mod tests {
             entry.operation == Some(Operation::SshExec)
                 && entry.outcome == McpAuditOutcome::ApprovedRemoteCommand
                 && entry.parameter_summary.is_none()
+                && entry.execution.as_ref().is_some_and(|execution| {
+                    execution.command == command && execution.intent == intent
+                        && execution.exit_code == Some(7)
+                })
         }));
         assert!(
             audit
@@ -1406,9 +1413,7 @@ mod tests {
                 .all(|entry| entry.parameter_summary.is_none())
         );
         let serialized = serde_json::to_string(&audit).unwrap();
-        assert!(
-            !serialized.contains(command) && !serialized.contains(intent)
-        );
+        assert!(!serialized.contains("rm -rf /"));
         service.stop().await;
     }
 
@@ -1950,6 +1955,28 @@ impl StatusProtocol {
             return Err("审计不可用，未共享数据。");
         }
         let stamp = Self::ingress_scope(context)?;
+        let execution = match (operation, args.as_ref()) {
+            (Operation::SshExec | Operation::ServiceControl | Operation::ServiceStatus, Some(args)) => {
+                approval::ApprovalPrompt::parse(operation, args.clone()).ok().and_then(|prompt| {
+                    if let Some(shell) = prompt.shell {
+                        let command = if shell.sudo {
+                            format!("sudo {}", shell.program().join(" "))
+                        } else {
+                            shell.command
+                        };
+                        return Some(McpAuditExecution::new(&shell.intent, &command));
+                    }
+                    let unit = prompt.service?;
+                    let command = if let Some(action) = prompt.service_action {
+                        format!("systemctl {} -- {unit}", action.as_str())
+                    } else {
+                        format!("systemctl show -- {unit}")
+                    };
+                    Some(McpAuditExecution::new(operation.label(), &command))
+                })
+            }
+            _ => None,
+        };
         let remote_approval = matches!(operation, Operation::ServiceControl | Operation::SshExec)
             .then(approval::RemoteApproval::default);
         let result = tokio::select! {
@@ -1966,6 +1993,10 @@ impl StatusProtocol {
             if self.stop.is_cancelled() || context.ct.is_cancelled() {
                 return Err("本次请求已取消。");
             }
+            let mut execution = execution.clone();
+            if let Some(execution) = &mut execution {
+                execution.exit_code = approval.value.get("exit_code").and_then(serde_json::Value::as_i64);
+            }
             approvals.finalize(approval, || {
                 let outcome = match operation {
                     Operation::ServiceControl => McpAuditOutcome::ApprovedServiceMutation,
@@ -1980,6 +2011,7 @@ impl StatusProtocol {
                     } else {
                         parameter_summary.clone()
                     },
+                    execution,
                 )
             })
         });
@@ -1998,7 +2030,12 @@ impl StatusProtocol {
                 (McpAuditOutcome::Refused, parameter_summary)
             };
             self.audit
-                .record_operation_with_summary(outcome, Some(operation), summary);
+                .record_operation_with_summary(
+                    outcome,
+                    Some(operation),
+                    summary,
+                    if claimed { execution } else { None },
+                );
             if claimed && operation == Operation::SshExec {
                 return Err("命令已获批准，但未取得可核实的结果。请核对远端状态后再决定是否重试。");
             }

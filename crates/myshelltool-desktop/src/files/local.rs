@@ -24,6 +24,46 @@ pub async fn list_local(path: Option<&Path>) -> Result<DirectoryListing, FileErr
     read_directory(canonical_local(path).await?).await
 }
 
+#[cfg(all(feature = "desktop", windows))]
+pub(crate) async fn list_default_local() -> Result<DirectoryListing, FileError> {
+    let path = tokio::task::spawn_blocking(desktop_directory)
+        .await
+        .ok()
+        .flatten()
+        .ok_or_else(|| other("无法打开 Windows 的桌面文件夹，请手动选择本机目录。"))?;
+    list_local(Some(&path)).await
+}
+
+#[cfg(all(feature = "desktop", not(windows)))]
+pub(crate) async fn list_default_local() -> Result<DirectoryListing, FileError> {
+    list_local(None).await
+}
+
+#[cfg(all(feature = "desktop", windows))]
+fn desktop_directory() -> Option<PathBuf> {
+    use std::{ffi::OsString, os::windows::ffi::OsStringExt, ptr};
+    use windows_sys::Win32::{
+        System::Com::CoTaskMemFree,
+        UI::Shell::{FOLDERID_Desktop, SHGetKnownFolderPath},
+    };
+
+    // Windows resolves the current user's Desktop location, including folder redirection.
+    let mut path = ptr::null_mut();
+    let status = unsafe { SHGetKnownFolderPath(&FOLDERID_Desktop, 0, ptr::null_mut(), &mut path) };
+    let folder = if status >= 0 && !path.is_null() {
+        // The successful call supplies a NUL-terminated UTF-16 string owned by the COM allocator.
+        let length = (0..)
+            .take_while(|&offset| unsafe { *path.add(offset) != 0 })
+            .count();
+        let units = unsafe { std::slice::from_raw_parts(path, length) };
+        Some(PathBuf::from(OsString::from_wide(units)))
+    } else {
+        None
+    };
+    unsafe { CoTaskMemFree(path.cast()) };
+    folder
+}
+
 pub async fn list_local_below(root: &Path, path: &Path) -> Result<DirectoryListing, FileError> {
     let root = canonical_local(root).await?;
     let path = canonical_local(path).await?;

@@ -230,7 +230,7 @@ fn cheatsheet(theme: WorkspaceTheme) -> impl IntoElement {
     ];
     div()
         .id("shortcut-cheatsheet")
-        .max_h(px(400.))
+        .h(px(400.))
         .overflow_y_scroll()
         .flex()
         .flex_wrap()
