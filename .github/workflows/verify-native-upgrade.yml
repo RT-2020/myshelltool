@@ -91,7 +91,7 @@ jobs:
 
       - name: Verify the signed download and perform the upgrade
         run: |
-          ./crates/myshelltool-desktop/scripts/Build-NativeDesktop.ps1 -Action test
+          ./crates/myshelltool-desktop/scripts/Build-NativeDesktop.ps1 -Action build
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $metadata = cargo metadata --locked --offline --no-deps --format-version 1 --manifest-path crates/myshelltool-desktop/Cargo.toml | ConvertFrom-Json
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
