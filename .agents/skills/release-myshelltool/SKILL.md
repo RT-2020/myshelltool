@@ -12,7 +12,8 @@ description: 发布 myshelltool Windows x64 原生版。适用于版本 bump、n
 3. 对便携包与安装包生成 `myshelltool-native-X.Y.Z-SHA256SUMS.txt`。每行使用 `<64 位 SHA-256><两个空格><文件名>`。离线核对版本、安装器身份、包成员与哈希。保存有意义的发布正文，签名任务会将正文写入更新清单。
 4. 确认目标提交后按授权创建并推送标签。用对应标签创建公开的稳定 GitHub Release，初次上传选择 `--latest=false`，上传下表前三个文件，以便完成签名后再切换渠道。
 5. 对该标签运行 `sign-native-release.yml`，先保持 `make_latest=false`。任务需要仓库 Secret `MYSHELLTOOL_NATIVE_UPDATE_PRIVATE_KEY`。等待任务完成，核对该标签的四个产物和签名日志中的公钥。日志中的公钥应与原生构建使用的公钥一致。生成的 `native-latest.json` 需可验签，URL、长度、SHA-256 及正文均与已上传产物匹配。
-6. 完成验收后按授权将该 Release 设为 latest。确认 `releases/latest/download/native-latest.json` 能获取到刚验证的文件，并核对应用的更新检查结果。
+6. 保持当前 latest，运行 `verify-native-upgrade.yml`，以当前稳定版为 `previous`、候选标签为 `candidate`。GitHub 托管 Windows 环境会安装上一版，验证签名清单和下载安装包，执行升级，再核对原生安装登记、快捷方式与原有配置。测试失败时先修复再切换渠道。
+7. 完成验收后按授权将该 Release 设为 latest。确认 `releases/latest/download/native-latest.json` 能获取到刚验证的文件，并核对应用的更新检查结果。
 
 | 产物 | 文件名 |
 | --- | --- |

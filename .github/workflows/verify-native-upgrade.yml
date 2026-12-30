@@ -1,0 +1,113 @@
+name: Verify Native Upgrade
+
+on:
+  workflow_dispatch:
+    inputs:
+      candidate:
+        description: Published candidate tag (native-vX.Y.Z)
+        required: true
+        type: string
+      previous:
+        description: Previous release tag (native-vX.Y.Z)
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  upgrade:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    env:
+      CANDIDATE_TAG: ${{ inputs.candidate }}
+      PREVIOUS_TAG: ${{ inputs.previous }}
+      MYSHELLTOOL_NATIVE_UPDATE_MANIFEST: https://github.com/RT-2020/myshelltool/releases/latest/download/native-latest.json
+      MYSHELLTOOL_NATIVE_UPDATE_PUBLIC_KEY: V7U62Evk8xyX7PThI6yjIhlS/pJw3f1JDZas4Srr5iM=
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.candidate }}
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: crates/myshelltool-desktop -> target
+
+      - name: Install the preceding release and preserve a synthetic profile
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ($env:RUNNER_ENVIRONMENT -cne 'github-hosted') {
+            throw 'The upgrade test requires a disposable GitHub-hosted Windows runner.'
+          }
+          foreach ($tag in @($env:CANDIDATE_TAG, $env:PREVIOUS_TAG)) {
+            if ($tag -cnotmatch '^native-v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$') {
+              throw 'Expected native-vX.Y.Z release tags.'
+            }
+          }
+          $from = $env:PREVIOUS_TAG.Substring(8)
+          $to = $env:CANDIDATE_TAG.Substring(8)
+          if ([version]$from -ge [version]$to) { throw 'Expected an upgrade.' }
+          $manifest = 'crates/myshelltool-desktop/Cargo.toml'
+          $versionLine = Select-String -LiteralPath $manifest -Pattern '^version = "([^"]+)"$' | Select-Object -First 1
+          if ($versionLine.Matches[0].Groups[1].Value -cne $to) { throw 'Tag and manifest versions differ.' }
+
+          $stage = Join-Path $env:RUNNER_TEMP 'native-upgrade'
+          $root = Join-Path $env:LOCALAPPDATA 'Programs/myshelltool-native-managed'
+          $profile = Join-Path $env:APPDATA 'com.redtei.myshelltool'
+          $uninstall = 'HKCU:/Software/Microsoft/Windows/CurrentVersion/Uninstall'
+          foreach ($path in @($stage, $root, $profile, "$uninstall/myshelltool-native-install-v1", "$uninstall/myshelltool")) {
+            if (Test-Path -LiteralPath $path) { throw 'Unexpected pre-existing installation or test data.' }
+          }
+          New-Item -ItemType Directory -Path $stage, $profile | Out-Null
+          $sample = Join-Path $profile 'connection-assets.json'
+          '{"assets":[],"groups":[]}' | Set-Content -LiteralPath $sample -Encoding utf8NoBOM
+          $before = (Get-FileHash -LiteralPath $sample -Algorithm SHA256).Hash
+          $oldName = "myshelltool-native-$from-windows-x86_64-setup.exe"
+          $setup = Join-Path $stage $oldName
+          gh release download $env:PREVIOUS_TAG --repo $env:GITHUB_REPOSITORY --dir $stage --pattern $oldName
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $oldRelease = gh api "repos/$env:GITHUB_REPOSITORY/releases/tags/$env:PREVIOUS_TAG" | ConvertFrom-Json
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $asset = @($oldRelease.assets | Where-Object name -CEQ $oldName)
+          $hash = (Get-FileHash -LiteralPath $setup -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($asset.Count -ne 1 -or $asset[0].digest -cne "sha256:$hash") { throw 'Previous release digest mismatch.' }
+          $process = Start-Process -FilePath $setup -ArgumentList '/S' -PassThru -Wait
+          if ($process.ExitCode -ne 0) { throw "Previous installer failed with $($process.ExitCode)." }
+          $registered = Get-ItemProperty -LiteralPath "$uninstall/myshelltool-native-install-v1"
+          if ($registered.DisplayVersion -cne $from -or !(Test-Path -LiteralPath $registered.NativeExecutable -PathType Leaf)) {
+            throw 'The preceding release did not register itself.'
+          }
+          gh release download $env:CANDIDATE_TAG --repo $env:GITHUB_REPOSITORY --dir $stage --pattern native-latest.json
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          "MYSHELLTOOL_RELEASE_SMOKE=1" >> $env:GITHUB_ENV
+          "MYSHELLTOOL_RELEASE_SMOKE_FROM=$from" >> $env:GITHUB_ENV
+          "MYSHELLTOOL_RELEASE_SMOKE_MANIFEST=$(Join-Path $stage 'native-latest.json')" >> $env:GITHUB_ENV
+          "NATIVE_SAMPLE_SHA256=$before" >> $env:GITHUB_ENV
+
+      - name: Verify the signed download and perform the upgrade
+        run: |
+          ./crates/myshelltool-desktop/scripts/Build-NativeDesktop.ps1 -Action test
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $metadata = cargo metadata --locked --offline --no-deps --format-version 1 --manifest-path crates/myshelltool-desktop/Cargo.toml | ConvertFrom-Json
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $env:GPUI_SHADERS_DIR = Join-Path $metadata.target_directory 'gpui-shaders-0.3.0/debug'
+          cargo test --locked --manifest-path crates/myshelltool-desktop/Cargo.toml --lib release_runner_downloads_and_installs_verified_candidate -- --ignored --nocapture
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test --locked --manifest-path crates/myshelltool-desktop/Cargo.toml --bin myshelltool-desktop release_runner_recognizes_the_registered_executable -- --ignored
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $sample = Join-Path $env:APPDATA 'com.redtei.myshelltool/connection-assets.json'
+          if ((Get-FileHash -LiteralPath $sample -Algorithm SHA256).Hash -cne $env:NATIVE_SAMPLE_SHA256) {
+            throw 'Upgrade changed the existing synthetic profile.'
+          }
+          $menu = [Environment]::GetFolderPath([Environment+SpecialFolder]::Programs)
+          $link = Join-Path $menu 'myshelltool Native Preview Managed/myshelltool Native Preview.lnk'
+          $target = (New-Object -ComObject WScript.Shell).CreateShortcut($link).TargetPath
+          $version = $env:CANDIDATE_TAG.Substring(8)
+          $expected = Join-Path $env:LOCALAPPDATA "Programs/myshelltool-native-managed/v$version/myshelltool-desktop.exe"
+          if ($target -ine $expected) { throw 'The installed shortcut still points to an older program.' }
+          Write-Output "Native $version launches from its newly registered path and preserves the previous profile."

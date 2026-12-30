@@ -4,7 +4,7 @@ myshelltool 是 Windows x64 原生 SSH 运维客户端，使用 Rust、GPUI Kit 
 
 ## 下载与升级
 
-- [Windows 原生版 1.0.10](https://github.com/RT-2020/myshelltool/releases/tag/native-v1.0.10)提供安装包、便携包和 SHA-256 清单。
+- [Windows 原生版 1.0.11](https://github.com/RT-2020/myshelltool/releases/tag/native-v1.0.11)提供安装包、便携包和 SHA-256 清单。
 - 从旧版升级时，原生版直接读取原数据目录中的连接资产和兼容的 DPAPI 凭据。安装器在条件满足时卸载已关闭的旧程序，保留连接数据。主机指纹和 MCP 授权需在原生版中核对。详见[使用与升级说明](./crates/myshelltool-desktop/使用说明.md#升级与卸载旧版-tauri)。
 - Tauri 版已停止维护。从 Tauri 版迁移请手动下载原生安装包。历史版本见 [v0.21.5 发布页](https://github.com/RT-2020/myshelltool/releases/tag/v0.21.5)。
 

@@ -24,6 +24,59 @@ const ARTIFACT: &str =
     "https://updates.example.invalid/native/myshelltool-native-0.2.0-windows-x86_64-setup.exe";
 const FIXTURE: &[u8] = b"pure test data, cannot be executed";
 
+#[cfg(all(windows, target_arch = "x86_64"))]
+#[tokio::test]
+#[ignore = "installs a verified candidate on a disposable GitHub Windows runner"]
+async fn release_runner_downloads_and_installs_verified_candidate() {
+    use std::{env, fs, process::Command};
+
+    assert_eq!(env::var("GITHUB_ACTIONS").as_deref(), Ok("true"));
+    assert_eq!(
+        env::var("RUNNER_ENVIRONMENT").as_deref(),
+        Ok("github-hosted")
+    );
+    assert_eq!(env::var("MYSHELLTOOL_RELEASE_SMOKE").as_deref(), Ok("1"));
+    let installed =
+        super::parse_stable_version(&env::var("MYSHELLTOOL_RELEASE_SMOKE_FROM").unwrap()).unwrap();
+    let expected = super::parse_stable_version(super::APP_VERSION).unwrap();
+    assert!(installed < expected);
+
+    let channel = Channel::new(super::MANIFEST.unwrap(), super::PUBLIC_KEY.unwrap()).unwrap();
+    let signed_manifest =
+        fs::read(env::var_os("MYSHELLTOOL_RELEASE_SMOKE_MANIFEST").unwrap()).unwrap();
+    let release = channel
+        .verify(&signed_manifest)
+        .expect("signed candidate manifest");
+    assert_eq!(release.version(), &expected);
+    let service = UpdateService {
+        channel,
+        installed,
+        transport: Arc::new(transfer::HttpTransport::new().unwrap()),
+    };
+    let installer = service
+        .download(release, |_, _| {})
+        .await
+        .expect("download and verify PE");
+    let setup = installer.path_for_release_smoke();
+    let status = Command::new(&setup)
+        .arg("/S")
+        .status()
+        .expect("start candidate installer");
+    assert!(status.success(), "candidate NSIS exit status: {status}");
+    println!("Downloaded, verified and installed native {expected}.");
+}
+
+#[cfg(all(windows, target_arch = "x86_64"))]
+#[tokio::test]
+#[ignore = "queries the public latest release with the signed production configuration"]
+async fn public_latest_matches_this_build() {
+    let service = UpdateService::from_build(true, false).expect("configured release channel");
+    assert!(
+        matches!(service.check().await, Ok(CheckResult::Current)),
+        "the public signed release must match the build version"
+    );
+}
+
 struct FakeBody(VecDeque<Vec<u8>>);
 
 #[async_trait]
@@ -111,33 +164,45 @@ fn service(key: &SigningKey, transport: &Arc<FakeTransport>, installed: Version)
 #[test]
 fn default_offline_build_has_version_and_notes_and_isolation_wins() {
     assert!(super::protocol::parse_stable_version(super::APP_VERSION).is_ok());
-    if super::APP_VERSION == "1.0.10" {
+    if super::APP_VERSION == "1.0.11" {
         assert!(super::protocol::valid_notes(super::EMBEDDED_NOTES));
         if super::BUILD_NOTES.is_none() {
             assert_eq!(
                 build_notes().and_then(|notes| notes.lines().next()),
-                Some("Windows 原生版 1.0.10")
+                Some("Windows 原生版 1.0.11")
             );
         }
     }
+    use crate::update::InstallationStatus::{Managed, Portable, RegistrationMismatch};
+
     assert_eq!(
-        configured_channel(true, true, true, Some(ENDPOINT), Some("ignored")),
+        configured_channel(Managed, true, true, Some(ENDPOINT), Some("ignored")),
         Err(Unavailable::Isolated)
     );
     assert_eq!(
-        configured_channel(true, false, true, None, None),
+        configured_channel(Managed, false, true, None, None),
         Err(Unavailable::MissingConfiguration)
     );
     assert_eq!(
-        configured_channel(false, false, true, Some(ENDPOINT), Some("ignored")),
+        configured_channel(Portable, false, true, Some(ENDPOINT), Some("ignored")),
         Err(Unavailable::Portable)
     );
     assert_eq!(
-        configured_channel(true, false, true, Some(ENDPOINT), None),
+        configured_channel(
+            RegistrationMismatch,
+            false,
+            true,
+            Some(ENDPOINT),
+            Some("ignored"),
+        ),
+        Err(Unavailable::InstallRegistration)
+    );
+    assert_eq!(
+        configured_channel(Managed, false, true, Some(ENDPOINT), None),
         Err(Unavailable::InvalidConfiguration)
     );
     assert_eq!(
-        configured_channel(true, false, false, Some(ENDPOINT), Some("ignored")),
+        configured_channel(Managed, false, false, Some(ENDPOINT), Some("ignored")),
         Err(Unavailable::Platform)
     );
     if cfg!(all(windows, target_arch = "x86_64"))

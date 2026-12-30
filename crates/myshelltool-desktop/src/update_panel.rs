@@ -4,13 +4,15 @@ use std::{sync::Arc, time::Instant};
 
 use gpui_kit::component::{WindowExt, dialog::DialogId};
 use gpui_kit::{
-    AnyWindowHandle, Context, EventEmitter, ParentElement, PromptButton, PromptLevel, Styled, Task, Window,
-    px,
+    AnyWindowHandle, Context, EventEmitter, ParentElement, PromptButton, PromptLevel, Styled, Task,
+    Window, px,
 };
 use tokio::{runtime::Handle, sync::watch};
 
+use crate::markdown_preview::{self, Document};
 use crate::update::{
-    CheckResult, Release, StagedInstaller, Unavailable, UpdateError, UpdateService,
+    CheckResult, InstallationStatus, Release, StagedInstaller, Unavailable, UpdateError,
+    UpdateService,
 };
 
 #[derive(Clone)]
@@ -38,7 +40,9 @@ pub struct UpdatePanel {
     service: Result<UpdateService, Unavailable>,
     dialog: Option<(AnyWindowHandle, DialogId)>,
     phase: Phase,
-    release: Option<Release>,
+    release: Option<ReleaseDetails>,
+    current_notes: Document,
+    release_notes_expanded: bool,
     staged: Option<Arc<StagedInstaller>>,
     work: Option<Task<()>>,
     checking_on_start: bool,
@@ -48,16 +52,43 @@ pub struct UpdatePanel {
     install_notice: Option<String>,
 }
 
+struct ReleaseDetails {
+    release: Release,
+    notes: Document,
+    summary: Vec<String>,
+}
+
+impl ReleaseDetails {
+    fn new(release: Release) -> Self {
+        let notes = markdown_preview::parse(release.notes());
+        let summary = notes.summary_lines();
+        Self {
+            release,
+            notes,
+            summary,
+        }
+    }
+}
+
 impl EventEmitter<UpdatePanelEvent> for UpdatePanel {}
 
 impl UpdatePanel {
-    pub fn new(runtime: Handle, installed: bool, isolated: bool, _: &mut Context<Self>) -> Self {
+    pub fn new(
+        runtime: Handle,
+        installation: InstallationStatus,
+        isolated: bool,
+        _: &mut Context<Self>,
+    ) -> Self {
         Self {
             runtime,
-            service: UpdateService::from_build(installed, isolated),
+            service: UpdateService::for_installation(installation, isolated),
             dialog: None,
             phase: Phase::Idle,
             release: None,
+            current_notes: markdown_preview::parse(
+                crate::update::build_notes().unwrap_or_default(),
+            ),
+            release_notes_expanded: false,
             staged: None,
             work: None,
             checking_on_start: true,
@@ -79,6 +110,16 @@ impl UpdatePanel {
             self.phase,
             Phase::Available | Phase::Downloading | Phase::Ready | Phase::DownloadFailed(_)
         )
+    }
+
+    #[cfg(feature = "test-support")]
+    #[doc(hidden)]
+    pub fn show_update_notes_fixture(&mut self, notes: &str, cx: &mut Context<Self>) {
+        assert!(matches!(self.service, Err(Unavailable::Isolated)));
+        self.release = Some(ReleaseDetails::new(Release::for_display_test(notes)));
+        self.release_notes_expanded = false;
+        self.phase = Phase::Available;
+        cx.notify();
     }
 
     pub fn report_install_blocked(&mut self, message: impl Into<String>, cx: &mut Context<Self>) {
@@ -136,6 +177,7 @@ impl UpdatePanel {
             return;
         }
         self.release = None;
+        self.release_notes_expanded = false;
         self.staged = None;
         self.install_notice = None;
         self.progress = 0;
@@ -149,7 +191,7 @@ impl UpdatePanel {
                 panel.phase = match result {
                     Ok(CheckResult::Current) => Phase::Current,
                     Ok(CheckResult::Available(release)) => {
-                        panel.release = Some(release);
+                        panel.release = Some(ReleaseDetails::new(release));
                         Phase::Available
                     }
                     Err(error) => Phase::CheckFailed(error),
@@ -161,7 +203,7 @@ impl UpdatePanel {
     }
 
     fn download(&mut self, cx: &mut Context<Self>) {
-        let (Ok(service), Some(release)) = (self.service.clone(), self.release.clone()) else {
+        let (Ok(service), Some(details)) = (self.service.clone(), self.release.as_ref()) else {
             return;
         };
         if self.work.is_some()
@@ -170,6 +212,7 @@ impl UpdatePanel {
         {
             return;
         }
+        let release = details.release.clone();
         self.phase = Phase::Downloading;
         self.install_notice = None;
         self.progress = 0;

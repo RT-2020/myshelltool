@@ -29,8 +29,15 @@ pub fn build_notes() -> Option<&'static str> {
         .map(str::trim)
         .filter(|notes| !notes.is_empty() && protocol::valid_notes(notes))
         .or_else(|| {
-            (APP_VERSION == "1.0.10").then(|| EMBEDDED_NOTES.trim_start_matches("## ").trim_end())
+            (APP_VERSION == "1.0.11").then(|| EMBEDDED_NOTES.trim_start_matches("## ").trim_end())
         })
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InstallationStatus {
+    Managed,
+    Portable,
+    RegistrationMismatch,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -38,6 +45,7 @@ pub enum Unavailable {
     Isolated,
     Platform,
     Portable,
+    InstallRegistration,
     MissingConfiguration,
     InvalidConfiguration,
 }
@@ -47,8 +55,9 @@ impl fmt::Display for Unavailable {
         f.write_str(match self {
             Self::Isolated => "隔离测试禁止访问在线更新服务。",
             Self::Platform => "在线更新只支持原生 Windows x64 安装版。",
-            Self::Portable => {
-                "当前运行的是便携版或无法确认安装来源。请通过发行者获取适用的原生版本。"
+            Self::Portable => "便携版请从发布页下载新版，解压后运行。",
+            Self::InstallRegistration => {
+                "原生安装登记与当前程序不一致。请通过发行者修复安装登记后再检查更新。"
             }
             Self::MissingConfiguration => "发行者尚未为此构建配置独立的原生发布地址和验签公钥。",
             Self::InvalidConfiguration => "原生更新发布地址或验签公钥配置无效，已停用在线更新。",
@@ -109,8 +118,20 @@ pub enum CheckResult {
 
 impl UpdateService {
     pub fn from_build(installed_native: bool, isolated: bool) -> Result<Self, Unavailable> {
+        let installation = if installed_native {
+            InstallationStatus::Managed
+        } else {
+            InstallationStatus::Portable
+        };
+        Self::for_installation(installation, isolated)
+    }
+
+    pub(crate) fn for_installation(
+        installation: InstallationStatus,
+        isolated: bool,
+    ) -> Result<Self, Unavailable> {
         let (manifest, public_key) = configured_channel(
-            installed_native,
+            installation,
             isolated,
             cfg!(all(windows, target_arch = "x86_64")),
             MANIFEST,
@@ -171,7 +192,7 @@ impl UpdateService {
 }
 
 fn configured_channel<'a>(
-    installed: bool,
+    installation: InstallationStatus,
     isolated: bool,
     supported: bool,
     manifest: Option<&'a str>,
@@ -187,8 +208,11 @@ fn configured_channel<'a>(
         manifest.filter(|value| !value.is_empty()),
         key.filter(|value| !value.is_empty()),
     ) {
-        (Some(manifest), Some(key)) if installed => Ok((manifest, key)),
-        (Some(_), Some(_)) => Err(Unavailable::Portable),
+        (Some(manifest), Some(key)) => match installation {
+            InstallationStatus::Managed => Ok((manifest, key)),
+            InstallationStatus::Portable => Err(Unavailable::Portable),
+            InstallationStatus::RegistrationMismatch => Err(Unavailable::InstallRegistration),
+        },
         (None, None) => Err(Unavailable::MissingConfiguration),
         _ => Err(Unavailable::InvalidConfiguration),
     }

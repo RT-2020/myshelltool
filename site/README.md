@@ -1,6 +1,6 @@
 # myshelltool 产品页
 
-`site/` 是独立的静态站点，介绍 Windows 原生客户端并链接到 GitHub Release。当前的下载文件对应 `native-v1.0.10`。工作台实拍取自原生客户端的隔离 SSH 回环测试，本机目录字段已遮盖。
+`site/` 是独立的静态站点，介绍 Windows 原生客户端并链接到 GitHub Release。当前的下载文件对应 `native-v1.0.11`。工作台实拍取自原生客户端的隔离 SSH 回环测试，本机目录字段已遮盖。
 
 ## 预览
 

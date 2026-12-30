@@ -918,8 +918,57 @@ fn about_in_an_isolated_profile_renders_embedded_notes_and_has_no_install_action
         "原生版本 v{}",
         myshelltool_desktop::update::APP_VERSION
     )));
-    assert!(harness.has_accessibility_text("本构建更新日志"));
+    assert!(harness.has_accessibility_text("当前版本更新日志"));
+    assert!(!harness.has_accessibility_text("查看完整更新说明"));
     assert!(!harness.has_accessibility_text("安装更新"));
+}
+
+#[cfg(feature = "update")]
+#[test]
+fn available_update_shows_notes_before_download_and_expands_them_in_settings() {
+    let profile = Profile::new();
+    let mut harness = Harness::open(&profile);
+    harness
+        .test
+        .simulate_window_resize(harness.window, size(px(800.), px(600.)));
+    let notes = concat!(
+        "## 合成新版发布说明\n\n",
+        "- 新增**文件上传容量核对**。\n- 优化后台任务管理。\n",
+        "- 第三条详情只在完整说明显示。\n\n",
+        "[参考文档](https://update-notes.example.invalid/guide)\n\n",
+        "```text\nsynthetic command\n```",
+    );
+    harness.update(|view, window, cx| {
+        view.open_settings(window, cx);
+        view.desktop.about_panel(cx).update(cx, |panel, cx| {
+            panel.show_update_notes_fixture(notes, cx);
+        });
+    });
+    assert!(harness.has_accessibility_text("新版 v999.1.0"));
+    assert!(harness.has_accessibility_text("下载新版"));
+    assert!(harness.has_accessibility_text("新增文件上传容量核对。"));
+    assert!(harness.has_accessibility_text("优化后台任务管理。"));
+    assert!(!harness.has_accessibility_text("**文件上传容量核对**"));
+    assert!(!harness.has_accessibility_text("第三条详情只在完整说明显示。"));
+
+    harness.click_button_by_id("查看完整更新说明", "update-notes-toggle");
+    assert!(harness.has_accessibility_text("第三条详情只在完整说明显示。"));
+    assert!(harness.has_accessibility_text("合成新版发布说明"));
+    assert!(harness.has_accessibility_text("参考文档"));
+    assert!(harness.has_accessibility_text("synthetic command"));
+    assert!(!harness.has_accessibility_text("update-notes.example.invalid"));
+    assert!(harness.has_accessibility_text("下载新版"));
+    harness.click_button_by_id("收起更新说明", "update-notes-toggle");
+    assert!(!harness.has_accessibility_text("第三条详情只在完整说明显示。"));
+
+    harness.update(|view, _, cx| {
+        view.desktop.about_panel(cx).update(cx, |panel, cx| {
+            panel.show_update_notes_fixture("", cx);
+        });
+    });
+    assert!(harness.has_accessibility_text("本次发布未附更新说明。"));
+    assert!(harness.has_accessibility_text("下载新版"));
+    assert!(!harness.has_accessibility_text("查看完整更新说明"));
 }
 
 #[test]

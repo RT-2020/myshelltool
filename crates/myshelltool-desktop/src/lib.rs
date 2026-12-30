@@ -13,6 +13,8 @@ pub mod gateway_cli;
 pub mod gateway_discovery;
 #[cfg(all(feature = "desktop", feature = "gateway", windows))]
 pub mod gateway_panel;
+#[cfg(feature = "desktop")]
+mod markdown_preview;
 #[cfg(feature = "mcp")]
 pub mod mcp;
 #[cfg(all(feature = "desktop", feature = "mcp"))]

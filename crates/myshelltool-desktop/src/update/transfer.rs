@@ -218,6 +218,11 @@ impl StagedInstaller {
         self.release.version()
     }
 
+    #[cfg(all(test, windows, target_arch = "x86_64"))]
+    pub(super) fn path_for_release_smoke(&self) -> std::path::PathBuf {
+        self.stage.path().join(self.release.filename())
+    }
+
     /// Called only after the desktop has obtained explicit confirmation and checked all windows.
     /// Reopens the staged file without write/delete sharing and rechecks its signed digest and
     /// native PE version information while holding that handle through CreateProcess.

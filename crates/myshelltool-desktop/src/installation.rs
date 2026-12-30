@@ -6,6 +6,8 @@ use std::{
 };
 
 use myshelltool_desktop::asset_lock::{verify_directory, verify_path};
+#[cfg(feature = "update")]
+use myshelltool_desktop::update::InstallationStatus;
 
 const LEASE: &str = "workbench-lifecycle.lock";
 
@@ -44,21 +46,21 @@ pub fn exclusive_workbench_lease(root: &Path) -> Result<File, String> {
 }
 
 #[cfg(feature = "update")]
-pub fn is_managed_install() -> bool {
+pub fn status() -> InstallationStatus {
     #[cfg(windows)]
     {
-        windows::matches_current_executable()
+        windows::status()
     }
     #[cfg(not(windows))]
     {
-        false
+        InstallationStatus::Portable
     }
 }
 
 #[cfg(all(windows, feature = "update"))]
 mod windows {
     use super::*;
-    use std::{os::windows::ffi::OsStrExt, path::PathBuf};
+    use std::path::PathBuf;
     use windows_sys::Win32::{
         Foundation::ERROR_SUCCESS,
         System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_SZ, RegGetValueW},
@@ -96,45 +98,133 @@ mod windows {
         String::from_utf16(value).ok()
     }
 
-    pub(super) fn matches_current_executable() -> bool {
-        if registry_string("NativeInstallProtocol").as_deref() != Some("1")
-            || registry_string("DisplayVersion").as_deref() != Some(env!("CARGO_PKG_VERSION"))
-        {
-            return false;
-        }
+    pub(super) fn status() -> InstallationStatus {
         let Some(root) = std::env::var_os("LOCALAPPDATA")
             .map(PathBuf::from)
             .filter(|path| path.is_absolute())
             .map(|path| path.join("Programs").join("myshelltool-native-managed"))
         else {
-            return false;
-        };
-        let revision = root.join(format!("v{}", env!("CARGO_PKG_VERSION")));
-        let expected = revision.join(APP_EXE);
-        let Some(record) = registry_string("NativeExecutable").map(PathBuf::from) else {
-            return false;
+            return InstallationStatus::Portable;
         };
         let Ok(running) = std::env::current_exe() else {
-            return false;
+            return InstallationStatus::Portable;
         };
-        if verify_directory(&root).is_err()
+        check(&root, &running, env!("CARGO_PKG_VERSION"), registry_string)
+    }
+
+    fn check(
+        root: &Path,
+        running: &Path,
+        version: &str,
+        registry: impl Fn(&str) -> Option<String>,
+    ) -> InstallationStatus {
+        let revision = root.join(format!("v{version}"));
+        let expected = revision.join(APP_EXE);
+        let canonical_match = |path: &Path, expected: &Path| {
+            path.is_absolute()
+                && std::fs::canonicalize(path)
+                    .ok()
+                    .zip(std::fs::canonicalize(expected).ok())
+                    .is_some_and(|(path, expected)| path.as_os_str() == expected.as_os_str())
+        };
+        if !canonical_match(running, &expected) {
+            return InstallationStatus::Portable;
+        }
+        if verify_directory(root).is_err()
             || verify_directory(&revision).is_err()
             || verify_path(&expected, false).is_err()
+            || registry("NativeInstallProtocol").as_deref() != Some("1")
+            || registry("DisplayVersion").as_deref() != Some(version)
+            || !registry("InstallLocation")
+                .is_some_and(|path| canonical_match(Path::new(&path), root))
+            || !registry("NativeExecutable")
+                .is_some_and(|path| canonical_match(Path::new(&path), &expected))
         {
-            return false;
+            return InstallationStatus::RegistrationMismatch;
         }
-        let canonical_match = |path: &Path| -> Option<bool> {
-            let path = std::fs::canonicalize(path).ok()?;
-            let expected = std::fs::canonicalize(&expected).ok()?;
-            Some(
-                path.as_os_str()
-                    .encode_wide()
-                    .eq(expected.as_os_str().encode_wide()),
-            )
+        InstallationStatus::Managed
+    }
+
+    #[cfg(test)]
+    #[test]
+    #[ignore = "requires a real installation of this build on the release verification runner"]
+    fn release_runner_recognizes_the_registered_executable() {
+        let root = PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap())
+            .join("Programs")
+            .join("myshelltool-native-managed");
+        let version = env!("CARGO_PKG_VERSION");
+        let installed = root.join(format!("v{version}")).join(APP_EXE);
+        assert_eq!(
+            check(&root, &installed, version, registry_string),
+            InstallationStatus::Managed,
+        );
+        let output = std::process::Command::new(installed)
+            .arg("--version")
+            .output()
+            .expect("start installed application");
+        assert!(output.status.success());
+        assert_eq!(
+            std::str::from_utf8(&output.stdout).unwrap().trim(),
+            format!("myshelltool-desktop {version}"),
+        );
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn stale_registration_is_distinct_from_portable_and_does_not_enable_updates() {
+        let fixture = std::env::temp_dir().join(format!(
+            "myshelltool-install-status-{:032x}",
+            rand::random::<u128>()
+        ));
+        let root = fixture.join("managed");
+        let revision = root.join("v1.0.9");
+        let installed = revision.join(APP_EXE);
+        let portable = fixture.join(APP_EXE);
+        std::fs::create_dir_all(&revision).unwrap();
+        struct Cleanup(PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let root = self.0.join("managed");
+                let revision = root.join("v1.0.9");
+                let _ = std::fs::remove_file(revision.join(APP_EXE));
+                let _ = std::fs::remove_file(self.0.join(APP_EXE));
+                let _ = std::fs::remove_dir(revision);
+                let _ = std::fs::remove_dir(root);
+                let _ = std::fs::remove_dir(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(fixture);
+        std::fs::write(&installed, b"installed test file").unwrap();
+        std::fs::write(&portable, b"portable test file").unwrap();
+        let registry = |name: &str, version: &str| match name {
+            "NativeInstallProtocol" => Some("1".into()),
+            "DisplayVersion" => Some(version.into()),
+            "InstallLocation" => Some(root.to_str().unwrap().into()),
+            "NativeExecutable" => Some(
+                root.join(format!("v{version}"))
+                    .join(APP_EXE)
+                    .into_os_string()
+                    .into_string()
+                    .unwrap(),
+            ),
+            _ => None,
         };
-        record.is_absolute()
-            && canonical_match(&record) == Some(true)
-            && canonical_match(&running) == Some(true)
+        assert_eq!(
+            check(&root, &installed, "1.0.9", |name| registry(name, "1.0.7")),
+            InstallationStatus::RegistrationMismatch
+        );
+        assert_eq!(
+            check(&root, &installed, "1.0.9", |_| None),
+            InstallationStatus::RegistrationMismatch
+        );
+        assert_eq!(
+            check(&root, &portable, "1.0.9", |name| registry(name, "1.0.9")),
+            InstallationStatus::Portable
+        );
+        assert_eq!(
+            check(&root, &installed, "1.0.9", |name| registry(name, "1.0.9")),
+            InstallationStatus::Managed
+        );
     }
 }
 

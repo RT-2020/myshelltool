@@ -40,6 +40,27 @@ struct ReleaseData {
 }
 
 impl Release {
+    #[cfg(feature = "test-support")]
+    pub(crate) fn for_display_test(notes: &str) -> Self {
+        let host = Url::parse("https://updates.example.invalid/manifest.json").unwrap();
+        let seed = zeroize::Zeroizing::new(rand::random::<[u8; 32]>());
+        let key = ed25519_dalek::SigningKey::from_bytes(&seed).verifying_key();
+        Self(Arc::new(ReleaseData {
+            version: Version::new(999, 1, 0),
+            notes: notes.into(),
+            url: host.clone(),
+            github_repo: None,
+            filename: "synthetic-installer.exe".into(),
+            bytes: 25 * 1024 * 1024,
+            digest: [0; 32],
+            authority: Arc::new(Authority {
+                endpoint: host,
+                github_repo: None,
+                key,
+            }),
+        }))
+    }
+
     pub fn version(&self) -> &Version {
         &self.0.version
     }

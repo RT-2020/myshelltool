@@ -5,6 +5,7 @@ use gpui_kit::{
 };
 
 use crate::{
+    markdown_preview::Document,
     theme::{ButtonCursorExt, MONO_FONT, WorkspaceTheme, pointer_button},
     update::{self, APP_VERSION},
 };
@@ -67,6 +68,9 @@ impl Render for UpdatePanel {
         let standalone = self
             .dialog
             .is_some_and(|(owner, _)| owner == window.window_handle());
+        let release = self.release.as_ref();
+        let has_notes = release.is_some_and(|release| !matches!(release.notes, Document::Empty));
+        let expanded = self.release_notes_expanded;
         div()
             .id("native-about-update")
             .min_w_0()
@@ -120,36 +124,110 @@ impl Render for UpdatePanel {
             )
             .child(
                 div()
+                    .id("update-available")
                     .flex()
-                    .flex_wrap()
-                    .items_center()
+                    .flex_col()
+                    .min_w_0()
                     .gap_2()
+                    .when(release.is_some(), |card| {
+                        card.border_1()
+                            .border_color(theme.border)
+                            .rounded_sm()
+                            .p_3()
+                            .bg(theme.panel_alt)
+                    })
+                    .children(release.map(|details| {
+                        notes_heading(
+                            format!(
+                                "新版 v{} · {} MiB",
+                                details.release.version(),
+                                details.release.bytes().div_ceil(1024 * 1024)
+                            ),
+                            theme,
+                        )
+                    }))
                     .child(
-                        pointer_button("update-primary")
-                            .small()
-                            .h(px(28.))
-                            .primary()
-                            .label(action)
-                            .disabled_with_cursor(blocked)
-                            .on_click(cx.listener(move |panel, _, window, cx| match state {
-                                Phase::Available | Phase::DownloadFailed(_) => panel.download(cx),
-                                Phase::Ready => panel.request_install(window, cx),
-                                Phase::Idle | Phase::Current | Phase::CheckFailed(_) => {
-                                    panel.check(cx)
-                                }
-                                Phase::Checking | Phase::Downloading => {}
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                pointer_button("update-primary")
+                                    .small()
+                                    .h(px(28.))
+                                    .primary()
+                                    .label(action)
+                                    .disabled_with_cursor(blocked)
+                                    .on_click(cx.listener(
+                                        move |panel, _, window, cx| match state {
+                                            Phase::Available | Phase::DownloadFailed(_) => {
+                                                panel.download(cx)
+                                            }
+                                            Phase::Ready => panel.request_install(window, cx),
+                                            Phase::Idle
+                                            | Phase::Current
+                                            | Phase::CheckFailed(_) => panel.check(cx),
+                                            Phase::Checking | Phase::Downloading => {}
+                                        },
+                                    )),
+                            )
+                            .when(has_notes, |actions| {
+                                actions.child(
+                                    pointer_button("update-notes-toggle")
+                                        .small()
+                                        .h(px(28.))
+                                        .label(if expanded {
+                                            "收起更新说明"
+                                        } else {
+                                            "查看完整更新说明"
+                                        })
+                                        .on_click(cx.listener(|panel, _, _, cx| {
+                                            panel.release_notes_expanded =
+                                                !panel.release_notes_expanded;
+                                            cx.notify();
+                                        })),
+                                )
+                            })
+                            .children(self.last_checked.map(|checked| {
+                                let minutes = checked.elapsed().as_secs() / 60;
+                                div().text_color(theme.muted).text_size(px(12.)).child(
+                                    if minutes == 0 {
+                                        "上次检查：刚刚".into()
+                                    } else {
+                                        format!("上次检查：{minutes} 分钟前")
+                                    },
+                                )
                             })),
                     )
-                    .children(self.last_checked.map(|checked| {
-                        let minutes = checked.elapsed().as_secs() / 60;
-                        div()
-                            .text_color(theme.muted)
-                            .text_size(px(12.))
-                            .child(if minutes == 0 {
-                                "上次检查：刚刚".into()
-                            } else {
-                                format!("上次检查：{minutes} 分钟前")
-                            })
+                    .children(release.map(|details| {
+                        let notes = div()
+                            .id("update-release-notes")
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .min_w_0()
+                            .text_size(px(13.))
+                            .text_color(theme.text);
+                        match (&details.notes, expanded) {
+                            (Document::Limited, true) => {
+                                notes.child(note_text(0, details.release.notes().trim()))
+                            }
+                            (Document::Limited, false) => {
+                                notes.child(note_text(0, "更新说明较长，可展开查看原文。"))
+                            }
+                            (Document::Empty, _) => {
+                                notes.child(note_text(0, "本次发布未附更新说明。"))
+                            }
+                            (document, true) => notes.child(document.render(theme, true)),
+                            (_, false) => notes.children(
+                                details
+                                    .summary
+                                    .iter()
+                                    .enumerate()
+                                    .map(|(i, line)| note_text(i, line)),
+                            ),
+                        }
                     })),
             )
             .when(state == Phase::Downloading, |view| {
@@ -170,43 +248,59 @@ impl Render for UpdatePanel {
                     .text_color(theme.danger)
                     .child(notice.clone())
             }))
-            .children(self.release.as_ref().map(|release| {
-                notes_block(
-                    "update-release-notes",
-                    format!(
-                        "新版 v{} · {} MiB",
-                        release.version(),
-                        release.bytes().div_ceil(1024 * 1024)
-                    ),
-                    Some(release.notes()),
-                    "本次发布未附详细更新说明。",
-                    standalone,
-                    theme,
-                )
-            }))
             .child(notes_block(
                 "update-build-notes",
-                format!("本构建更新日志 · v{APP_VERSION}"),
-                update::build_notes(),
-                "此原生构建未附版本日志。",
+                format!("当前版本更新日志 · v{APP_VERSION}"),
+                &self.current_notes,
                 standalone,
                 theme,
             ))
     }
 }
 
+fn note_text(index: usize, text: &str) -> impl IntoElement + use<> {
+    let text: gpui_kit::SharedString = text.to_owned().into();
+    div()
+        .id(("note-summary-line", index))
+        .role(Role::Label)
+        .aria_value(text.clone())
+        .whitespace_normal()
+        .child(text)
+}
+
+fn notes_heading(title: String, theme: WorkspaceTheme) -> impl IntoElement {
+    div()
+        .id("notes-heading")
+        .role(Role::Heading)
+        .aria_level(3)
+        .aria_label(title.clone())
+        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+        .text_color(theme.text)
+        .child(title)
+}
+
 fn notes_block(
     id: &'static str,
     title: String,
-    notes: Option<&str>,
-    empty: &'static str,
+    notes: &Document,
     standalone: bool,
     theme: WorkspaceTheme,
 ) -> impl IntoElement {
-    let notes = notes
-        .map(str::trim)
-        .filter(|notes| !notes.is_empty())
-        .unwrap_or(empty);
+    let body = div()
+        .id("notes-lines")
+        .when(standalone, |notes| {
+            notes.max_h(px(220.)).overflow_y_scroll()
+        })
+        .text_size(px(13.))
+        .text_color(theme.text);
+    let body = match notes {
+        Document::Content(_) => body.child(notes.render(theme, true)),
+        Document::Empty => body.child(note_text(0, "此原生构建未附版本日志。")),
+        Document::Limited => body.child(note_text(
+            0,
+            update::build_notes().unwrap_or_default().trim(),
+        )),
+    };
     div()
         .id(id)
         .border_1()
@@ -218,26 +312,6 @@ fn notes_block(
         .flex()
         .flex_col()
         .gap_2()
-        .child(
-            div()
-                .id("notes-heading")
-                .role(Role::Heading)
-                .aria_level(3)
-                .aria_label(title.clone())
-                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                .text_color(theme.text)
-                .child(title),
-        )
-        // Display signed notes as plain text. No URL activation, HTML or remote assets.
-        .child(
-            div()
-                .id("notes-lines")
-                .when(standalone, |notes| {
-                    notes.max_h(px(220.)).overflow_y_scroll()
-                })
-                .text_size(px(13.))
-                .whitespace_normal()
-                .text_color(theme.text)
-                .child(notes.to_owned()),
-        )
+        .child(notes_heading(title, theme))
+        .child(body)
 }

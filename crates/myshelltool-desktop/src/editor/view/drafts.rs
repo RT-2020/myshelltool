@@ -28,10 +28,9 @@ impl EditorTarget {
                     .await
                     .map_err(|_| "无法核对本机草稿文件的规范路径。")?;
                 let canonical = local_draft_spelling(&resolved).ok_or("本机路径无法用于草稿。")?;
-                if local_draft_spelling(path).as_deref() != Some(canonical.as_str()) {
+                if !matches_local_draft_path(path, &canonical)? {
                     return Err("草稿仅按规范文件路径关联。请在文件列表打开原路径。".into());
                 }
-                crate::asset_lock::verify_path(path, false)?;
                 let legacy = resolved
                     .to_str()
                     .filter(|original| *original != canonical)
@@ -70,6 +69,57 @@ impl EditorTarget {
                 &canonical == expected || legacy.as_ref() == Some(expected)
             }))
     }
+}
+
+fn matches_local_draft_path(path: &Path, canonical: &str) -> Result<bool, String> {
+    crate::asset_lock::verify_path(path, false)?;
+    for parent in path.ancestors().skip(1) {
+        crate::asset_lock::verify_path(parent, true)?;
+    }
+    let Some(spelling) = local_draft_spelling(path) else {
+        return Ok(false);
+    };
+    if spelling == canonical {
+        return Ok(true);
+    }
+    #[cfg(windows)]
+    {
+        use crate::files::transfer_targets::local_targets_overlap;
+        let canonical = Path::new(canonical);
+        let same_components = |spelling: &str| {
+            let spelling = Path::new(spelling);
+            spelling.components().count() == canonical.components().count()
+                && local_targets_overlap(spelling, canonical)
+        };
+        Ok(same_components(&spelling)
+            || long_windows_path(path)
+                .and_then(|long| local_draft_spelling(&long))
+                .is_some_and(|long| same_components(&long)))
+    }
+    #[cfg(not(windows))]
+    Ok(false)
+}
+
+#[cfg(windows)]
+fn long_windows_path(path: &Path) -> Option<std::path::PathBuf> {
+    use std::os::windows::ffi::{OsStrExt, OsStringExt};
+    use windows_sys::Win32::Storage::FileSystem::GetLongPathNameW;
+
+    let mut source: Vec<_> = path.as_os_str().encode_wide().collect();
+    if source.contains(&0) {
+        return None;
+    }
+    source.push(0);
+    let required = unsafe { GetLongPathNameW(source.as_ptr(), std::ptr::null_mut(), 0) };
+    if required == 0 || required > 32_768 {
+        return None;
+    }
+    let mut buffer = vec![0; required as usize];
+    let length = unsafe { GetLongPathNameW(source.as_ptr(), buffer.as_mut_ptr(), required) };
+    if length == 0 || length >= required {
+        return None;
+    }
+    Some(std::ffi::OsString::from_wide(&buffer[..length as usize]).into())
 }
 
 #[cfg(windows)]
@@ -478,5 +528,37 @@ mod tests {
         }
         assert_eq!(local_draft_spelling(Path::new(r"\\.\C:\fixture.txt")), None);
         assert_eq!(local_draft_spelling(Path::new(r"C:fixture.txt")), None);
+    }
+
+    #[tokio::test]
+    async fn windows_draft_uses_one_key_for_alternate_case_of_a_regular_file() {
+        let root = std::env::temp_dir().join(format!(
+            "myshelltool-editor-path-{:032x}",
+            rand::random::<u128>()
+        ));
+        struct Fixture(std::path::PathBuf);
+        impl Drop for Fixture {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_file(self.0.join("Draft.txt"));
+                let _ = std::fs::remove_dir(&self.0);
+            }
+        }
+        std::fs::create_dir(&root).unwrap();
+        let fixture = Fixture(root);
+        let original = fixture.0.join("Draft.txt");
+        std::fs::write(&original, b"fixture").unwrap();
+        let (key, _) = EditorTarget::Local(original.clone())
+            .checked_draft_keys()
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            EditorTarget::Local(fixture.0.join("draft.TXT"))
+                .matches_draft_key(&key)
+                .await
+                .unwrap()
+        );
+        let canonical = local_draft_spelling(&original.canonicalize().unwrap()).unwrap();
+        assert!(!matches_local_draft_path(&original, &format!("{canonical}.other")).unwrap());
     }
 }
