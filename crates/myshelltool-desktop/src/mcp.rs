@@ -3,6 +3,14 @@
 #[cfg(all(windows, debug_assertions, feature = "mcp-native-acceptance"))]
 mod acceptance;
 mod approval;
+#[cfg(feature = "desktop")]
+pub(crate) mod agent;
+#[cfg(feature = "desktop")]
+mod agent_files;
+#[cfg(feature = "desktop")]
+mod agent_jobs;
+#[cfg(feature = "desktop")]
+pub mod policy;
 mod audit;
 pub mod directory;
 mod file_search;
@@ -288,7 +296,14 @@ fn serve_listener(
     };
     let token = Arc::new(token);
     let audit = Arc::new(audit);
+    #[cfg(feature = "desktop")]
+    let agent = approvals
+        .as_ref()
+        .filter(|_| profile_lock.is_some())
+        .and_then(|channel| agent::Runtime::new(channel.clone(), stop.clone(), audit.clone()));
     let gate = Gate {
+        #[cfg(feature = "desktop")]
+        agent: agent.clone(),
         token: token.clone(),
         audit: audit.clone(),
         stop: stop.clone(),
@@ -304,6 +319,8 @@ fn serve_listener(
         .filter(|channel| channel.scope_store().is_some());
     let shutdown_approvals = approvals.clone();
     let protocol = StatusProtocol {
+        #[cfg(feature = "desktop")]
+        agent,
         audit: audit.clone(),
         approvals,
         stop: stop.clone(),
@@ -364,6 +381,8 @@ fn serve_listener(
 
 #[derive(Clone)]
 struct Gate {
+    #[cfg(feature = "desktop")]
+    agent: Option<Arc<agent::Runtime>>,
     token: Arc<Zeroizing<String>>,
     audit: Arc<Audit>,
     stop: CancellationToken,
@@ -425,9 +444,31 @@ async fn authenticate(State(gate): State<Gate>, mut request: Request, next: Next
     {
         // Bind incoming work before the protocol transport can queue it.
         request.extensions_mut().insert(stamp);
+        #[cfg(feature = "desktop")]
+        if let Some(bridge) = gate.approvals.as_ref().and_then(ApprovalChannel::bridge) {
+            request.extensions_mut().insert(bridge.mode_stamp());
+        }
     }
     request.extensions_mut().remove::<OriginalUri>();
+    #[cfg(feature = "desktop")]
+    let closing = if request.method() == axum::http::Method::DELETE
+        && request.headers().get_all("mcp-session-id").iter().count() == 1
+    {
+        request
+            .headers()
+            .get("mcp-session-id")
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_owned)
+    } else {
+        None
+    };
     let mut response = next.run(request).await;
+    #[cfg(feature = "desktop")]
+    if response.status().is_success()
+        && let (Some(id), Some(agent)) = (closing, gate.agent)
+    {
+        agent.end_session(&id);
+    }
     response.headers_mut().insert(
         header::CACHE_CONTROL,
         axum::http::HeaderValue::from_static("no-store"),
@@ -474,6 +515,10 @@ mod tests {
                 "native-mcp-scope.json",
                 "native-mcp-scope.initialized",
                 "native-mcp-scope.lock",
+                "native-mcp-policy.json",
+                "native-mcp-policy.initialized",
+                "native-mcp-policy.lock",
+                "native-mcp-temp.dpapi",
             ] {
                 let _ = std::fs::remove_file(self.0.join(name));
             }
@@ -1669,6 +1714,8 @@ mod tests {
 
 #[derive(Clone)]
 struct StatusProtocol {
+    #[cfg(feature = "desktop")]
+    agent: Option<Arc<agent::Runtime>>,
     audit: Arc<Audit>,
     approvals: Option<ApprovalChannel>,
     stop: CancellationToken,
@@ -1695,6 +1742,13 @@ const RESOURCES: [(&str, &str, Operation); 4] = [
 ];
 
 impl StatusProtocol {
+    fn sharing_available(&self) -> bool {
+        #[cfg(feature = "desktop")]
+        if self.agent.as_ref().is_some_and(|agent| !agent.available()) {
+            return false;
+        }
+        self.approvals.is_some()
+    }
     fn ingress_scope(context: &RequestContext<RoleServer>) -> Result<ScopeStamp, &'static str> {
         context
             .extensions
@@ -2137,6 +2191,10 @@ impl ServerHandler for StatusProtocol {
                 tools.push(Tool::new(name, label, Arc::new(schema)));
             }
         }
+        #[cfg(feature = "desktop")]
+        if let Some(agent) = &self.agent {
+            agent.update_tools(&mut tools)?;
+        }
         Ok(ListToolsResult::with_all_items(tools))
     }
 
@@ -2145,7 +2203,7 @@ impl ServerHandler for StatusProtocol {
         _: Option<PaginatedRequestParams>,
         _: RequestContext<RoleServer>,
     ) -> Result<ListResourcesResult, ErrorData> {
-        let resources = if self.approvals.is_some() {
+        let resources = if self.sharing_available() {
             RESOURCES
                 .into_iter()
                 .map(|(uri, name, _)| Resource::new(uri, name))
@@ -2165,10 +2223,27 @@ impl ServerHandler for StatusProtocol {
             .into_iter()
             .find(|(uri, _, _)| *uri == request.uri)
             .ok_or_else(|| ErrorData::invalid_params("当前 MCP 不提供此资源。", None))?;
+        #[cfg(feature = "desktop")]
+        if let Some(agent) = &self.agent {
+            agent.check_policy(&context)?;
+            if operation == Operation::ScopeResource
+                && let Some(value) = agent.scope_info(&context)?
+            {
+                return Ok(ReadResourceResult::new(vec![ResourceContents::text(
+                    value.to_string(),
+                    uri,
+                )])
+                .into());
+            }
+        }
         let value = self
             .approved(operation, None, &context)
             .await
             .map_err(|message| ErrorData::invalid_request(message, None))?;
+        #[cfg(feature = "desktop")]
+        if let Some(agent) = &self.agent {
+            agent.check_policy(&context)?;
+        }
         Ok(ReadResourceResult::new(vec![ResourceContents::text(value.to_string(), uri)]).into())
     }
 
@@ -2177,7 +2252,7 @@ impl ServerHandler for StatusProtocol {
         _: Option<PaginatedRequestParams>,
         _: RequestContext<RoleServer>,
     ) -> Result<ListPromptsResult, ErrorData> {
-        let list = if self.approvals.is_some() {
+        let list = if self.sharing_available() {
             prompts::list()
         } else {
             Vec::new()
@@ -2192,9 +2267,17 @@ impl ServerHandler for StatusProtocol {
     ) -> Result<GetPromptResponse, ErrorData> {
         let (operation, id) =
             prompts::params(request).map_err(|message| ErrorData::invalid_params(message, None))?;
+        #[cfg(feature = "desktop")]
+        if let Some(agent) = &self.agent {
+            agent.check_policy(&context)?;
+        }
         self.approved(operation, Some(prompts::approval_args(&id)), &context)
             .await
             .map_err(|message| ErrorData::invalid_request(message, None))?;
+        #[cfg(feature = "desktop")]
+        if let Some(agent) = &self.agent {
+            agent.check_policy(&context)?;
+        }
         Ok(prompts::result(operation, &id).into())
     }
 
@@ -2203,6 +2286,12 @@ impl ServerHandler for StatusProtocol {
         request: CallToolRequestParams,
         context: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, ErrorData> {
+        #[cfg(feature = "desktop")]
+        if let Some(agent) = &self.agent
+            && let Some(reply) = agent.dispatch(&request, &context).await
+        {
+            return Ok(reply);
+        }
         if request.name == "sftp_read_file" {
             return Ok(
                 match self.approved_text_page(request.arguments, &context).await {
@@ -2354,7 +2443,7 @@ fn open_profile(
     std::fs::create_dir_all(&directory).map_err(|_| "无法创建原生 MCP 配置目录。")?;
     verify_directory(&directory)?;
     let lock = directory.join("mcp.lock");
-    verify_entry(&lock, false)?;
+    let service_lock_existed = verify_entry(&lock, false)?;
     let lock = OpenOptions::new()
         .read(true)
         .write(true)
@@ -2364,6 +2453,10 @@ fn open_profile(
         .map_err(|_| "无法打开原生 MCP 配置锁。")?;
     lock.try_lock()
         .map_err(|_| "此配置已有原生 MCP 服务正在运行。")?;
+    #[cfg(feature = "desktop")]
+    let _ = policy::PolicyStore::for_profile(profile).initialize(service_lock_existed);
+    #[cfg(not(feature = "desktop"))]
+    let _ = service_lock_existed;
     let port = match read_bounded(&directory.join(PORT_FILE), 8)? {
         None => 0,
         Some(bytes) => std::str::from_utf8(&bytes)

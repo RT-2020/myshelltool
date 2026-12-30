@@ -24,6 +24,8 @@ impl Drop for Profile {
                 let _ = fs::remove_file(entry.path());
             }
             let _ = fs::remove_dir(self.0.join(FILE));
+            // The service credential fixture leaves its now-empty storage directory.
+            let _ = fs::remove_dir(self.0.join("sudo-credentials"));
             let _ = fs::remove_dir(&self.0);
         }
     }

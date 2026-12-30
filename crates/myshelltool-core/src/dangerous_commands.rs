@@ -10,7 +10,8 @@
 //! - `Dangerous`：命中黑名单（16 条正则）→ 拦截/弹窗
 //! - `Unknown`：不在任何名单 → 当作危险处理（默认拒）
 //!
-//! catastrophic 毁灭层（v2.1，MCP 侧专用，`detect_catastrophic_command`）：
+//! 原有毁灭层（`detect_catastrophic_command`）也用于原生终端粘贴确认。
+//! MCP 在授权前统一调用 `detect_mcp_catastrophic_command`，叠加参数和目标范围核对。
 //! - 覆盖「机器报废级」命令：mkfs / dd 写块设备 / fork bomb / 重定向块设备 /
 //!   chmod 系统目录 / rm 根级删除。MCP 侧 `approval::evaluate` **必须先于**
 //!   `classify_command` 跑本函数，命中即 HardBlock 直接拒绝（不弹窗不等
@@ -26,10 +27,16 @@
 use regex::Regex;
 use std::sync::OnceLock;
 
+mod mcp;
+mod platform;
+mod storage;
+mod system_paths;
+pub use mcp::detect_mcp_catastrophic_command;
+
 /// 命中危险模式的详情（对齐 JS `detectDangerousCommand` 返回结构）。
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct DangerousMatch {
-    /// 命中的正则源码（对应 JS `pattern.source`）。
+    /// 原有规则返回正则源码，MCP 参数判据返回固定的规则标识。
     pub pattern: String,
     /// 命中文本前 80 字符（对应 JS `text.slice(0, 80)`）。
     pub sample: String,
@@ -238,7 +245,7 @@ pub fn detect_dangerous_command(text: &str) -> Option<DangerousMatch> {
     None
 }
 
-/// 检测「机器报废级」毁灭性命令（v2.1 catastrophic 层，MCP 侧专用）。
+/// 终端粘贴和 MCP 共用的原有毁灭性操作判据。
 ///
 /// 覆盖：主正则中标记 catastrophic 的 5 条（mkfs / dd 写块设备 / fork
 /// bomb ×2 / 重定向块设备）+ rm 根级删除（含黑名单 MISS 的分离/逆序短选项

@@ -38,17 +38,17 @@
   "@context": "https://schema.org",
   "@type": "SoftwareApplication",
   "name": "myshelltool",
-  "version": "1.0.9",
+  "version": "1.0.10",
   "applicationCategory": "DeveloperApplication",
   "operatingSystem": "Windows 10, Windows 11",
   "description": "Windows 桌面 SSH 运维客户端：连接资产、终端、SFTP、隧道、资源监控同屏；内嵌 MCP Server，让 Claude Code、Cursor、Cline 这类 AI 工具复用同一套连接与安全护栏。MIT 开源。",
   "license": "https://github.com/RT-2020/myshelltool/blob/master/LICENSE",
-  "downloadUrl": "https://github.com/RT-2020/myshelltool/releases/download/native-v1.0.9/myshelltool-native-1.0.9-windows-x86_64-setup.exe",
+  "downloadUrl": "https://github.com/RT-2020/myshelltool/releases/download/native-v1.0.10/myshelltool-native-1.0.10-windows-x86_64-setup.exe",
   "offers": {
     "@type": "Offer",
     "price": "0",
     "priceCurrency": "CNY",
-    "url": "https://github.com/RT-2020/myshelltool/releases/download/native-v1.0.9/myshelltool-native-1.0.9-windows-x86_64-setup.exe"
+    "url": "https://github.com/RT-2020/myshelltool/releases/download/native-v1.0.10/myshelltool-native-1.0.10-windows-x86_64-setup.exe"
   }
 }
 </script>
@@ -62,7 +62,7 @@
     <a class="brand" href="#top">
       <img src="assets/icon-128.png" width="28" height="28" alt="" class="brand-mark">
       <span class="brand-name">myshelltool</span>
-      <span class="brand-ver">v1.0.9</span>
+      <span class="brand-ver">v1.0.10</span>
     </a>
     <nav class="site-nav" aria-label="主导航">
       <a href="#capability">能力</a>
@@ -89,9 +89,9 @@
           让 Claude Code、Cursor、Cline 这类 AI 工具复用你已经信任过的连接与安全护栏。
         </p>
         <div class="hero-actions">
-          <a class="btn btn-primary" href="https://github.com/RT-2020/myshelltool/releases/download/native-v1.0.9/myshelltool-native-1.0.9-windows-x86_64-setup.exe">
+          <a class="btn btn-primary" href="https://github.com/RT-2020/myshelltool/releases/download/native-v1.0.10/myshelltool-native-1.0.10-windows-x86_64-setup.exe">
             下载 Windows 安装包
-            <span class="btn-meta">v1.0.9 · 24.5 MB</span>
+            <span class="btn-meta">v1.0.10 · 25.5 MB</span>
           </a>
           <a class="btn-link" href="https://github.com/RT-2020/myshelltool">在 GitHub 查看源码</a>
         </div>
@@ -210,7 +210,7 @@
         <li class="step">
           <span class="step-num">1</span>
           <h3>下载安装包</h3>
-          <p><code>myshelltool-native-1.0.9-windows-x86_64-setup.exe</code>，24.5 MB。不习惯安装就用便携版 zip，解压即用。</p>
+          <p><code>myshelltool-native-1.0.10-windows-x86_64-setup.exe</code>，25.5 MB。也可下载便携版 ZIP，解压即用。</p>
         </li>
         <li class="step">
           <span class="step-num">2</span>
@@ -225,11 +225,11 @@
       </ol>
 
       <div class="install-actions">
-        <a class="btn btn-primary" href="https://github.com/RT-2020/myshelltool/releases/download/native-v1.0.9/myshelltool-native-1.0.9-windows-x86_64-setup.exe">
-          下载 v1.0.9 安装包
-          <span class="btn-meta">24.5 MB · x64</span>
+        <a class="btn btn-primary" href="https://github.com/RT-2020/myshelltool/releases/download/native-v1.0.10/myshelltool-native-1.0.10-windows-x86_64-setup.exe">
+          下载 v1.0.10 安装包
+          <span class="btn-meta">25.5 MB · x64</span>
         </a>
-        <a class="btn btn-quiet" href="https://github.com/RT-2020/myshelltool/releases/download/native-v1.0.9/myshelltool-native-1.0.9-windows-x86_64-portable.zip">下载便携版 zip</a>
+        <a class="btn btn-quiet" href="https://github.com/RT-2020/myshelltool/releases/download/native-v1.0.10/myshelltool-native-1.0.10-windows-x86_64-portable.zip">下载便携版 zip</a>
         <a class="btn-link" href="https://github.com/RT-2020/myshelltool/releases">全部版本</a>
       </div>
     </div>
@@ -255,16 +255,16 @@
           <p>首次连接必须人工确认指纹；指纹变更默认阻止连接并警告——这一条对 GUI、MCP、隧道三条路径同时生效。</p>
         </div>
         <div class="sec-card">
-          <h3>危险操作必确认</h3>
-          <p>删除与覆盖弹窗确认；资产、凭据、同步状态、MCP 配置与日志全部走临时文件 + rename 原子替换。</p>
+          <h3>文件覆盖与回收确认</h3>
+          <p>文件工具覆盖或回收已有对象前会请求确认，覆盖时保留原件备份。</p>
         </div>
         <div class="sec-card">
           <h3>MCP 操作审批</h3>
           <p>需要确认的请求在原生窗口展示。超过时限或身份无法核实时会拒绝。</p>
         </div>
         <div class="sec-card">
-          <h3>命令逐段判定</h3>
-          <p>后台授权只预先允许明确列出的命令。其他请求按原生 MCP 策略确认或拒绝。</p>
+          <h3>命令执行策略</h3>
+          <p>Minimal 自动执行已授权的普通命令。Strict 对白名单外的普通命令逐次确认。两档均拒绝命中毁灭性规则的命令。</p>
         </div>
         <div class="sec-card">
           <h3>执行审计</h3>
@@ -317,7 +317,7 @@
   <div class="shell footer-inner">
     <div class="footer-brand">
       <img src="assets/icon-128.png" width="24" height="24" alt="" class="brand-mark">
-      <span>myshelltool <span class="footer-ver">v1.0.9</span></span>
+      <span>myshelltool <span class="footer-ver">v1.0.10</span></span>
     </div>
     <nav class="footer-nav" aria-label="页脚导航">
       <a href="https://github.com/RT-2020/myshelltool">GitHub 仓库</a>
@@ -330,10 +330,10 @@
 </footer>
 
 <div class="mobile-bar" id="mobileBar" hidden>
-  <a class="btn btn-primary" href="https://github.com/RT-2020/myshelltool/releases/download/native-v1.0.9/myshelltool-native-1.0.9-windows-x86_64-setup.exe">
+  <a class="btn btn-primary" href="https://github.com/RT-2020/myshelltool/releases/download/native-v1.0.10/myshelltool-native-1.0.10-windows-x86_64-setup.exe">
     下载安装包
   </a>
-    <span class="bar-meta">v1.0.9<br>24.5 MB · x64</span>
+    <span class="bar-meta">v1.0.10<br>25.5 MB · x64</span>
 </div>
 
 <script>

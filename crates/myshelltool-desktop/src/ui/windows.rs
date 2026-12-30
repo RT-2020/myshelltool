@@ -106,6 +106,15 @@ impl Desktop {
         id
     }
 
+    #[cfg(feature = "mcp")]
+    pub(super) fn mcp_path_available(&self, path: &str, cx: &App) -> bool {
+        self.windows.borrow().iter().all(|peer| {
+            peer.editor
+                .upgrade()
+                .is_none_or(|editor| !editor.read(cx).mcp_path_open(path, cx))
+        })
+    }
+
     pub(super) fn other_window_has_copy_target(
         &self,
         source: AnyWindowHandle,

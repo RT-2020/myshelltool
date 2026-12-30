@@ -17,8 +17,12 @@ pub use diagnostics::{
     service_status_command,
 };
 #[cfg(all(feature = "mcp", feature = "desktop"))]
-pub(crate) use diagnostics::{MAX_SUDO_PASSWORD_BYTES, SUDO_LOGGING_UNSAFE};
+pub(crate) use diagnostics::{
+    MAX_SUDO_PASSWORD_BYTES, SUDO_LOGGING_UNSAFE, ShellEvent, ShellReceipt, ShellState,
+};
 pub use jump::JumpHost;
+#[cfg(all(feature = "mcp", feature = "desktop"))]
+pub(crate) use remote_forward::start_remote_forward_checked;
 pub use remote_forward::{RemoteForwardConfig, RemoteForwardOptions, start_remote_forward};
 pub use tunnel::{LocalForwardOptions, TunnelClient, TunnelError, TunnelHandle, TunnelState};
 

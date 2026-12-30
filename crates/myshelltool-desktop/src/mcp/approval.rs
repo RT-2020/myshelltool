@@ -224,12 +224,13 @@ impl std::fmt::Debug for ShellCommand {
 }
 
 impl ShellCommand {
-    fn parse(args: &mut Map<String, Value>) -> Result<Self, &'static str> {
+    pub(crate) fn parse(args: &mut Map<String, Value>) -> Result<Self, &'static str> {
         let command = take_shell_text(args, "command", MAX_COMMAND_BYTES)
             .ok_or("command 必须是 1 到 4096 个 UTF-8 字节的可审阅命令。")?;
         let intent = take_shell_text(args, "intent", MAX_INTENT_BYTES)
             .ok_or("请提供可审阅的 intent，最多 512 个 UTF-8 字节。")?;
-        if myshelltool_core::dangerous_commands::detect_catastrophic_command(&command).is_some() {
+        if myshelltool_core::dangerous_commands::detect_mcp_catastrophic_command(&command).is_some()
+        {
             return Err("命令命中 myshelltool 的毁灭性操作拦截规则，未执行。");
         }
         let sudo = match args.remove("sudo") {
@@ -362,6 +363,8 @@ pub(super) struct RemoteApproval(Arc<AtomicBool>);
 
 #[derive(Default)]
 struct State {
+    #[cfg(feature = "desktop")]
+    bridge: Option<super::agent::Bridge>,
     next_id: u64,
     epoch: u64,
     pending: Option<Pending>,
@@ -389,7 +392,7 @@ impl State {
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]
-pub struct ScopeStamp(u64, u64);
+pub struct ScopeStamp(pub(super) u64, u64);
 
 type ScopeBinding = (McpScopeStore, Arc<dyn Fn() + Send + Sync>);
 
@@ -402,6 +405,32 @@ pub struct ApprovalChannel(
 );
 
 impl ApprovalChannel {
+    #[cfg(feature = "desktop")]
+    pub(crate) fn set_bridge(&self, bridge: super::agent::Bridge) {
+        if let Ok(mut state) = self.0.lock() {
+            state.bridge = Some(bridge);
+        }
+    }
+
+    #[cfg(feature = "desktop")]
+    pub(super) fn bridge(&self) -> Option<super::agent::Bridge> {
+        self.0.lock().ok()?.bridge.clone()
+    }
+
+    #[cfg(feature = "desktop")]
+    pub(super) fn agent_revision(&self, id: &str, local: bool) -> Option<u64> {
+        self.with_policy(|revision, policy, state| {
+            if (!local || scope::local_files_allowed(policy))
+                && AgentRoute::Asset(id.to_owned()).check(state, revision, policy)
+            {
+                Ok(revision)
+            } else {
+                Err(scope::DENIED)
+            }
+        })
+        .ok()
+    }
+
     pub fn with_scope(store: McpScopeStore) -> Self {
         let channel = Self::default();
         let _ = channel.bind_scope(store);
@@ -454,7 +483,19 @@ impl ApprovalChannel {
             {
                 return;
             }
-            invalidate(&mut state, &self.1, &self.2);
+            let same = state.agents.as_ref().is_some_and(|(bound, previous)| {
+                *bound == revision
+                    && previous.len() == sources.len()
+                    && previous.iter().all(|(id, old)| {
+                        sources.iter().any(|(new_id, candidate)| {
+                            id == new_id
+                                && old.as_ref().is_some_and(|old| old.same_asset(candidate))
+                        })
+                    })
+            });
+            if !same {
+                invalidate(&mut state, &self.1, &self.2);
+            }
             state.agents = (allow_empty_list || !sources.is_empty()).then(|| {
                 (
                     revision,
@@ -1281,6 +1322,49 @@ fn number(args: &mut Map<String, Value>, key: &str) -> Result<Option<usize>, &'s
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mcp_blocks_blanket_removal_but_accepts_named_files_and_ordinary_maintenance() {
+        let parse = |command: &str| {
+            let mut args = serde_json::json!({"command":command,"intent":"synthetic policy test"});
+            ShellCommand::parse(args.as_object_mut().unwrap())
+        };
+        for command in [
+            "rm *",
+            "rm -f ./*",
+            "cd /tmp && /bin/rm -- *",
+            "rm prior.txt /*",
+            "rm -r /",
+            "rm -rf /",
+            "sudo wipefs --all /dev/synthetic",
+            "redis-cli flushdb",
+            "chown -R fixture /usr",
+            "zpool destroy synthetic",
+        ] {
+            assert!(
+                parse(command).unwrap_err().contains("毁灭性操作"),
+                "{command}"
+            );
+            let mut elevated =
+                serde_json::json!({"command":command,"sudo":true,"intent":"synthetic policy test"});
+            assert!(
+                ShellCommand::parse(elevated.as_object_mut().unwrap())
+                    .unwrap_err()
+                    .contains("毁灭性操作"),
+                "{command}"
+            );
+        }
+        for command in [
+            "rm report.txt",
+            "rm *.log",
+            "rm 'prefix * suffix'",
+            "printf 'rm *'",
+            "atrm 42",
+            "systemctl reboot",
+        ] {
+            assert!(parse(command).is_ok(), "{command}");
+        }
+    }
 
     #[test]
     fn recycle_requires_exact_snapshot_generation_and_path() {

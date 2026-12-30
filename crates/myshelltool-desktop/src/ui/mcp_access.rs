@@ -344,7 +344,7 @@ impl super::Workbench {
                 let owner = cx.weak_entity();
                 let asset_id = asset.id.clone();
                 let expected = target.clone();
-                let gui = Rc::new(move |cx: &gpui_kit::App| {
+                let connected = Rc::new(move |cx: &gpui_kit::App| {
                     let owner = owner.upgrade()?;
                     let view = owner.read(cx);
                     view.sessions.iter().find_map(|tab| {
@@ -356,11 +356,12 @@ impl super::Workbench {
                         .then(|| {
                             tab.transport
                                 .as_ref()
-                                .map(|client| client.diagnostic_client())
+                                .map(|client| (client.diagnostic_client(), client.file_client()))
                         })
                         .flatten()
                     })
                 });
+                let files = connected.clone();
                 let entry = asset.clone();
                 let endpoint = target.clone();
                 let catalog = entries.clone();
@@ -400,7 +401,8 @@ impl super::Workbench {
                     host: target.host,
                     port: target.port,
                     username: target.username,
-                    gui,
+                    gui: Rc::new(move |cx| connected(cx).map(|pair| pair.0)),
+                    files: Rc::new(move |cx| files(cx).map(|pair| pair.1)),
                     background,
                 })
             })();

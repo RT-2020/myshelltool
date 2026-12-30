@@ -21,9 +21,9 @@ use crate::{
     auth::{read_bounded, verify_directory},
 };
 
-const FILE: &str = "native-mcp-scope.json";
-const MARKER: &str = "native-mcp-scope.initialized";
-const LOCK: &str = "native-mcp-scope.lock";
+pub(super) const FILE: &str = "native-mcp-scope.json";
+pub(super) const MARKER: &str = "native-mcp-scope.initialized";
+pub(super) const LOCK: &str = "native-mcp-scope.lock";
 const MAX_BYTES: u64 = 64 * 1024;
 pub(super) const DENIED: &str = "请求不在当前原生 MCP 授权范围内，或范围已变化。";
 
@@ -152,7 +152,7 @@ impl McpScopeAsset {
 pub struct McpScopeStore(Arc<Store>);
 
 type Invalidate = dyn Fn() + Send + Sync;
-type CatalogGuard = Arc<dyn Fn() -> bool + Send + Sync>;
+pub(crate) type CatalogGuard = Arc<dyn Fn() -> bool + Send + Sync>;
 
 struct Store {
     profile: Arc<PathBuf>,
@@ -575,6 +575,20 @@ impl McpScopeStore {
         apply(state.rev, &snapshot.state, snapshot.all_assets)
     }
 
+    pub(super) fn with_reviewed<T>(
+        &self,
+        reviewed: &McpScopeSnapshot,
+        apply: impl FnOnce() -> Result<T, String>,
+    ) -> Result<T, String> {
+        let mut state = self.0.state.lock().map_err(|_| DENIED)?;
+        let _lock = lock_profile_file(&self.0.profile, LOCK, "MCP 授权范围")?;
+        self.refresh_locked(&mut state);
+        if &self.snapshot(&state) != reviewed || matches!(reviewed.state, McpScopeState::Invalid) {
+            return Err("授权范围已变化或无法核实，请重新查看受影响的资产。".into());
+        }
+        apply()
+    }
+
     fn snapshot(&self, state: &State) -> McpScopeSnapshot {
         let current = match &state.known {
             Some(Disk::Missing) => McpScopeState::Missing,
@@ -799,7 +813,7 @@ impl McpScopeStore {
     }
 }
 
-fn normalize_profile(profile: &Path) -> PathBuf {
+pub(super) fn normalize_profile(profile: &Path) -> PathBuf {
     let absolute = if profile.is_absolute() {
         profile.to_owned()
     } else {

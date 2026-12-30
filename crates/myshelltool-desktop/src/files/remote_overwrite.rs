@@ -13,7 +13,7 @@ use russh_sftp::{
     protocol::{FileAttributes, OpenFlags},
 };
 use sha2::{Digest, Sha256};
-use tokio::io::{AsyncWrite, AsyncWriteExt, sink};
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, sink};
 use tokio_util::sync::CancellationToken;
 
 use super::{
@@ -49,9 +49,9 @@ pub(super) struct DirectoryIdentity {
 }
 
 pub(crate) struct Fingerprint {
-    attrs: FileAttributes,
-    bytes: u64,
-    sha256: [u8; 32],
+    pub(super) attrs: FileAttributes,
+    pub(super) bytes: u64,
+    pub(super) sha256: [u8; 32],
 }
 
 impl Fingerprint {
@@ -152,6 +152,32 @@ impl RemoteUploadReview {
         control: TransferControl,
         reserve_target: bool,
     ) -> Result<UploadReplacement, FileError> {
+        self.replace_from(
+            control,
+            reserve_target,
+            async || {
+                let source = local_input(local_source).await?;
+                let total = source
+                    .metadata()
+                    .await
+                    .map_err(|error| io_error("读取本机文件大小", error))?
+                    .len();
+                Ok((source, total))
+            },
+            async |_| Ok(()),
+            |_, _| Ok(()),
+        )
+        .await
+    }
+
+    pub(super) async fn replace_from<R: AsyncRead + Unpin>(
+        &self,
+        control: TransferControl,
+        reserve_target: bool,
+        open_source: impl AsyncFnOnce() -> Result<(R, u64), FileError>,
+        confirm_source: impl AsyncFnOnce([u8; 32]) -> Result<(), FileError>,
+        record: impl Fn(&str, &str) -> Result<(), FileError>,
+    ) -> Result<UploadReplacement, FileError> {
         let client = &self.client;
         let session = &self.connection.session;
         let quiet = TransferControl {
@@ -183,25 +209,37 @@ impl RemoteUploadReview {
         if !same_remote_revision(&attrs, &self.existing.attrs) {
             return Err(FileError::Conflict);
         }
+        // Reject a same-size replacement with the same SFTP v3 timestamps
+        // before opening either the temporary upload or the backup.
+        let current = fingerprint(client, session, destination, &mut sink(), &quiet).await?;
+        if !self.existing.matches(&current) {
+            return Err(FileError::Conflict);
+        }
         let extension = client
             .transfer_step(&control, PosixRename::open(client))
             .await?;
-        let source = local_input(local_source).await?;
-        let total = source
-            .metadata()
-            .await
-            .map_err(|error| io_error("读取本机文件大小", error))?
-            .len();
+        let (source, total) = open_source().await?;
         let stage = join_remote_path(&self.directory.path, &staging_name())?;
         let backup = join_remote_path(
             &self.directory.path,
             &format!(".myshelltool-{:032x}.upload-backup", rand::random::<u128>()),
         )?;
+        record(&stage, "intent")?;
+        client.check_transfer_commit(&control)?;
         self.ensure_current(&control)?;
-        let mut staged = create_private(session, &stage).await?;
-        let mut backup_owned = false;
+        let mut staged = match create_private(session, &stage).await {
+            Ok(file) => file,
+            Err(error) => {
+                let _ = record(&stage, "pending");
+                return Err(error);
+            }
+        };
+        let mut stage_version = None;
+        let mut backup_version = None;
+        let mut backup_attempted = false;
         let mut backup_verified = false;
         let result = async {
+            record(&stage, "created")?;
             verify_private_handle(client, &control, &staged).await?;
             let mut digest = Sha256::new();
             let bytes = client
@@ -227,17 +265,28 @@ impl RemoteUploadReview {
                         .map_err(|error| remote_error("复核上传临时文件属性", error))
                 })
                 .await?;
+            stage_version = Some((stage_attrs.clone(), digest));
             sync_remote(client, &control, &staged).await?;
             close_remote(client, &control, &mut staged).await?;
 
             client
                 .transfer_step(&control, confirm_directory(session, &self.directory))
                 .await?;
+            record(&backup, "intent")?;
+            client.check_transfer_commit(&control)?;
             self.ensure_current(&control)?;
+            backup_attempted = true;
             let mut output = create_private(session, &backup).await?;
-            backup_owned = true;
+            record(&backup, "created")?;
             verify_private_handle(client, &control, &output).await?;
             let copied = fingerprint(client, session, destination, &mut output, &quiet).await?;
+            backup_version = Some((
+                output
+                    .metadata()
+                    .await
+                    .map_err(|error| remote_error("复核原文件备份句柄", error))?,
+                copied.sha256,
+            ));
             if !self.existing.matches(&copied) {
                 return Err(FileError::Conflict);
             }
@@ -251,7 +300,9 @@ impl RemoteUploadReview {
                 return Err(other("远程原文件备份未通过内容或权限校验，未替换原文件。"));
             }
             backup_verified = true;
+            record(&backup, "retained")?;
 
+            confirm_source(digest).await?;
             let current = fingerprint(client, session, destination, &mut sink(), &quiet).await?;
             if !self.existing.matches(&current) {
                 return Err(FileError::Conflict);
@@ -274,7 +325,8 @@ impl RemoteUploadReview {
             // the race against independent server-side writers; they cannot remove it.
             extension
                 .replace_guarded(&stage, destination, &current.attrs, || {
-                    self.ensure_current(&control)
+                    self.ensure_current(&control)?;
+                    client.check_transfer_commit(&control)
                 })
                 .await?;
 
@@ -297,16 +349,43 @@ impl RemoteUploadReview {
             })
         }
         .await;
+        if stage_version.is_none()
+            && let Ok(attrs) = staged.metadata().await
+            && attrs.size == Some(0)
+        {
+            stage_version = Some((attrs, Sha256::digest([]).into()));
+        }
         drop(staged);
         match result {
-            Err(FileError::CommitUnconfirmed(message)) => Err(FileError::CommitUnconfirmed(
-                format!("{message} 已核验的原文件备份为 {backup}。请同时核对临时路径 {stage}。"),
-            )),
+            Err(FileError::CommitUnconfirmed(message)) => Err(FileError::CommitUnconfirmed({
+                let _ = record(&stage, "pending");
+                format!("{message} 已核验的原文件备份为 {backup}。请同时核对临时路径 {stage}。")
+            })),
             Err(error) => {
-                let stage_cleaned = cleanup_owned(client, session, &self.directory, &stage).await;
-                let backup_cleaned = !backup_owned
+                let stage_cleaned = cleanup_owned(
+                    client,
+                    session,
+                    &self.directory,
+                    &stage,
+                    stage_version.as_ref(),
+                    &control,
+                )
+                .await;
+                let backup_cleaned = !backup_attempted
                     || backup_verified
-                    || cleanup_owned(client, session, &self.directory, &backup).await;
+                    || cleanup_owned(
+                        client,
+                        session,
+                        &self.directory,
+                        &backup,
+                        backup_version.as_ref(),
+                        &control,
+                    )
+                    .await;
+                let _ = record(&stage, if stage_cleaned { "cleaned" } else { "pending" });
+                if backup_attempted && !backup_verified {
+                    let _ = record(&backup, if backup_cleaned { "cleaned" } else { "pending" });
+                }
                 if stage_cleaned && backup_cleaned && !backup_verified {
                     return Err(error);
                 }
@@ -322,7 +401,10 @@ impl RemoteUploadReview {
                 }
                 Err(FileError::Other(notice))
             }
-            ok => ok,
+            ok => {
+                let _ = record(&stage, "cleaned");
+                ok
+            }
         }
     }
 
@@ -419,7 +501,10 @@ pub(super) async fn confirm_directory(
     Ok(())
 }
 
-async fn create_private(session: &SftpSession, path: &str) -> Result<RemoteFile, FileError> {
+pub(super) async fn create_private(
+    session: &SftpSession,
+    path: &str,
+) -> Result<RemoteFile, FileError> {
     let mut attrs = FileAttributes::empty();
     attrs.permissions = Some(0o600);
     session
@@ -438,7 +523,7 @@ async fn create_private(session: &SftpSession, path: &str) -> Result<RemoteFile,
         })
 }
 
-async fn verify_private_handle(
+pub(super) async fn verify_private_handle(
     client: &FileClient,
     control: &TransferControl,
     handle: &RemoteFile,
@@ -459,7 +544,7 @@ async fn verify_private_handle(
     Ok(())
 }
 
-async fn fingerprint(
+pub(super) async fn fingerprint(
     client: &FileClient,
     session: &SftpSession,
     path: &str,
@@ -507,7 +592,7 @@ async fn fingerprint(
     })
 }
 
-async fn sync_remote(
+pub(super) async fn sync_remote(
     client: &FileClient,
     control: &TransferControl,
     handle: &RemoteFile,
@@ -522,7 +607,7 @@ async fn sync_remote(
         .await
 }
 
-async fn close_remote(
+pub(super) async fn close_remote(
     client: &FileClient,
     control: &TransferControl,
     handle: &mut RemoteFile,
@@ -542,10 +627,38 @@ async fn cleanup_owned(
     session: &SftpSession,
     directory: &DirectoryIdentity,
     path: &str,
+    version: Option<&(FileAttributes, [u8; 32])>,
+    control: &TransferControl,
 ) -> bool {
+    if control.before_commit.as_ref().is_some_and(|check| !check()) {
+        return false;
+    }
     client
         .connected(async {
             confirm_directory(session, directory).await?;
+            let Some(visible) = remote_metadata(session, path).await? else {
+                return Ok(true);
+            };
+            let Some((attrs, digest)) = version else {
+                return Ok(false);
+            };
+            if !same_remote_revision(attrs, &visible) {
+                return Ok(false);
+            }
+            let current = fingerprint(
+                client,
+                session,
+                path,
+                &mut sink(),
+                &TransferControl::default(),
+            )
+            .await?;
+            if !same_remote_revision(attrs, &current.attrs)
+                || *digest != current.sha256
+                || control.before_commit.as_ref().is_some_and(|check| !check())
+            {
+                return Ok(false);
+            }
             Ok(match session.remove_file(path).await {
                 Ok(()) => true,
                 Err(error) => is_missing(error),

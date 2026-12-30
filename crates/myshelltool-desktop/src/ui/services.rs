@@ -323,9 +323,24 @@ impl Workbench {
             }));
         }
         let store = self.asset_book.reload().ok();
-        let super::mcp_access::McpDirectory { catalog, targets, session_identity } =
-            store.as_ref().map(|store| self.mcp_directory(store, cx)).unwrap_or_default();
+        let super::mcp_access::McpDirectory {
+            catalog,
+            targets,
+            session_identity,
+        } = store
+            .as_ref()
+            .map(|store| self.mcp_directory(store, cx))
+            .unwrap_or_default();
+        let desktop = std::rc::Rc::downgrade(&self.desktop);
         panel.update(cx, |panel, cx| {
+            panel.set_agent_environment(
+                self.preferences.transfer_limit,
+                std::rc::Rc::new(move |path, cx| {
+                    desktop
+                        .upgrade()
+                        .is_some_and(|app| app.mcp_path_available(path, cx))
+                }),
+            );
             panel.set_targets(targets, cx);
             panel.set_policy_catalog(catalog, cx);
             panel.refresh_policy_view(window, cx);

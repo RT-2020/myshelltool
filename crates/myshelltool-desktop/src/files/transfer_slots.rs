@@ -55,7 +55,7 @@ impl TransferSlots {
             .limit
     }
 
-    pub(super) async fn acquire(&self) -> TransferSlot {
+    pub(crate) async fn acquire(&self) -> TransferSlot {
         // The first waiter holds its place when the limit shrinks. The running
         // files settle normally and newly freed slots go to queued waiters.
         let _head = self.0.queue.lock().await;

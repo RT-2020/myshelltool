@@ -530,7 +530,7 @@ impl FileClient {
         }
     }
 
-    fn check_transfer_commit(&self, control: &TransferControl) -> Result<(), FileError> {
+    pub(super) fn check_transfer_commit(&self, control: &TransferControl) -> Result<(), FileError> {
         self.check_transfer(control)?;
         if control.before_commit.as_ref().is_some_and(|check| !check()) {
             return Err(FileError::Cancelled);

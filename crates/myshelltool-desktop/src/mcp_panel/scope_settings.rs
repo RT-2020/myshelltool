@@ -221,6 +221,25 @@ impl PolicyEditor {
 }
 
 impl McpPanel {
+    pub(super) fn mode_review_catalog(
+        &self,
+        reviewed: &McpScopeSnapshot,
+    ) -> (Option<catalog::Validation>, Vec<String>) {
+        let catalog = &self.policy.catalog;
+        let excluded = match &reviewed.state {
+            McpScopeState::Configured(scope) => catalog
+                .data
+                .assets
+                .iter()
+                .filter(|asset| scope.denied_asset_ids.contains(&asset.id))
+                .take(6)
+                .map(|asset| asset.name.clone())
+                .collect(),
+            _ => Vec::new(),
+        };
+        (catalog.guard.clone(), excluded)
+    }
+
     /// A group rename can open the policy dialog without presenting the MCP panel.
     pub fn covers_asset_sidebar(&self) -> bool {
         self.is_presented() || self.policy.dialog.is_some()
@@ -590,7 +609,11 @@ impl McpPanel {
         let active = if self.scope.is_none() {
             "当前没有可共享的 SSH 会话。"
         } else if self.policy_preview_allows(false, cx) {
-            "当前会话符合范围，仍需逐次审批。"
+            if self.mode_settings.store.current().mode.is_enabled() {
+                "当前会话符合范围。"
+            } else {
+                "当前会话符合范围，仍需逐次审批。"
+            }
         } else {
             "当前会话不符合范围，已阻止共享。"
         };

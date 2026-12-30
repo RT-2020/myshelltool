@@ -237,6 +237,24 @@ impl EditorWorkspace {
         self.copy_target_guard = Some(guard);
     }
 
+    #[cfg(feature = "mcp")]
+    pub fn mcp_path_open(&self, path: &str, cx: &App) -> bool {
+        let matches = |target: &EditorTarget| match target {
+            EditorTarget::Local(local) => crate::files::transfer_targets::local_targets_overlap(
+                local,
+                std::path::Path::new(path),
+            ),
+            EditorTarget::Remote { path: remote, .. } => {
+                crate::files::transfer_targets::remote_targets_overlap(remote, path)
+            }
+        };
+        self.tabs.iter().any(|tab| {
+            let view = tab.editor.read(cx);
+            view.backup_label.is_none()
+                && (matches(&view.target) || view.copy_identity.as_ref().is_some_and(matches))
+        })
+    }
+
     pub fn copy_target_is_open(&self, target: &EditorTarget, cx: &App) -> bool {
         self.copy_target_is_open_except(target, None, cx)
     }

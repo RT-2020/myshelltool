@@ -26,9 +26,11 @@ use tokio::runtime::Handle;
 #[cfg(all(windows, debug_assertions, feature = "mcp-native-acceptance"))]
 mod acceptance;
 mod agent_access;
+mod agent_tasks;
 pub use agent_access::AgentTarget;
 mod audit_table;
 mod file_transfer;
+mod policy_settings;
 mod scope_settings;
 mod service_sudo;
 pub use scope_settings::McpPolicyCatalog;
@@ -121,6 +123,7 @@ pub enum McpAvailability {
 }
 
 pub struct McpPanel {
+    agent_ui: agent_tasks::AgentUi,
     runtime: Handle,
     directory: PathBuf,
     dialog: Option<DialogId>,
@@ -135,6 +138,7 @@ pub struct McpPanel {
     error: Option<String>,
     approvals: ApprovalChannel,
     policy: scope_settings::PolicyEditor,
+    mode_settings: policy_settings::ModeSettings,
     request: Option<ApprovalPrompt>,
     sudo: Option<service_sudo::SudoDraft>,
     sudo_dispatch: Option<(u64, tokio_util::sync::CancellationToken)>,
@@ -193,8 +197,11 @@ impl McpPanel {
             }
         });
         let policy = scope_settings::PolicyEditor::new(&directory, &runtime, window, cx);
+        let mode_settings = policy_settings::ModeSettings::new(&directory, &runtime, cx);
         let approvals = ApprovalChannel::with_scope(policy.store.clone());
+        let agent_ui = agent_tasks::AgentUi::new(directory.clone(), &approvals, window, cx);
         Self {
+            agent_ui,
             runtime,
             directory,
             dialog: None,
@@ -209,6 +216,7 @@ impl McpPanel {
             error: None,
             approvals,
             policy,
+            mode_settings,
             request: None,
             sudo: None,
             sudo_dispatch: None,
@@ -251,8 +259,10 @@ impl McpPanel {
             return;
         }
         self.embedded = false;
+        self.agent_ui.reject();
         self.dismiss_approval_panel(cx);
         self.close_policy_dialog(window, cx);
+        self.close_mode_settings(cx);
         if let Some(request) = self.approvals.pending() {
             let _ = self
                 .approvals
@@ -323,6 +333,7 @@ impl McpPanel {
                             panel.dialog = None;
                             panel.refuse_quick_review();
                             panel.dismiss_approval_panel(cx);
+                            panel.close_mode_settings(cx);
                         }
                     });
                 })
@@ -333,6 +344,7 @@ impl McpPanel {
     }
 
     fn refuse_quick_review(&mut self) {
+        self.agent_ui.reject();
         if let Some(id) = self.quick_review.take() {
             let _ = self.approvals.respond(id, Err("本次操作已取消。"));
             self.request = None;
@@ -345,6 +357,7 @@ impl McpPanel {
             self.refuse_quick_review();
             self.dismiss_approval_panel(cx);
             self.close_policy_dialog(window, cx);
+            self.close_mode_settings(cx);
             window.close_dialog_by_id(dialog, cx);
         }
     }
@@ -389,6 +402,7 @@ impl McpPanel {
     }
 
     pub fn stop_for_shutdown(&mut self, cx: &mut Context<Self>) {
+        self.agent_ui.reject();
         self.pending = None;
         self.refresh = None;
         self.probe = None;
@@ -469,6 +483,7 @@ impl McpPanel {
     }
 
     fn stop(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.agent_ui.reject();
         let Some(instance) = self.instance.take() else {
             return;
         };
@@ -507,6 +522,9 @@ impl McpPanel {
                     .await;
                 let next = this.update_in(cx, |view, window, cx| {
                     view.recheck_file_transfer(cx);
+                    if view.agent_ui.refresh() {
+                        cx.notify();
+                    }
                     let Some(instance) = view.instance.as_ref() else {
                         return false;
                     };
@@ -1387,6 +1405,7 @@ impl Render for McpPanel {
             .text_size(px(13.))
             // Keep active approval prompts above configuration and audit
             // sections so action buttons remain visible in default-sized windows.
+            .children(self.render_agent_review(cx))
             .children(self.request.as_ref().map(|prompt| {
                 let id = prompt.id;
                 div()
@@ -1544,6 +1563,7 @@ impl Render for McpPanel {
                         .child(div().size(px(7.)).rounded_full().bg(status_color))
                         .child(status),
                 )
+                .child(self.render_mode_settings(cx))
                 .child(div().text_color(theme.muted).child("仅监听本机回环。需要确认的请求会直接弹出。"))
                 .when(!running, |panel| {
                 panel.child(
@@ -1639,6 +1659,7 @@ impl Render for McpPanel {
                     .map(|message| div().text_color(theme.danger).child(message)),
                 ),
             )
+            .children(self.render_agent_tasks(cx))
             .child(self.render_policy(cx))
             .children(acceptance)
             .children(self.scope.as_ref().map(|scope| {

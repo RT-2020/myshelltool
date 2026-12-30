@@ -170,7 +170,7 @@ fn unsigned(args: &mut Map<String, Value>, key: &str) -> Result<Option<u64>, &'s
         .transpose()
 }
 
-fn compile_glob(text: &str) -> Result<Regex, &'static str> {
+pub(super) fn compile_glob(text: &str) -> Result<Regex, &'static str> {
     let chars: Vec<_> = text.chars().collect();
     let mut pattern = String::from(r"\A");
     let mut at = 0;

@@ -6,6 +6,9 @@ use std::{
 };
 use zeroize::Zeroizing;
 
+#[path = "mcp_jobs.rs"]
+mod mcp_jobs;
+
 // Existing profiles without the access-mode field retain per-session approval.
 fn legacy_approval_profile() -> Profile {
     let profile = Profile::new();
@@ -14,6 +17,13 @@ fn legacy_approval_profile() -> Profile {
         "schema":1,"revision":"a".repeat(32),"allowedGroups":[],"allowedTags":[],
         "deniedAssetIds":[],"allowLocalFs":false,"denyAll":false
     })).unwrap()).unwrap();
+    profile
+}
+
+fn legacy_service_without_scope_profile() -> Profile {
+    let profile = Profile::new();
+    fs::create_dir_all(profile.path.join("mcp-secrets")).unwrap();
+    fs::File::create_new(profile.path.join("mcp-secrets/mcp.lock")).unwrap();
     profile
 }
 
@@ -761,6 +771,23 @@ fn start_saved_asset_mcp(
     myshelltool_desktop::transport::fixture::Fixture,
     impl Fn(serde_json::Value) -> mpsc::Receiver<String> + use<>,
 ) {
+    start_saved_asset_mcp_with(
+        harness,
+        remember,
+        myshelltool_desktop::transport::fixture::start_reconnect_test,
+    )
+}
+
+fn start_saved_asset_mcp_with(
+    harness: &mut Harness,
+    remember: bool,
+    start_fixture: fn(
+        &tokio::runtime::Handle,
+    ) -> std::io::Result<myshelltool_desktop::transport::fixture::Fixture>,
+) -> (
+    myshelltool_desktop::transport::fixture::Fixture,
+    impl Fn(serde_json::Value) -> mpsc::Receiver<String> + use<>,
+) {
     use myshelltool_desktop::transport::fixture;
     use serde_json::json;
 
@@ -768,7 +795,7 @@ fn start_saved_asset_mcp(
         .test
         .simulate_window_resize(harness.window, size(px(1168.), px(744.)));
     let fixture = harness.update(|view, window, cx| {
-        let server = fixture::start_reconnect_test(view.runtime.handle()).unwrap();
+        let server = start_fixture(view.runtime.handle()).unwrap();
         assert_eq!(fixture::HOST, "127.0.0.1");
         let id = "saved-maintenance-loopback";
         let credential = format!("{id}:password");
@@ -1745,6 +1772,491 @@ fn listed_assets(
     assets
 }
 
+fn request_tool(
+    send: &impl Fn(serde_json::Value) -> mpsc::Receiver<String>,
+    id: u64,
+    name: &str,
+    arguments: serde_json::Value,
+) -> mpsc::Receiver<String> {
+    send(
+        serde_json::json!({"jsonrpc":"2.0","id":id,"method":"tools/call",
+        "params":{"name":name,"arguments":arguments}}),
+    )
+}
+
+fn result_from_wire(reply: &str, id: u64) -> serde_json::Value {
+    reply
+        .lines()
+        .filter_map(|line| line.strip_prefix("data: "))
+        .filter_map(|data| serde_json::from_str::<serde_json::Value>(data).ok())
+        .find(|message| message["id"] == id)
+        .expect("MCP result for the matching request")["result"]
+        .clone()
+}
+
+fn assert_native_mode(
+    h: &mut Harness,
+    send: &impl Fn(serde_json::Value) -> mpsc::Receiver<String>,
+    id: u64,
+    expected: &str,
+) {
+    let reply = await_reply(
+        h,
+        request_tool(send, id, "native_status", serde_json::json!({})),
+        "checking native MCP mode",
+    );
+    let status = result_from_wire(&reply, id);
+    assert_eq!(status["structuredContent"]["mode"], expected);
+    assert_eq!(
+        status["structuredContent"]["upgradePending"],
+        expected == "compatibility"
+    );
+}
+
+#[test]
+fn mcp_fresh_profile_uses_minimal_and_switches_to_strict_in_settings() {
+    use serde_json::json;
+
+    let profile = Profile::new();
+    let mut h = Harness::open(&profile);
+    let (fixture, send) = start_saved_asset_mcp(&mut h, true);
+    h.test
+        .simulate_window_resize(h.window, size(px(1250.), px(1820.)));
+    await_frame(&mut h, "Minimal · 1 台资产获授权可按需连接");
+    assert_native_mode(&mut h, &send, 2, "minimal");
+    let assets = listed_assets(&mut h, &send, 3);
+    assert_eq!(assets.len(), 1);
+    let asset = assets[0]["id"].as_str().unwrap();
+    let command = "printf synthetic-command-output; exit 7";
+    let call = |id, shell| {
+        request_tool(
+            &send,
+            id,
+            "ssh_exec",
+            json!({
+                "asset_id":asset,"command":shell,"intent":"synthetic mode verification"
+            }),
+        )
+    };
+    let before = fixture.diagnostic_sample_runs_for_test();
+    let reply = await_reply(&mut h, call(4, command), "automatic Minimal command");
+    let command_result = result_from_wire(&reply, 4);
+    assert_eq!(command_result["structuredContent"]["exit_code"], 7);
+    assert!(reply.contains("synthetic-command-output"));
+    assert_eq!(fixture.diagnostic_sample_runs_for_test(), before + 1);
+    assert!(!h.has_accessibility_text("确认本次操作"));
+
+    h.click_button_by_id("模式设置", "mcp-mode-settings");
+    await_frame(&mut h, "保存模式");
+    h.click_button_by_id("Strict", "strict");
+    h.click_button_by_id("保存模式", "mcp-mode-confirm");
+    await_frame(&mut h, "Strict · 1 台资产获授权可按需连接");
+    assert_native_mode(&mut h, &send, 5, "strict");
+    let entered = call(6, command);
+    await_frame(&mut h, "确认本次操作");
+    assert!(matches!(entered.try_recv(), Err(mpsc::TryRecvError::Empty)));
+    assert_eq!(fixture.diagnostic_sample_runs_for_test(), before + 1);
+    let status = request_tool(
+        &send,
+        9,
+        "service_status",
+        json!({"asset_id":asset,"service":"sample.service"}),
+    );
+    let reply = await_reply(
+        &mut h,
+        status,
+        "fixed query while a separate approval is open",
+    );
+    let outcome = result_from_wire(&reply, 9);
+    let result: serde_json::Value =
+        serde_json::from_str(outcome["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(result["tool"], "service_status");
+    assert!(
+        result["result"]
+            .as_str()
+            .unwrap()
+            .contains("ActiveState=active")
+    );
+    assert!(matches!(entered.try_recv(), Err(mpsc::TryRecvError::Empty)));
+    h.click_button_by_id("确认本次操作", "mcp-agent-confirm");
+    let reply = await_reply(&mut h, entered, "confirmed Strict command");
+    assert_eq!(
+        result_from_wire(&reply, 6)["structuredContent"]["exit_code"],
+        7
+    );
+    let denied = call(10, command);
+    await_frame(&mut h, "确认本次操作");
+    h.click_button_by_id("拒绝", "mcp-agent-deny");
+    let denied = await_reply(&mut h, denied, "refused Strict command");
+    assert_eq!(
+        result_from_wire(&denied, 10)["structuredContent"]["code"],
+        "refused"
+    );
+    let whitelisted = await_reply(&mut h, call(7, "whoami"), "exact whitelist in Strict mode");
+    assert!(whitelisted.contains("sample-account"));
+    let rejected = await_reply(
+        &mut h,
+        call(8, "rm -rf /"),
+        "destroying root remains blocked",
+    );
+    assert_eq!(
+        result_from_wire(&rejected, 8)["structuredContent"]["code"],
+        "destructive_command"
+    );
+    assert_eq!(fixture.diagnostic_sample_runs_for_test(), before + 2);
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(
+            &fs::read(profile.path.join("native-mcp-policy.json")).unwrap()
+        )
+        .unwrap()["mode"],
+        "strict"
+    );
+}
+
+#[test]
+fn mcp_legacy_upgrade_requires_confirmation_and_preserves_explicit_denials() {
+    use serde_json::json;
+
+    let profile = legacy_approval_profile();
+    let path = profile.path.join("native-mcp-scope.json");
+    let mut scope = saved_scope(&profile);
+    scope["allAssets"] = json!(true);
+    scope["deniedAssetIds"] = json!(["excluded-synthetic-host"]);
+    let original = serde_json::to_vec(&scope).unwrap();
+    fs::write(&path, &original).unwrap();
+    let mut h = Harness::open(&profile);
+    let (_fixture, send) = start_saved_asset_mcp(&mut h, true);
+    h.test
+        .simulate_window_resize(h.window, size(px(1250.), px(1820.)));
+    await_frame(&mut h, "兼容模式（升级待确认）");
+    assert_native_mode(&mut h, &send, 2, "compatibility");
+    let assets = listed_assets(&mut h, &send, 3);
+    assert_eq!(assets.len(), 1);
+
+    h.click_button_by_id("查看新版权限", "mcp-mode-settings");
+    await_frame(&mut h, "受影响的已授权资产 1 台");
+    assert!(h.has_accessibility_text("现有排除包含 1 台单独排除的资产"));
+    assert!(h.has_accessibility_text("现有策略禁止触及本机文件系统"));
+    h.click_button_by_id("暂时沿用现状", "mcp-mode-cancel");
+    assert_native_mode(&mut h, &send, 4, "compatibility");
+    assert_eq!(fs::read(&path).unwrap(), original);
+
+    let command = request_tool(
+        &send,
+        5,
+        "ssh_exec",
+        json!({
+            "asset_id":assets[0]["id"],"command":"printf synthetic-command-output; exit 7","intent":"synthetic compatibility verification"
+        }),
+    );
+    await_frame(&mut h, "批准并执行命令");
+    assert!(matches!(command.try_recv(), Err(mpsc::TryRecvError::Empty)));
+    h.click_button_by_id("拒绝", "mcp-deny");
+    let denied = await_reply(&mut h, command, "legacy command still waits for approval");
+    assert_eq!(result_from_wire(&denied, 5)["isError"], true);
+
+    h.click_button_by_id("查看新版权限", "mcp-mode-settings");
+    await_frame(&mut h, "确认启用新版");
+    h.click_button_by_id("确认启用新版", "mcp-mode-confirm");
+    await_frame(&mut h, "Minimal · 1 台资产获授权可按需连接");
+    assert_native_mode(&mut h, &send, 6, "minimal");
+    assert_eq!(fs::read(&path).unwrap(), original);
+    let transfer = request_tool(
+        &send,
+        7,
+        "sftp_upload",
+        json!({
+            "asset_id":assets[0]["id"],"local_path":"C:/synthetic-file.bin","remote_path":"/demo/synthetic-file.bin","intent":"synthetic denied transfer"
+        }),
+    );
+    let denied = await_reply(
+        &mut h,
+        transfer,
+        "upgraded mode keeps the local file denial",
+    );
+    assert_eq!(
+        result_from_wire(&denied, 7)["structuredContent"]["code"],
+        "scope_denied"
+    );
+}
+
+#[test]
+fn mcp_invalid_mode_blocks_operations_until_recovery_is_confirmed() {
+    use serde_json::json;
+
+    let profile = legacy_service_without_scope_profile();
+    let mut h = Harness::open(&profile);
+    let (fixture, send) = start_saved_asset_mcp(&mut h, true);
+    h.test
+        .simulate_window_resize(h.window, size(px(1250.), px(1820.)));
+    assert_native_mode(&mut h, &send, 2, "compatibility");
+    let assets = listed_assets(&mut h, &send, 3);
+    assert!(!profile.path.join("native-mcp-scope.json").exists());
+    let path = profile.path.join("native-mcp-policy.json");
+    let corrupt = br#"{"schema":999,"revision":1,"mode":"strict"}"#;
+    fs::write(&path, corrupt).unwrap();
+    assert_native_mode(&mut h, &send, 4, "unavailable");
+    let before = fixture.diagnostic_sample_runs_for_test();
+    let operation = request_tool(
+        &send,
+        5,
+        "ssh_exec",
+        json!({
+            "asset_id":assets[0]["id"],"command":"printf synthetic-command-output; exit 7","intent":"synthetic blocked command"
+        }),
+    );
+    let reply = await_reply(&mut h, operation, "blocking commands in the invalid mode");
+    assert_eq!(
+        result_from_wire(&reply, 5)["structuredContent"]["code"],
+        "policy_unavailable"
+    );
+    assert_eq!(fixture.diagnostic_sample_runs_for_test(), before);
+    assert_eq!(fs::read(&path).unwrap(), corrupt);
+
+    await_frame(&mut h, "模式不可用");
+    h.click_button_by_id("模式设置", "mcp-mode-settings");
+    await_frame(&mut h, "恢复兼容模式");
+    h.click_button_by_id("恢复兼容模式", "mcp-mode-confirm");
+    await_frame(&mut h, "兼容模式（升级待确认）");
+    assert_native_mode(&mut h, &send, 6, "compatibility");
+    let backup = fs::read_dir(&profile.path)
+        .unwrap()
+        .flatten()
+        .find(|entry| {
+            entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with("native-mcp-policy.corrupt-")
+        })
+        .unwrap();
+    assert_eq!(fs::read(backup.path()).unwrap(), corrupt);
+    assert!(!profile.path.join("native-mcp-scope.json").exists());
+}
+
+#[test]
+fn mcp_minimal_uploads_a_binary_by_path_without_a_gui_selection() {
+    use myshelltool_desktop::{files::mcp_transfer::Direction, transport::fixture};
+    use serde_json::json;
+    use sha2::{Digest, Sha256};
+
+    struct Source(PathBuf);
+    impl Drop for Source {
+        fn drop(&mut self) {
+            let _ = fs::remove_file(self.0.join("source.bin"));
+            let _ = fs::remove_dir(&self.0);
+        }
+    }
+
+    let profile = Profile::new();
+    let source = Source(
+        PathBuf::from(option_env!("CARGO_TARGET_DIR").unwrap_or(env!("CARGO_MANIFEST_DIR")))
+            .join(format!("mcp-binary-{:032x}", rand::random::<u128>())),
+    );
+    fs::create_dir(&source.0).unwrap();
+    let local = source.0.join("source.bin");
+    let bytes = (0..176_321)
+        .map(|index| (index % 251) as u8)
+        .collect::<Vec<_>>();
+    fs::write(&local, &bytes).unwrap();
+    let local = fs::canonicalize(local).unwrap();
+    let remote = "/demo/transfer-lab/result.bin";
+    let mut h = Harness::open(&profile);
+    let (_fixture, send) =
+        start_saved_asset_mcp_with(&mut h, true, fixture::start_mcp_transfer_test);
+    let assets = listed_assets(&mut h, &send, 2);
+    assert_eq!(assets.len(), 1);
+    let client = h.read(|view, cx| {
+        let tab = view
+            .sessions
+            .iter()
+            .find(|tab| Some(tab.id) == view.active_id)
+            .unwrap();
+        assert!(
+            tab.files
+                .read(cx)
+                .mcp_transfer_pair(Direction::Upload)
+                .is_none()
+        );
+        tab.transport.as_ref().unwrap().file_client()
+    });
+    assert!(!h.test.did_prompt_for_paths());
+    h.click("关闭 MCP 面板");
+
+    let upload = request_tool(
+        &send,
+        3,
+        "sftp_upload",
+        json!({
+            "asset_id":assets[0]["id"],"local_path":local,"remote_path":remote,"intent":"upload synthetic binary bytes"
+        }),
+    );
+    let response = await_reply(&mut h, upload, "direct binary transfer");
+    let result = result_from_wire(&response, 3);
+    let receipt = &result["structuredContent"];
+    assert_eq!(receipt["status"], "completed", "{receipt}");
+    assert_eq!(receipt["bytes"], bytes.len());
+    assert_eq!(receipt["sha256"], format!("{:x}", Sha256::digest(&bytes)));
+    assert_eq!(
+        h.read(|view, _| view
+            .runtime
+            .block_on(client.read_file(remote, bytes.len() + 1))
+            .unwrap()),
+        bytes
+    );
+    assert!(!h.has_accessibility_text("确认本次操作"));
+    assert!(!h.test.did_prompt_for_paths());
+}
+
+#[test]
+fn mcp_minimal_finishes_local_and_remote_workspace_without_removing_deliverables() {
+    use myshelltool_desktop::transport::fixture;
+    use serde_json::json;
+
+    const PARENT: &str = "/demo/transfer-lab";
+    const DELIVERABLE: &str = "/demo/transfer-lab/retained-report.txt";
+    const TEMPORARY_TEXT: &str = "synthetic workspace log\n";
+    const REPORT_TEXT: &str = "synthetic retained report\n";
+    const DOWNLOAD_NAME: &str = "transient-download.txt";
+
+    struct LocalWorkspace(PathBuf);
+    impl Drop for LocalWorkspace {
+        fn drop(&mut self) {
+            let _ = fs::remove_file(self.0.join(DOWNLOAD_NAME));
+            let _ = fs::remove_dir(&self.0);
+        }
+    }
+
+    let profile = Profile::new();
+    let mut h = Harness::open(&profile);
+    let (_fixture, send) =
+        start_saved_asset_mcp_with(&mut h, true, fixture::start_mcp_transfer_test);
+    assert_native_mode(&mut h, &send, 2, "minimal");
+    let assets = listed_assets(&mut h, &send, 3);
+    assert_eq!(assets.len(), 1);
+    let asset = assets[0]["id"].as_str().unwrap();
+    let client = h.read(|view, _| {
+        let tab = view
+            .sessions
+            .iter()
+            .find(|tab| Some(tab.id) == view.active_id)
+            .unwrap();
+        tab.transport.as_ref().unwrap().file_client()
+    });
+    h.click("关闭 MCP 面板");
+
+    let call = |h: &mut Harness, id, name, arguments| {
+        let response = request_tool(&send, id, name, arguments);
+        let wire = await_reply(h, response, name);
+        let result = result_from_wire(&wire, id);
+        assert_ne!(
+            result["isError"], true,
+            "{name}: {}",
+            result["structuredContent"]
+        );
+        result["structuredContent"].clone()
+    };
+    let task = call(
+        &mut h,
+        4,
+        "task_begin",
+        json!({
+            "asset_id":asset,"remote_parent":PARENT,"local":true
+        }),
+    );
+    let task_id = task["task_id"].as_str().unwrap();
+    assert_eq!(task_id.len(), 32);
+    assert!(task_id.bytes().all(|byte| byte.is_ascii_hexdigit()));
+    let component = format!("myshelltool-task-{task_id}");
+    let remote_directory = task["remote_directory"].as_str().unwrap();
+    assert_eq!(remote_directory, format!("{PARENT}/{component}"));
+    let local_directory = PathBuf::from(task["local_directory"].as_str().unwrap());
+    assert_eq!(
+        fs::canonicalize(&local_directory).unwrap(),
+        fs::canonicalize(std::env::temp_dir())
+            .unwrap()
+            .join(component)
+    );
+    assert!(local_directory.is_dir());
+    let local_workspace = LocalWorkspace(local_directory);
+    let local_file = local_workspace.0.join(DOWNLOAD_NAME);
+    let temporary_remote = format!("{remote_directory}/temporary-log.txt");
+    let task_args = || json!({"asset_id":asset,"task_id":task_id});
+    let status = call(&mut h, 5, "task_status", task_args());
+    assert_eq!(status["status"], "active");
+    assert_eq!(status["temporary_files"], 0);
+
+    let remote_log = call(
+        &mut h,
+        6,
+        "sftp_write_file",
+        json!({
+            "asset_id":asset,"task_id":task_id,"purpose":"temporary","mode":"direct",
+            "path":temporary_remote,"content":TEMPORARY_TEXT,"intent":"save a temporary test log"
+        }),
+    );
+    assert_eq!(remote_log["status"], "completed");
+    assert!(remote_log["workspace_cleanup"].is_null());
+    let downloaded = call(
+        &mut h,
+        7,
+        "sftp_download",
+        json!({
+            "asset_id":asset,"task_id":task_id,"purpose":"temporary",
+            "remote_path":temporary_remote,"local_path":local_file,"intent":"download a temporary test log"
+        }),
+    );
+    assert_eq!(downloaded["status"], "completed");
+    assert!(downloaded["workspace_cleanup"].is_null());
+    assert_eq!(fs::read(&local_file).unwrap(), TEMPORARY_TEXT.as_bytes());
+
+    let report = call(
+        &mut h,
+        8,
+        "sftp_write_file",
+        json!({
+            "asset_id":asset,"task_id":task_id,"purpose":"deliverable","mode":"direct",
+            "path":DELIVERABLE,"content":REPORT_TEXT,"intent":"preserve the synthetic final report"
+        }),
+    );
+    assert_eq!(report["status"], "completed");
+    let mut status_id = 100;
+    let mut status = serde_json::Value::Null;
+    await_control(&mut h, "task transfer calls settled", |h| {
+        status = call(h, status_id, "task_status", task_args());
+        status_id += 1;
+        status["active_calls"] == 0
+    });
+    assert_eq!(status["status"], "active");
+    assert_eq!(status["active_calls"], 0);
+    assert_eq!(status["temporary_files"], 2);
+
+    let finish = call(&mut h, 10, "task_finish", task_args());
+    assert_eq!(finish["status"], "completed", "{finish}");
+    assert_eq!(finish["removed_or_absent"], 2);
+    assert_eq!(finish["pending_files"], 0);
+    assert_eq!(finish["pending_directories"], 0);
+    assert!(!local_file.exists());
+    assert!(!local_workspace.0.exists());
+    h.read(|view, _| {
+        view.runtime.block_on(async {
+            assert!(client.stat(&temporary_remote).await.unwrap().is_none());
+            assert!(client.stat(remote_directory).await.unwrap().is_none());
+            assert_eq!(
+                client.read_file(DELIVERABLE, 128).await.unwrap(),
+                REPORT_TEXT.as_bytes()
+            );
+        })
+    });
+    let stale_status = request_tool(&send, 11, "task_status", task_args());
+    let reply = await_reply(
+        &mut h,
+        stale_status,
+        "finished workspace no longer has an active task",
+    );
+    assert_eq!(result_from_wire(&reply, 11)["isError"], true);
+    assert!(!h.has_accessibility_text("确认本次操作"));
+}
+
 #[test]
 fn mcp_scope_tree_filters_one_row_but_protects_the_whole_group_and_future_members() {
     use serde_json::json;
@@ -1945,7 +2457,7 @@ fn mcp_other_window_group_exclusion_revokes_pending_approval_and_all_routes() {
     use myshelltool_desktop::mcp::McpScopeStore;
     use serde_json::json;
 
-    let profile = Profile::new();
+    let profile = legacy_service_without_scope_profile();
     let mut h = Harness::open(&profile);
     let (fixture, send) = start_saved_asset_mcp(&mut h, true);
     let connections = fixture.accepted_connections_for_test();
@@ -2045,7 +2557,7 @@ fn mcp_other_window_group_exclusion_revokes_pending_approval_and_all_routes() {
 #[test]
 fn mcp_saved_grant_reuses_gui_then_opens_background_only_after_authorization() {
     use serde_json::json;
-    let profile = Profile::new();
+    let profile = legacy_service_without_scope_profile();
     let mut h = Harness::open(&profile);
     let (fixture, send) = start_saved_asset_mcp(&mut h, true);
     h.test

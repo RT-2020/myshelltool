@@ -11,7 +11,7 @@ const LEASE_TIMEOUT: Duration = Duration::from_secs(90);
 const MAX_SESSIONS: usize = 8;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) struct SessionKey([u8; 32]);
+pub(super) struct SessionKey(pub(super) [u8; 32]);
 
 impl SessionKey {
     pub fn new(host: &str, session: &str, version: &str) -> Option<Self> {

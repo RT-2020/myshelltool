@@ -17,6 +17,13 @@ use super::{
     ssh_handler::{InboundChannels, InboundPackets},
 };
 
+#[cfg(any(all(feature = "desktop", feature = "mcp"), test))]
+mod shell_stream;
+#[cfg(any(all(feature = "desktop", feature = "mcp"), test))]
+pub(crate) use shell_stream::{ShellEvent, ShellState};
+#[cfg(all(feature = "desktop", feature = "mcp"))]
+pub(crate) use shell_stream::ShellReceipt;
+
 const OPEN_TIMEOUT: Duration = Duration::from_secs(15);
 const EXEC_TIMEOUT: Duration = Duration::from_secs(15);
 const CLOSE_TIMEOUT: Duration = Duration::from_millis(500);
@@ -94,6 +101,8 @@ pub(crate) struct ShellOutput {
 }
 
 pub(super) enum DiagnosticRequest {
+    #[cfg(any(all(feature = "desktop", feature = "mcp"), test))]
+    Stream(shell_stream::Request),
     Processes(
         ProcessListQuery,
         oneshot::Sender<Result<ProcessListSnapshot, String>>,
@@ -416,11 +425,30 @@ pub(super) async fn serve(
     mut requests: mpsc::Receiver<DiagnosticRequest>,
     cancel: &CancellationToken,
 ) {
-    while let Some(request) = requests.recv().await {
+    #[cfg(any(all(feature = "desktop", feature = "mcp"), test))]
+    let mut streams = tokio::task::JoinSet::new();
+    loop {
+        #[cfg(any(all(feature = "desktop", feature = "mcp"), test))]
+        let request = tokio::select! {
+            biased;
+            _ = streams.join_next(), if !streams.is_empty() => continue,
+            request = requests.recv() => request,
+        };
+        #[cfg(not(any(all(feature = "desktop", feature = "mcp"), test)))]
+        let request = requests.recv().await;
+        let Some(request) = request else { break };
         if cancel.is_cancelled() {
             continue;
         }
         match request {
+            #[cfg(any(all(feature = "desktop", feature = "mcp"), test))]
+            DiagnosticRequest::Stream(request) => {
+                if streams.len() >= 8 {
+                    request.reject("ssh_channel_busy", "当前 SSH 连接的执行通道已达上限。");
+                } else {
+                    request.start(ssh, inbound, cancel, &mut streams).await;
+                }
+            }
             DiagnosticRequest::Processes(query, mut reply) if !reply.is_closed() => {
                 let result = execute(ssh, inbound, query, cancel, &mut reply).await;
                 let _ = reply.send(result);

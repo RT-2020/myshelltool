@@ -1,7 +1,7 @@
 //! Saved assets explicitly authorized in the local profile. No GUI file
 //! selections or terminal input handles cross this boundary.
 use super::*;
-use crate::mcp::{McpScopeAsset, SudoPolicy};
+use crate::mcp::{McpScopeAsset, SudoPolicy, policy};
 use crate::transport::RemoteForwardConfig;
 
 pub struct AgentTarget {
@@ -13,6 +13,7 @@ pub struct AgentTarget {
     pub port: u16,
     pub username: String,
     pub gui: Snapshot<DiagnosticClient>,
+    pub files: Snapshot<FileClient>,
     pub background: Option<Rc<dyn Fn() -> Result<RemoteForwardConfig, String>>>,
 }
 
@@ -20,6 +21,8 @@ pub(super) struct Binding {
     pub id: String,
     pub index: usize,
     pub sudo: SudoPolicy,
+    identity: String,
+    scope_revision: u64,
 }
 
 pub(super) enum DiagnosticSource {
@@ -49,6 +52,11 @@ impl McpPanel {
     pub(super) fn bind_targets(&mut self) {
         let snapshot = self.policy.store.current();
         let mut next = vec![];
+        let previous: std::collections::HashMap<_, _> = self
+            .authorized
+            .iter()
+            .map(|binding| (binding.identity.as_str(), binding))
+            .collect();
         for (index, target) in self.targets.iter().enumerate() {
             if !snapshot
                 .state
@@ -66,9 +74,19 @@ impl McpPanel {
                 continue;
             };
             next.push(Binding {
-                id: format!("{:032x}", rand::random::<u128>()),
+                id: previous
+                    .get(target.identity.as_str())
+                    .filter(|binding| {
+                        binding.sudo == sudo && binding.scope_revision == snapshot.revision()
+                    })
+                    .map_or_else(
+                        || format!("{:032x}", rand::random::<u128>()),
+                        |binding| binding.id.clone(),
+                    ),
                 index,
                 sudo,
+                identity: target.identity.clone(),
+                scope_revision: snapshot.revision(),
             });
         }
         self.approvals.set_agents(
@@ -84,6 +102,7 @@ impl McpPanel {
             snapshot.all_assets == Some(true),
         );
         self.authorized = next;
+        self.bind_agent_sources();
     }
 
     pub(super) fn agent_target(&self, id: &str) -> Option<(&AgentTarget, SudoPolicy)> {
@@ -173,6 +192,7 @@ impl McpPanel {
         cx: &mut Context<Self>,
     ) -> bool {
         use serde_json::json;
+        let mode = self.mode_settings.store.current().mode;
         // Explicit access modes also constrain the legacy active-session route.
         if self.policy.store.current().all_assets == Some(false)
             && prompt
@@ -221,7 +241,15 @@ impl McpPanel {
                     "username":safe_label(&target.username),"group":group,"tags":meta.tags.iter().take(64).map(|tag|safe_label(tag)).collect::<Vec<_>>(),
                     "status":if (target.gui)(cx).is_some() {"Connected"}else{"Idle"},"sudo":binding.sudo}));
             }
-            let _=self.approvals.respond(prompt.id,Ok(json!({"source":"local","count":assets.len(),"assets":assets,"groups":groups,"scopeApplied":true,"scopeNote":"已授权按需连接。文件工具仅限当前界面选择。"})));
+            let scope_note = if mode.is_enabled() {
+                "已授权按需连接。后台文件工具按路径工作，具体操作需符合当前授权和审批规则。"
+            } else {
+                "已授权按需连接。文件工具仅限当前界面选择。"
+            };
+            let _ = self.approvals.respond(
+                prompt.id,
+                Ok(json!({"source":"local","count":assets.len(),"assets":assets,"groups":groups,"scopeApplied":true,"scopeNote":scope_note})),
+            );
             return true;
         }
         let Some(id) = prompt.asset_id.as_deref() else {
@@ -263,17 +291,7 @@ impl McpPanel {
                 .respond(prompt.id, Ok(json!({"assetId":id,"selected":true})));
             return true;
         }
-        // Exact whole commands only. Whitespace, substitutions, flags or a
-        // second command never inherit approval from an allowed prefix.
-        if prompt.operation == Operation::ServiceStatus
-            || prompt.shell.as_ref().is_some_and(|s| {
-                !s.sudo
-                    && matches!(
-                        s.command.as_str(),
-                        "uptime" | "uname -a" | "df -h" | "whoami"
-                    )
-            })
-        {
+        if !policy::approval_required(mode, prompt.operation, prompt.shell.as_ref()) {
             self.answer_diagnostic(prompt.clone(), true, None, window, cx);
             return true;
         }

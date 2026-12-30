@@ -179,10 +179,60 @@ impl super::DiagnosticClient {
     }
 }
 
+#[cfg(all(feature = "mcp", feature = "desktop"))]
+impl crate::files::FileClient {
+    pub(crate) async fn background(
+        config: RemoteForwardConfig,
+        request: &CancellationToken,
+    ) -> Result<Self, String> {
+        let stop = request.child_token();
+        let lifetime = stop.clone().drop_guard();
+        let (send, receive) = mpsc::channel(4);
+        let files = Self::new(send, stop.clone());
+        if !files.bind_remote_transfer_identity(
+            &config.host,
+            config.port,
+            &config.expected_host_key.fingerprint,
+        ) {
+            return Err("无法核实远端传输身份。".into());
+        }
+        let (ssh, route, inbound) = tokio::select! {
+            biased;
+            _ = stop.cancelled() => return Err("后台文件连接已撤销。".into()),
+            result = timeout(Duration::from_secs(30), connect_saved(config, stop.clone(), None)) =>
+                result.map_err(|_| "后台文件连接超时。")?.map_err(|_| "无法核实后台文件连接、主机身份或认证。")?,
+        };
+        tokio::spawn(async move {
+            let _route = route;
+            let _lifetime = lifetime;
+            tokio::select! {
+                biased;
+                _ = stop.cancelled() => {},
+                _ = super::sftp_channel::serve(&ssh, &inbound, receive, &stop) => {},
+            }
+            let _ = timeout(
+                STOP_TIMEOUT,
+                ssh.disconnect(Disconnect::ByApplication, "", ""),
+            )
+            .await;
+        });
+        Ok(files)
+    }
+}
+
 pub async fn start_remote_forward(
     config: RemoteForwardConfig,
     options: RemoteForwardOptions,
     parent: CancellationToken,
+) -> Result<TunnelHandle, TunnelError> {
+    start_remote_forward_checked(config, options, parent, || true).await
+}
+
+pub(crate) async fn start_remote_forward_checked(
+    config: RemoteForwardConfig,
+    options: RemoteForwardOptions,
+    parent: CancellationToken,
+    authorized: impl FnOnce() -> bool,
 ) -> Result<TunnelHandle, TunnelError> {
     if options.local_destination_port == 0 {
         return Err(failure("远程转发需要有效的目标端口。"));
@@ -190,29 +240,53 @@ pub async fn start_remote_forward(
     let stop = parent.child_token();
     let lifetime = stop.clone().drop_guard();
     let relay = RemoteRelay::new(options.local_destination_port, stop.clone());
-    let connect = async {
-        let (mut ssh, route, _) = connect_saved(config, stop.clone(), Some(relay.clone())).await?;
+    let (mut ssh, route, _) = tokio::select! {
+        biased;
+        _ = stop.cancelled() => return Err(failure("远程转发已取消。")),
+        result = connect_saved(config, stop.clone(), Some(relay.clone())) => result?,
+    };
+    if stop.is_cancelled() || !authorized() {
+        return Err(failure("当前转发授权已失效，未请求远端监听。"));
+    }
+    // Once a request is sent, finish checking its receipt even on revocation.
+    // If the listener exists, its already-cancelled handle will release it.
+    let bound = async {
         let requested = u32::from(options.remote_listen_port);
-        let returned_port = timeout(CONNECT_TIMEOUT, ssh.tcpip_forward(LOOPBACK, requested))
-            .await
-            .map_err(|_| failure("请求远程回环监听超时。"))?
-            .map_err(|_| failure("SSH 服务端拒绝远程回环监听。"))?;
-        let actual_port = u16::try_from(if requested == 0 {
+        let returned_port =
+            match timeout(CONNECT_TIMEOUT, ssh.tcpip_forward(LOOPBACK, requested)).await {
+                Ok(Ok(port)) => port,
+                Ok(Err(russh::Error::RequestDenied)) => {
+                    return Err(failure("SSH 服务端拒绝远程回环监听。"));
+                }
+                Ok(Err(_)) | Err(_) => {
+                    return Err(failure("远端未返回回环监听建立回执，请核对服务器端口。")
+                        .with_unconfirmed());
+                }
+            };
+        u16::try_from(if requested == 0 {
             returned_port
         } else {
             requested
         })
         .ok()
         .filter(|port| *port != 0)
-        .ok_or_else(|| failure("SSH 服务端没有返回有效的监听端口。"))?;
-        relay.port.store(actual_port, Ordering::Release);
-        Ok((ssh, route, actual_port))
+        .ok_or_else(|| {
+            failure("SSH 服务端没有返回有效的监听端口，请核对服务器端口。").with_unconfirmed()
+        })
+    }
+    .await;
+    let actual_port = match bound {
+        Ok(port) => port,
+        Err(error) => {
+            let _ = timeout(
+                STOP_TIMEOUT,
+                ssh.disconnect(Disconnect::ByApplication, "", ""),
+            )
+            .await;
+            return Err(error);
+        }
     };
-    let (mut ssh, route, actual_port) = tokio::select! {
-        biased;
-        _ = stop.cancelled() => return Err(failure("远程转发已取消。")),
-        result = connect => result?,
-    };
+    relay.port.store(actual_port, Ordering::Release);
     let (state_tx, state) = watch::channel(TunnelState::Listening);
     let cancel = stop.clone();
     tokio::spawn(async move {
@@ -226,14 +300,20 @@ pub async fn start_remote_forward(
         let state = if ended {
             TunnelState::Failed("远程转发的 SSH 连接已断开。".into())
         } else {
-            let _ = timeout(STOP_TIMEOUT, async {
-                let _ = ssh
-                    .cancel_tcpip_forward(LOOPBACK, u32::from(actual_port))
-                    .await;
-                let _ = ssh.disconnect(Disconnect::ByApplication, "", "").await;
-            })
+            let released = timeout(
+                STOP_TIMEOUT,
+                ssh.cancel_tcpip_forward(LOOPBACK, u32::from(actual_port)),
+            )
             .await;
-            TunnelState::Stopped
+            let _ = timeout(
+                STOP_TIMEOUT,
+                ssh.disconnect(Disconnect::ByApplication, "", ""),
+            )
+            .await;
+            match released {
+                Ok(Ok(())) => TunnelState::Stopped,
+                _ => TunnelState::Failed("远端未确认释放回环监听，请核对服务器端口。".into()),
+            }
         };
         drop(lifetime);
         state_tx.send_replace(state);

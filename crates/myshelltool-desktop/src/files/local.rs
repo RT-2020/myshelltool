@@ -134,19 +134,84 @@ pub(super) async fn local_input(path: &Path) -> Result<fs::File, FileError> {
     if local_kind(&metadata) != EntryKind::File {
         return Err(other("本机文件不是普通文件。"));
     }
-    let path = canonical_local(&path).await?;
-    let file = fs::File::open(path)
+    let resolved = canonical_local(&path).await?;
+    if resolved.components().count() != path.components().count()
+        || !super::transfer_targets::local_targets_overlap(&resolved, &path)
+    {
+        return Err(FileError::Conflict);
+    }
+    let path = resolved;
+    let mut options = fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(windows)]
+    options.custom_flags(windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT);
+    let file = options
+        .open(&path)
         .await
         .map_err(|error| io_error("打开本机文件", error))?;
-    if !file
+    let current = file
         .metadata()
         .await
-        .map_err(|error| io_error("核对本机文件类型", error))?
-        .is_file()
-    {
+        .map_err(|error| io_error("核对本机文件类型", error))?;
+    if local_kind(&current) != EntryKind::File {
         return Err(other("本机文件不是普通文件。"));
     }
+    #[cfg(windows)]
+    checked_handle_path(&file, &path)?;
     Ok(file)
+}
+
+#[cfg(windows)]
+fn checked_handle_path(file: &fs::File, expected: &Path) -> Result<(), FileError> {
+    use std::os::windows::{ffi::OsStringExt as _, io::AsRawHandle as _};
+    use windows_sys::Win32::Storage::FileSystem::GetFinalPathNameByHandleW;
+    let mut path = vec![0u16; 32_768];
+    let count = unsafe {
+        GetFinalPathNameByHandleW(
+            file.as_raw_handle(),
+            path.as_mut_ptr(),
+            path.len() as u32,
+            0,
+        )
+    } as usize;
+    if count == 0 || count >= path.len() {
+        return Err(other("无法核对已打开的本机文件路径。"));
+    }
+    let opened = PathBuf::from(std::ffi::OsString::from_wide(&path[..count]));
+    if opened.components().count() != expected.components().count()
+        || !super::transfer_targets::local_targets_overlap(&opened, expected)
+    {
+        return Err(FileError::Conflict);
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+pub(super) async fn file_identity(file: &fs::File) -> Result<(u64, u64), FileError> {
+    use std::os::windows::io::AsRawHandle as _;
+    use windows_sys::Win32::Storage::FileSystem::{
+        BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle,
+    };
+    let mut data = BY_HANDLE_FILE_INFORMATION::default();
+    if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut data) } == 0
+        || data.dwFileAttributes & 0x410 != 0
+    {
+        return Err(FileError::Conflict);
+    }
+    Ok((
+        u64::from(data.dwVolumeSerialNumber),
+        (u64::from(data.nFileIndexHigh) << 32) | u64::from(data.nFileIndexLow),
+    ))
+}
+
+#[cfg(unix)]
+pub(super) async fn file_identity(file: &fs::File) -> Result<(u64, u64), FileError> {
+    use std::os::unix::fs::MetadataExt as _;
+    let data = file
+        .metadata()
+        .await
+        .map_err(|error| io_error("读取本机文件身份", error))?;
+    Ok((data.dev(), data.ino()))
 }
 
 pub(super) async fn local_destination(path: &Path) -> Result<PathBuf, FileError> {

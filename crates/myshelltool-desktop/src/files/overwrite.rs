@@ -14,7 +14,7 @@ use tokio::{
 
 use super::{
     EntryKind, FileClient, FileError, TransferControl, io_error,
-    local::{local_destination, local_input, local_kind},
+    local::{file_identity, local_destination, local_input, local_kind},
     other,
 };
 
@@ -28,6 +28,7 @@ pub struct LocalFileVersion {
     created: Option<SystemTime>,
     length: u64,
     content: [u8; 32],
+    identity: (u64, u64),
 }
 
 pub struct DownloadReplacement {
@@ -36,6 +37,11 @@ pub struct DownloadReplacement {
 }
 
 impl LocalFileVersion {
+    #[cfg(all(feature = "desktop", feature = "mcp"))]
+    pub(super) fn digest(&self) -> [u8; 32] {
+        self.content
+    }
+
     #[cfg(feature = "desktop")]
     pub(crate) fn path(&self) -> &Path {
         &self.path
@@ -127,57 +133,109 @@ impl FileClient {
             )
             .await?;
         let mut stage = OwnedFile(Some(stage_path.clone()));
+        let backup = self
+            .replace_local_stage(
+                &destination,
+                expected,
+                &stage_path,
+                &control,
+                |_, _| Ok(()),
+                async || Ok(()),
+            )
+            .await?;
+        stage.0 = None;
+        Ok(DownloadReplacement { bytes, backup })
+    }
+
+    pub(super) async fn replace_local_stage(
+        &self,
+        destination: &Path,
+        expected: &LocalFileVersion,
+        stage_path: &Path,
+        control: &TransferControl,
+        record: impl Fn(&Path, &str) -> Result<(), FileError>,
+        confirm_source: impl AsyncFnOnce() -> Result<(), FileError>,
+    ) -> Result<PathBuf, FileError> {
+        let parent = destination.parent().ok_or(FileError::Conflict)?;
+        let parent_identity = super::tree::local_directory_identity(parent).await?;
         let _lock = LOCAL_REPLACEMENTS.lock().await;
         let backup_path = parent.join(format!(
             ".myshelltool-{:032x}.original",
             rand::random::<u128>()
         ));
-        let mut backup = OwnedFile(None);
+        record(&backup_path, "intent")?;
+        self.check_transfer_commit(control)?;
         let mut backup_file = fs::OpenOptions::new()
             .write(true)
             .create_new(true)
             .open(&backup_path)
             .await
             .map_err(|error| io_error("创建原文件备份", error))?;
-        backup.0 = Some(backup_path.clone());
-        let saved = fingerprint(&destination, Some(&mut backup_file), &control).await?;
-        if &saved != expected {
-            return Err(FileError::Conflict);
+        let mut identity = None;
+        let mut committed = false;
+        let result = async {
+            identity = Some(file_identity(&backup_file).await?);
+            record(&backup_path, "created")?;
+            let saved = fingerprint(destination, Some(&mut backup_file), control).await?;
+            if &saved != expected {
+                return Err(FileError::Conflict);
+            }
+            backup_file
+                .sync_all()
+                .await
+                .map_err(|error| io_error("同步原文件备份", error))?;
+            drop(backup_file);
+            let verified = fingerprint(&backup_path, None, control).await?;
+            if verified.length != expected.length
+                || verified.content != expected.content
+                || Some(verified.identity) != identity
+            {
+                return Err(other("本机原件备份未通过内容校验，未替换目标。"));
+            }
+            let permissions = fs::symlink_metadata(destination)
+                .await
+                .map_err(|error| io_error("核对下载目标权限", error))?
+                .permissions();
+            if permissions.readonly() {
+                return Err(other("下载目标是只读文件。"));
+            }
+            fs::set_permissions(stage_path, permissions)
+                .await
+                .map_err(|error| io_error("保留下载目标权限", error))?;
+            confirm_source().await?;
+            if &fingerprint(destination, None, control).await? != expected
+                || fingerprint(&backup_path, None, control).await? != verified
+                || super::tree::local_directory_identity(parent).await? != parent_identity
+            {
+                return Err(FileError::Conflict);
+            }
+            self.check_transfer_commit(control)?;
+            fs::rename(stage_path, destination)
+                .await
+                .map_err(|error| io_error("原子替换下载目标", error))?;
+            committed = true;
+            Ok(())
         }
-        backup_file
-            .sync_all()
-            .await
-            .map_err(|error| io_error("同步原文件备份", error))?;
-        drop(backup_file);
-        let verified = fingerprint(&backup_path, None, &control).await?;
-        if verified.length != expected.length || verified.content != expected.content {
-            return Err(other("本机原件备份未通过内容校验，未替换目标。"));
+        .await;
+        if committed {
+            let _ = record(&backup_path, "retained");
+        } else {
+            let clean = control.before_commit.as_ref().is_none_or(|check| check())
+                && super::tree::local_directory_identity(parent)
+                    .await
+                    .is_ok_and(|value| value == parent_identity)
+                && match local_input(&backup_path).await {
+                    Ok(file)
+                        if identity.is_some() && file_identity(&file).await.ok() == identity =>
+                    {
+                        drop(file);
+                        fs::remove_file(&backup_path).await.is_ok()
+                    }
+                    _ => false,
+                };
+            let _ = record(&backup_path, if clean { "cleaned" } else { "pending" });
         }
-        let permissions = fs::symlink_metadata(&destination)
-            .await
-            .map_err(|error| io_error("核对下载目标权限", error))?
-            .permissions();
-        if permissions.readonly() {
-            return Err(other("下载目标是只读文件。"));
-        }
-        fs::set_permissions(&stage_path, permissions)
-            .await
-            .map_err(|error| io_error("保留下载目标权限", error))?;
-        if &fingerprint(&destination, None, &control).await? != expected {
-            return Err(FileError::Conflict);
-        }
-        if control.cancel.is_cancelled() {
-            return Err(FileError::Cancelled);
-        }
-        fs::rename(&stage_path, &destination)
-            .await
-            .map_err(|error| io_error("原子替换下载目标", error))?;
-        stage.0 = None;
-        backup.0 = None;
-        Ok(DownloadReplacement {
-            bytes,
-            backup: backup_path,
-        })
+        result.map(|()| backup_path)
     }
 }
 
@@ -187,6 +245,7 @@ async fn fingerprint(
     control: &TransferControl,
 ) -> Result<LocalFileVersion, FileError> {
     let mut file = local_input(path).await?;
+    let identity = file_identity(&file).await?;
     let original = file
         .metadata()
         .await
@@ -198,23 +257,29 @@ async fn fingerprint(
         if control.cancel.is_cancelled() {
             return Err(FileError::Cancelled);
         }
-        let count = file
-            .read(&mut buffer)
-            .await
-            .map_err(|error| io_error("读取待覆盖文件", error))?;
+        let count = tokio::select! { biased;
+            _ = control.cancel.cancelled() => return Err(FileError::Cancelled),
+            result = tokio::time::timeout(super::OPERATION_TIMEOUT, file.read(&mut buffer)) => {
+                result.map_err(|_| other("读取本机文件超时。"))?.map_err(|error| io_error("读取待覆盖文件", error))?
+            }
+        };
         if count == 0 {
             break;
         }
-        length = length.saturating_add(count as u64);
+        length = length
+            .checked_add(count as u64)
+            .ok_or(FileError::Conflict)?;
         if length > original.len() {
             return Err(FileError::Conflict);
         }
         content.update(&buffer[..count]);
         if let Some(backup) = &mut backup {
-            backup
-                .write_all(&buffer[..count])
-                .await
-                .map_err(|error| io_error("写入原文件备份", error))?;
+            tokio::select! { biased;
+                _ = control.cancel.cancelled() => return Err(FileError::Cancelled),
+                result = tokio::time::timeout(super::OPERATION_TIMEOUT, backup.write_all(&buffer[..count])) => {
+                    result.map_err(|_| other("写入本机备份超时。"))?.map_err(|error| io_error("写入原文件备份", error))?;
+                }
+            }
         }
     }
     let current = fs::symlink_metadata(path)
@@ -228,6 +293,7 @@ async fn fingerprint(
         || current.modified().ok() != Some(modified)
         || local_kind(&current) != EntryKind::File
         || current.created().ok() != original.created().ok()
+        || file_identity(&local_input(path).await?).await? != identity
     {
         return Err(FileError::Conflict);
     }
@@ -237,6 +303,7 @@ async fn fingerprint(
         created: original.created().ok(),
         length,
         content: content.finalize().into(),
+        identity,
     })
 }
 

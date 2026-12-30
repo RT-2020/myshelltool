@@ -30,7 +30,7 @@ impl LocalRecycle {
     }
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct RemoteRecycle {
     original: String,
     recovered: String,
@@ -154,7 +154,7 @@ impl FileClient {
             let source = reviewed_remote_path(session, reviewed).await?;
             let destination = join_remote_path(remote_parent(&source)?, name)?;
             protect_remote_system_path(&destination)?;
-            move_remote_no_replace(session, &source, &destination, Some(reviewed)).await
+            move_remote_no_replace(session, &source, &destination, Some(reviewed), || Ok(())).await
         })
         .await
     }
@@ -196,7 +196,7 @@ impl FileClient {
         reviewed: Option<&FileEntry>,
     ) -> Result<RemoteRecycle, FileError> {
         let recovered = join_remote_path(remote_parent(&original)?, &recycle_name())?;
-        move_remote_no_replace(session, &original, &recovered, reviewed).await?;
+        move_remote_no_replace(session, &original, &recovered, reviewed, || Ok(())).await?;
         Ok(RemoteRecycle {
             original,
             recovered,
@@ -222,9 +222,31 @@ impl FileClient {
             }
             let kind = remote_kind(session, &recovered).await?;
             ensure_kind(kind, receipt.kind)?;
-            move_remote_no_replace(session, &recovered, &original, None).await
+            move_remote_no_replace(session, &recovered, &original, None, || Ok(())).await
         })
         .await
+    }
+
+    #[cfg(all(feature = "desktop", feature = "mcp"))]
+    pub(super) async fn recycle_agent_entry(
+        &self,
+        reviewed: &FileEntry,
+        control: &super::TransferControl,
+    ) -> Result<RemoteRecycle, FileError> {
+        let connection = self.connection().await?;
+        let session = &connection.session;
+        let original = reviewed_remote_path(session, reviewed).await?;
+        let recovered = join_remote_path(remote_parent(&original)?, &recycle_name())?;
+        move_remote_no_replace(session, &original, &recovered, Some(reviewed), || {
+            self.check_transfer_commit(control)
+        })
+        .await?;
+        Ok(RemoteRecycle {
+            original,
+            recovered,
+            kind: reviewed.kind,
+            session: std::sync::Arc::downgrade(&self.0),
+        })
     }
 }
 
@@ -291,6 +313,7 @@ async fn move_remote_no_replace(
     source: &str,
     destination: &str,
     reviewed: Option<&FileEntry>,
+    before_move: impl FnOnce() -> Result<(), FileError>,
 ) -> Result<(), FileError> {
     if remote_metadata(session, destination).await?.is_some() {
         return Err(FileError::Conflict);
@@ -310,6 +333,7 @@ async fn move_remote_no_replace(
     // deleting an existing item or by using the POSIX overwrite extension.
     // The protocol cannot atomically compare the source and rename it. Metadata
     // cannot distinguish replacements with the same size, mode and timestamp.
+    before_move()?;
     match session.rename(source, destination).await {
         Ok(()) => Ok(()),
         Err(error)
@@ -324,7 +348,9 @@ async fn move_remote_no_replace(
                 Err(remote_error("移动远程文件", error))
             }
         }
-        Err(_) => Err(other("未收到远程移动回执，请刷新目录核对原路径及目标。")),
+        Err(_) => Err(FileError::CommitUnconfirmed(
+            "未收到远程移动回执，请刷新目录核对原路径及目标。".into(),
+        )),
     }
 }
 

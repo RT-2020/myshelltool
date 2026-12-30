@@ -54,6 +54,7 @@ try {
     $mcpTests=Join-Path $PSScriptRoot 'mcp_workbench.rs'
     if (Test-Path -LiteralPath $mcpTests -PathType Leaf) {
         Copy-Item -LiteralPath $mcpTests -Destination (Join-Path $harness 'src/ui/mcp_workbench.rs')
+        Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'mcp_jobs.rs') -Destination (Join-Path $harness 'src/ui/mcp_jobs.rs')
         Add-Content -LiteralPath (Join-Path $harness 'src/ui/headless.rs') -Encoding utf8 `
             -Value @('', '#[cfg(feature = "mcp")]', '#[path = "mcp_workbench.rs"]', 'mod mcp_workbench;')
     }

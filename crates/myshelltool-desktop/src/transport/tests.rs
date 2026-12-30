@@ -4,6 +4,8 @@ use tokio::time::sleep;
 
 use super::*;
 
+mod shell_stream;
+
 const TEST_TIMEOUT: Duration = Duration::from_secs(10);
 const POLL_INTERVAL: Duration = Duration::from_millis(2);
 

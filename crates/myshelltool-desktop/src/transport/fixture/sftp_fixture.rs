@@ -14,6 +14,7 @@ use russh_sftp::{
 };
 
 const HOME: &str = "/demo";
+const UPLOAD_TEST_DIRECTORY: &str = "/demo/transfer-lab";
 const MAX_ENTRIES: usize = 128;
 const MAX_FILE_BYTES: usize = 4 * 1024 * 1024;
 
@@ -174,6 +175,15 @@ impl MemoryFs {
         self
     }
 
+    #[cfg(any(test, feature = "test-support"))]
+    pub(super) fn add_upload_test_directory(&self) -> std::io::Result<()> {
+        let mut files = self
+            .lock()
+            .map_err(|_| std::io::Error::other("无法创建回环传输测试目录"))?;
+        files.insert(UPLOAD_TEST_DIRECTORY.into(), Node::Directory);
+        Ok(())
+    }
+
     #[cfg(test)]
     pub(super) fn observe_transfers(mut self, probe: Option<TransferProbe>) -> Self {
         self.3 = probe;
@@ -214,17 +224,29 @@ impl MemorySession {
         let node = files.get(path).ok_or(StatusCode::NoSuchFile)?;
         Ok(Attrs {
             id,
-            attrs: node.attributes(self.files.2),
+            attrs: node.attributes(path, self.files.2),
         })
     }
 }
 
 impl Node {
-    fn attributes(&self, mtime: u32) -> FileAttributes {
+    fn attributes(&self, path: &str, mtime: u32) -> FileAttributes {
         let mut attrs = FileAttributes::empty();
         match self {
             Node::Directory => {
-                attrs.permissions = Some(0o040755);
+                attrs.permissions = Some(
+                    if path
+                        .rsplit('/')
+                        .next()
+                        .is_some_and(|name| name.starts_with("myshelltool-task-"))
+                    {
+                        0o040700
+                    } else {
+                        0o040755
+                    },
+                );
+                attrs.uid = Some(1000);
+                attrs.gid = Some(1000);
                 attrs.mtime = Some(mtime);
             }
             Node::Bytes(data, mode) => {
@@ -286,16 +308,32 @@ impl Handler for MemorySession {
                 return Err(StatusCode::Failure);
             }
             let volume = path == "/volume";
+            let upload_test = path == UPLOAD_TEST_DIRECTORY
+                || path
+                    .strip_prefix(UPLOAD_TEST_DIRECTORY)
+                    .is_some_and(|rest| rest.starts_with('/'));
             let stat = russh_sftp::extensions::Statvfs {
                 block_size: 4096,
                 fragment_size: 512,
-                blocks: if volume { 200 } else { 100 },
-                blocks_free: 30,
-                blocks_avail: 20,
+                blocks: if upload_test {
+                    16_384
+                } else if volume {
+                    200
+                } else {
+                    100
+                },
+                blocks_free: if upload_test { 8192 } else { 30 },
+                blocks_avail: if upload_test { 8192 } else { 20 },
                 inodes: 50,
                 inodes_free: 12,
                 inodes_avail: 12,
-                fs_id: if volume { 2 } else { 1 },
+                fs_id: if upload_test {
+                    3
+                } else if volume {
+                    2
+                } else {
+                    1
+                },
                 flags: 0,
                 name_max: 255,
             };
@@ -436,8 +474,9 @@ impl Handler for MemorySession {
             .iter()
             .filter(|(name, _)| parent(name) == Some(path.as_str()))
             .filter_map(|(path, node)| {
-                path.rsplit_once('/')
-                    .map(|(_, name)| File::new(name.to_owned(), node.attributes(self.files.2)))
+                path.rsplit_once('/').map(|(_, name)| {
+                    File::new(name.to_owned(), node.attributes(path, self.files.2))
+                })
             })
             .collect();
         Ok(Name { id, files: entries })
@@ -534,6 +573,22 @@ impl Handler for MemorySession {
         let mut files = self.files.lock()?;
         require_new(&files, &path)?;
         files.insert(path, Node::Directory);
+        Ok(success(id))
+    }
+
+    async fn rmdir(&mut self, id: u32, path: String) -> Result<Status, StatusCode> {
+        let path = canonical(&path)?;
+        let mut files = self.files.lock()?;
+        match files.get(&path) {
+            None => return Err(StatusCode::NoSuchFile),
+            Some(Node::Directory) if path != "/" => {}
+            _ => return Err(StatusCode::Failure),
+        }
+        let prefix = format!("{path}/");
+        if files.keys().any(|child| child.starts_with(&prefix)) {
+            return Err(StatusCode::Failure);
+        }
+        files.remove(&path);
         Ok(success(id))
     }
 

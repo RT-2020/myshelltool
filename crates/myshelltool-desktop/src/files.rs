@@ -3,11 +3,15 @@
 #[cfg(feature = "desktop")]
 mod download_reveal;
 mod editor;
+#[cfg(all(feature = "desktop", feature = "mcp"))]
+pub(crate) mod agent;
 mod local;
 #[cfg(all(feature = "desktop", feature = "mcp"))]
 pub mod mcp_transfer;
 mod monitor;
 mod mutations;
+#[cfg(all(feature = "desktop", feature = "mcp"))]
+pub(crate) mod task_cleanup;
 mod overwrite;
 #[cfg(any(feature = "desktop", test))]
 mod permissions;

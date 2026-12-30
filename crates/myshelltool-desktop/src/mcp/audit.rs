@@ -159,6 +159,22 @@ fn execution_audit_keeps_readable_text_and_withholds_credential_values() {
 
 impl McpAuditRecord {
     pub fn outcome_label(&self) -> &'static str {
+        if let Some(note) = self
+            .parameter_summary
+            .as_deref()
+            .and_then(|text| text.strip_prefix("agent:"))
+        {
+            return match note.rsplit(':').next() {
+                Some("auto_approved") => "按策略自动允许",
+                Some("approved") => "用户已确认",
+                Some("completed" | "done" | "success") => "已完成",
+                Some("unconfirmed") => "结果待核对",
+                Some("cancelled") => "已取消",
+                Some("refused" | "denied") => "已拒绝",
+                Some("failed" | "not_completed") => "未完成",
+                _ => "后台任务记录",
+            };
+        }
         if self.outcome == McpAuditOutcome::ApprovedRemoteCommand
             && self.operation == Some(Operation::SshExec)
             && self.parameter_summary.as_deref() == Some(COMMAND_UNCONFIRMED)

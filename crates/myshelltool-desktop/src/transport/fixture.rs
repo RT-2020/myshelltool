@@ -119,6 +119,20 @@ impl Fixture {
             .load(std::sync::atomic::Ordering::SeqCst)
     }
 
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn diagnostic_sample_runs_for_test(&self) -> usize {
+        self.observations
+            .diagnostic_sample_runs
+            .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn exec_requests_for_test(&self) -> usize {
+        self.observations
+            .exec_requests
+            .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
     #[cfg(test)]
     pub fn public_key_attempts_for_test(&self) -> usize {
         self.observations
@@ -159,6 +173,13 @@ pub fn start(runtime: &Handle) -> io::Result<Fixture> {
 #[cfg(any(test, feature = "test-support"))]
 pub fn start_reconnect_test(runtime: &Handle) -> io::Result<Fixture> {
     start_with_auth(runtime, FixtureAuth::new(MethodSet::PASSWORD))
+}
+
+#[cfg(any(test, feature = "test-support"))]
+pub fn start_mcp_transfer_test(runtime: &Handle) -> io::Result<Fixture> {
+    let mut auth = FixtureAuth::new(MethodSet::PASSWORD);
+    auth.upload_test_directory = true;
+    start_with_auth(runtime, auth)
 }
 
 #[cfg(any(test, feature = "test-support"))]
@@ -207,8 +228,8 @@ pub(super) fn start_forwarding(runtime: &Handle, allowed_port: u16) -> io::Resul
     start_with_auth(runtime, auth)
 }
 
-#[cfg(test)]
-pub(super) fn start_remote_forward_fixture(runtime: &Handle) -> io::Result<Fixture> {
+#[cfg(any(test, feature = "test-support"))]
+pub fn start_remote_forward_fixture(runtime: &Handle) -> io::Result<Fixture> {
     let mut auth = FixtureAuth::new(MethodSet::PASSWORD);
     auth.remote_forward = true;
     start_with_auth(runtime, auth)
@@ -244,6 +265,8 @@ pub(crate) fn start_observed_transfer(runtime: &Handle) -> io::Result<(Fixture, 
 struct FixtureAuth {
     methods: MethodSet,
     #[cfg(any(test, feature = "test-support"))]
+    upload_test_directory: bool,
+    #[cfg(any(test, feature = "test-support"))]
     editor_rename: Option<sftp_fixture::RenameReply>,
     #[cfg(test)]
     transfer_probe: Option<TransferProbe>,
@@ -253,7 +276,7 @@ struct FixtureAuth {
     publickey_password: bool,
     #[cfg(test)]
     forward_port: Option<u16>,
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     remote_forward: bool,
 }
 
@@ -261,6 +284,8 @@ impl FixtureAuth {
     fn new(methods: MethodSet) -> Self {
         Self {
             methods,
+            #[cfg(any(test, feature = "test-support"))]
+            upload_test_directory: false,
             #[cfg(any(test, feature = "test-support"))]
             editor_rename: None,
             #[cfg(test)]
@@ -271,7 +296,7 @@ impl FixtureAuth {
             publickey_password: false,
             #[cfg(test)]
             forward_port: None,
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-support"))]
             remote_forward: false,
         }
     }
@@ -304,6 +329,10 @@ fn start_with_auth(runtime: &Handle, auth: FixtureAuth) -> io::Result<Fixture> {
     let files = sftp_fixture::MemoryFs::new();
     #[cfg(any(test, feature = "test-support"))]
     let files = files.editor_rename(auth.editor_rename);
+    #[cfg(any(test, feature = "test-support"))]
+    if auth.upload_test_directory {
+        files.add_upload_test_directory()?;
+    }
     #[cfg(test)]
     let files = files.observe_transfers(auth.transfer_probe);
 
@@ -355,9 +384,9 @@ fn start_with_auth(runtime: &Handle, auth: FixtureAuth) -> io::Result<Fixture> {
                         forward_port: auth.forward_port,
                         #[cfg(test)]
                         forward_channels: Default::default(),
-                        #[cfg(test)]
+                        #[cfg(any(test, feature = "test-support"))]
                         allow_remote_forward: auth.remote_forward,
-                        #[cfg(test)]
+                        #[cfg(any(test, feature = "test-support"))]
                         remote_listener: None,
                     };
                     #[cfg(any(test, feature = "test-support"))]
@@ -428,9 +457,9 @@ struct EchoShell {
     forward_port: Option<u16>,
     #[cfg(test)]
     forward_channels: std::collections::HashSet<ChannelId>,
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     allow_remote_forward: bool,
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     remote_listener: Option<(u16, JoinHandle<()>)>,
 }
 
@@ -734,7 +763,7 @@ impl server::Handler for EchoShell {
         Ok(true)
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     async fn tcpip_forward(
         &mut self,
         address: &str,
@@ -774,7 +803,7 @@ impl server::Handler for EchoShell {
         Ok(true)
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     async fn cancel_tcpip_forward(
         &mut self,
         address: &str,
@@ -820,6 +849,10 @@ impl server::Handler for EchoShell {
         _command: &[u8],
         session: &mut Session,
     ) -> Result<(), Error> {
+        #[cfg(any(test, feature = "test-support"))]
+        self.observations
+            .exec_requests
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         // A diagnostic-only connection can use its first session for exec.
         // Keep refusing exec on a channel already allocated to a PTY or shell.
         let fresh_first =
@@ -831,6 +864,35 @@ impl server::Handler for EchoShell {
             return session.channel_failure(channel);
         }
         session.channel_success(channel)?;
+        #[cfg(test)]
+        if _command == b"fixture-streaming-exec" {
+            let peer = session.handle();
+            tokio::spawn(async move {
+                tokio::time::sleep(std::time::Duration::from_secs(16)).await;
+                for _ in 0..8 {
+                    if peer.data(channel, CryptoVec::from_slice(&[b'x'; 24 * 1024])).await.is_err() {
+                        return;
+                    }
+                }
+                let _ = peer.extended_data(channel, 1, CryptoVec::from_slice(b"fixture warning")).await;
+                let _ = peer.exit_status_request(channel, 7).await;
+                let _ = peer.eof(channel).await;
+                let _ = peer.close(channel).await;
+            });
+            return Ok(());
+        }
+        // Return a synthetic receipt only. No command is passed to an OS shell.
+        #[cfg(any(test, feature = "test-support"))]
+        if matches!(_command, b"atrm 42" | b"systemctl reboot") {
+            session.exit_status_request(channel, 0)?;
+            session.eof(channel)?;
+            return session.close(channel);
+        }
+        #[cfg(any(test, feature = "test-support"))]
+        if _command == b"fixture-no-exit" {
+            session.data(channel, CryptoVec::from_slice(b"fixture job begun\n"))?;
+            return Ok(());
+        }
         #[cfg(any(
             test,
             feature = "test-support",
@@ -851,12 +913,18 @@ impl server::Handler for EchoShell {
                 };
                 session.data(channel, CryptoVec::from_slice(user))?;
                 session.exit_status_request(channel, 0)?;
+                session.eof(channel)?;
                 return session.close(channel);
             }
             if _command == b"printf synthetic-command-output; exit 7" {
+                #[cfg(any(test, feature = "test-support"))]
+                self.observations
+                    .diagnostic_sample_runs
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 session.data(channel, CryptoVec::from_slice(b"synthetic-command-output"))?;
                 session.extended_data(channel, 1, CryptoVec::from_slice(b"synthetic-command-warning"))?;
                 session.exit_status_request(channel, 7)?;
+                session.eof(channel)?;
                 return session.close(channel);
             }
             if super::service_control_command("sample.service", super::ServiceAction::Restart)
@@ -898,9 +966,10 @@ impl server::Handler for EchoShell {
         }
         #[cfg(all(
             not(test),
-            windows,
-            debug_assertions,
-            feature = "mcp-native-acceptance"
+            any(
+                feature = "test-support",
+                all(windows, debug_assertions, feature = "mcp-native-acceptance")
+            )
         ))]
         {
             let sample_journal = super::JournalQuery {
@@ -1067,7 +1136,7 @@ impl server::Handler for EchoShell {
         if self.forward_channels.contains(&channel) {
             return Ok(());
         }
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-support"))]
         if self.remote_listener.is_some() && self.channel.is_none() {
             // This dedicated test SSH connection does not open a PTY or SFTP channel.
             return Ok(());
@@ -1091,6 +1160,8 @@ pub(super) struct Observations {
     pub(super) authentication_attempts: std::sync::atomic::AtomicUsize,
     #[cfg(any(test, feature = "test-support"))]
     shell_requests: std::sync::atomic::AtomicUsize,
+    diagnostic_sample_runs: std::sync::atomic::AtomicUsize,
+    exec_requests: std::sync::atomic::AtomicUsize,
     #[cfg(test)]
     public_key_attempts: std::sync::atomic::AtomicUsize,
     #[cfg(test)]
@@ -1115,12 +1186,13 @@ impl Observations {
     }
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 impl Drop for EchoShell {
     fn drop(&mut self) {
         if let Some((_, task)) = self.remote_listener.take() {
             task.abort();
         }
+        #[cfg(test)]
         self.observations
             .terminated_sessions
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);

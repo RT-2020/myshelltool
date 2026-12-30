@@ -792,10 +792,12 @@ impl McpPanel {
         } else {
             "匹配任一允许组或标签的资产仍须满足其他限制。"
         };
-        let file = if evaluate_local_fs(scope).is_allowed() {
-            "本机文件传输仍需明确选择文件并逐次确认。"
-        } else {
+        let file = if !evaluate_local_fs(scope).is_allowed() {
             "附加范围禁止本机文件传输。"
+        } else if self.mode_settings.store.current().mode.is_enabled() {
+            "本机文件传输遵循当前 MCP 模式和路径保护规则。"
+        } else {
+            "本机文件传输仍需明确选择文件并逐次确认。"
         };
         let mut body = list("mcp-review")
             .child(section(title))

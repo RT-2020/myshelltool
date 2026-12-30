@@ -51,11 +51,26 @@ pub enum TunnelState {
 }
 
 #[derive(Debug, Eq, PartialEq)]
-pub struct TunnelError(String);
+pub struct TunnelError {
+    message: String,
+    unconfirmed: bool,
+}
+
+impl TunnelError {
+    pub(super) fn with_unconfirmed(mut self) -> Self {
+        self.unconfirmed = true;
+        self
+    }
+
+    #[cfg(all(feature = "desktop", feature = "mcp"))]
+    pub(crate) fn is_unconfirmed(&self) -> bool {
+        self.unconfirmed
+    }
+}
 
 impl fmt::Display for TunnelError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        self.0.fmt(f)
+        self.message.fmt(f)
     }
 }
 
@@ -82,6 +97,29 @@ impl TunnelHandle {
 
     pub fn stop(&self) {
         self.stop.cancel();
+    }
+
+    #[cfg(all(feature = "desktop", feature = "mcp"))]
+    pub(crate) async fn stop_confirmed(&self) -> TunnelState {
+        self.stop();
+        timeout(Duration::from_secs(5), self.wait_stopped()).await.unwrap_or_else(|_| {
+            TunnelState::Failed("等待远端释放监听超时，请核对服务器端口。".into())
+        })
+    }
+
+    #[cfg(all(feature = "desktop", feature = "mcp"))]
+    pub(crate) async fn wait_stopped(&self) -> TunnelState {
+        let mut state = self.state.clone();
+        loop {
+            let current = state.borrow_and_update().clone();
+            if current != TunnelState::Listening {
+                return current;
+            }
+            if state.changed().await.is_err() {
+                break;
+            }
+        }
+        TunnelState::Failed("隧道状态通道已关闭，无法确认远端监听已释放。".into())
     }
 }
 
@@ -169,7 +207,7 @@ impl TunnelClient {
             cancel.cancel();
             state_tx.send_replace(match result {
                 Ok(()) => TunnelState::Stopped,
-                Err(error) => TunnelState::Failed(error.0),
+                Err(error) => TunnelState::Failed(error.message),
             });
         });
         Ok(TunnelHandle {
@@ -321,5 +359,8 @@ pub(super) async fn serve(
 }
 
 pub(super) fn failure(message: &str) -> TunnelError {
-    TunnelError(message.to_owned())
+    TunnelError {
+        message: message.to_owned(),
+        unconfirmed: false,
+    }
 }
