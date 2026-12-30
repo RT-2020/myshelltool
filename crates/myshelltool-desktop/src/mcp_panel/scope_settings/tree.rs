@@ -15,12 +15,18 @@ fn line() -> Div {
         .min_w_0()
         .px_3()
 }
-fn status(text: &str) -> Div {
+fn status(narrow: bool) -> Div {
     div()
-        .w(px(72.))
+        .w(px(if narrow { 102. } else { 134. }))
         .flex_none()
-        .truncate()
-        .child(text.to_owned())
+        .overflow_hidden()
+}
+fn node_cell(depth: usize) -> Div {
+    div()
+        .flex_1()
+        .min_w_0()
+        .overflow_hidden()
+        .pl(px(depth.min(6) as f32 * 14.))
 }
 fn reason(text: &str) -> Div {
     div()
@@ -36,7 +42,8 @@ fn actions(narrow: bool) -> Div {
         .justify_end()
         .gap_2()
         .flex_none()
-        .w(px(if narrow { 92. } else { 224. }))
+        .overflow_hidden()
+        .w(px(if narrow { 92. } else { 184. }))
 }
 
 impl McpPanel {
@@ -144,6 +151,7 @@ impl McpPanel {
             .flex_col()
             .flex_1()
             .min_h_0()
+            .overflow_hidden()
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|panel, _, window, cx| panel.policy.tree_focus.focus(window, cx)),
@@ -210,9 +218,11 @@ impl McpPanel {
                             .text_color(theme.muted)
                             .text_size(px(12.))
                             .child(div().flex_1().min_w_0().child("资产 / 分组"))
-                            .child(status("后台访问"))
+                            .child(status(narrow).child("后台访问"))
                             .when(!narrow, |e| e.child(reason("生效原因")))
-                            .child(actions(narrow).pr_2().child("操作")),
+                            .child(
+                                actions(narrow).child(div().w(px(88.)).text_center().child("操作")),
+                            ),
                     )
                     .child(content),
             )
@@ -242,11 +252,11 @@ impl McpPanel {
         let selected = edit.nav().selected == Some(node);
         let layout = line()
             .h(px(46.))
+            .overflow_hidden()
             .border_t_1()
             .border_color(theme.border_soft)
             .text_size(px(13.))
-            .when(selected, |r| r.bg(theme.accent_soft))
-            .hover(|r| r.bg(theme.hover));
+            .when(selected, |r| r.bg(theme.accent_soft));
         match node {
             Node::Group(idx) => {
                 let group = &data.groups[idx];
@@ -304,61 +314,51 @@ impl McpPanel {
                     );
                 layout
                     .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .pl(px(group.depth.min(6) as f32 * 16.))
-                            .child(
-                                pointer_button(("mcp-expand", idx))
-                                    .small()
-                                    .ghost()
-                                    .w_full()
-                                    .aria_expanded(open)
-                                    .accessibility_label(format!("{title} {path}"))
-                                    .child(group_label)
-                                    .on_click(cx.listener(move |panel, _, window, cx| {
-                                        if let Some(edit) = &mut panel.policy.editing {
-                                            edit.toggle(idx);
-                                            panel.policy.tree_focus.focus(window, cx);
-                                            cx.notify();
-                                        }
-                                    })),
-                            ),
+                        node_cell(group.depth).child(
+                            pointer_button(("mcp-expand", idx))
+                                .small()
+                                .ghost()
+                                .w_full()
+                                .aria_expanded(open)
+                                .accessibility_label(format!("{title} {path}"))
+                                .child(group_label)
+                                .on_click(cx.listener(move |panel, _, window, cx| {
+                                    if let Some(edit) = &mut panel.policy.editing {
+                                        edit.toggle(idx);
+                                        panel.policy.tree_focus.focus(window, cx);
+                                        cx.notify();
+                                    }
+                                })),
+                        ),
                     )
                     .child(
-                        div()
+                        status(narrow)
                             .id(("mcp-group-totals", idx))
                             .role(Role::Status)
                             .aria_label(summary)
-                            .flex_none()
-                            .w(px(if narrow { 72. } else { 218. }))
-                            .truncate()
                             .text_size(px(12.))
                             .text_color(theme.muted)
-                            .child(counts),
+                            .child(div().truncate().child(counts))
+                            .when(narrow && !notice.is_empty(), |cell| {
+                                cell.child(div().truncate().text_color(theme.warn).child(notice))
+                            }),
                     )
+                    .when(!narrow, |row| {
+                        row.child(reason(notice).text_size(px(12.)).text_color(theme.warn))
+                    })
                     .child(
-                        actions(narrow)
-                            .when(!narrow, |a| {
-                                a.child(
-                                    div()
-                                        .text_size(px(12.))
-                                        .text_color(theme.warn)
-                                        .child(notice),
-                                )
-                            })
-                            .child(
-                                pointer_button(("mcp-group", idx))
-                                    .small()
-                                    .outline()
-                                    .w(px(88.))
-                                    .label(action)
-                                    .accessibility_label(format!("{action} {path}"))
-                                    .disabled_with_cursor(busy)
-                                    .on_click(cx.listener(move |panel, _, _, cx| {
-                                        panel.policy_page(Page::Group(idx), cx)
-                                    })),
-                            ),
+                        actions(narrow).child(
+                            pointer_button(("mcp-group", idx))
+                                .small()
+                                .outline()
+                                .w(px(88.))
+                                .label(action)
+                                .accessibility_label(format!("{action} {path}"))
+                                .disabled_with_cursor(busy)
+                                .on_click(cx.listener(move |panel, _, _, cx| {
+                                    panel.policy_page(Page::Group(idx), cx)
+                                })),
+                        ),
                     )
             }
             Node::Asset(idx) => {
@@ -426,30 +426,26 @@ impl McpPanel {
                     });
                 layout
                     .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .pl(px((group.depth + 1).min(6) as f32 * 16.))
-                            .child(
-                                pointer_button(("mcp-detail", idx))
-                                    .small()
-                                    .ghost()
-                                    .w_full()
-                                    .h(px(40.))
-                                    .child(host)
-                                    .accessibility_label(format!("详情 {}", asset.name))
-                                    .on_click(cx.listener(move |panel, _, _, cx| {
+                        node_cell(group.depth + 1).child(
+                            pointer_button(("mcp-detail", idx))
+                                .small()
+                                .ghost()
+                                .w_full()
+                                .h(px(40.))
+                                .child(host)
+                                .accessibility_label(format!("详情 {}", asset.name))
+                                .on_click(
+                                    cx.listener(move |panel, _, _, cx| {
                                         panel.policy_detail(idx, cx)
-                                    })),
-                            ),
+                                    }),
+                                ),
+                        ),
                     )
                     .child(
-                        div()
+                        status(narrow)
                             .id(("mcp-outcome", idx))
                             .role(Role::Status)
                             .aria_label(summary)
-                            .w(px(72.))
-                            .flex_none()
                             .text_color(color)
                             .child(text),
                     )
@@ -467,7 +463,7 @@ impl McpPanel {
                                     pointer_button(("mcp-sudo", idx))
                                         .small()
                                         .ghost()
-                                        .w(px(126.))
+                                        .w(px(88.))
                                         .label(if outcome.state == State::Available {
                                             format!("sudo · {}", sudo_label(outcome.sudo))
                                         } else {

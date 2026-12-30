@@ -412,6 +412,63 @@ fn mcp_scope_tree_search_preserves_layout_navigation_and_deep_group_coverage() {
 }
 
 #[test]
+fn mcp_scope_tree_keeps_hover_and_clicks_inside_each_column() {
+    let profile = Profile::new();
+    let mut h = Harness::open(&profile);
+    let path = "生产环境/内部服务/数据平台/归档集群/容灾/运维专用长名称分组";
+    let name = "夜间归档数据库及应急接管备用主机长名称样例";
+    h.update(|view, window, cx| {
+        view.asset_book
+            .change(|book| {
+                book.assets.push(crate::assets::asset_metadata(
+                    "hover-fixture".into(),
+                    name.into(),
+                    "archive.invalid".into(),
+                    22,
+                    "synthetic-operator".into(),
+                    path.into(),
+                ));
+                Ok(())
+            })
+            .unwrap();
+        view.open_mcp(window, cx);
+    });
+    open_scope_editor(&mut h);
+    let expand = format!("收起 {path}");
+    let detail = format!("详情 {name}");
+    let action = format!("单独排除 {name}");
+    let bounds = |h: &mut Harness| {
+        h.update(|_, window, _| {
+            [&expand, &detail, &action].map(|label| {
+                window
+                    .harness_button_bounds(label)
+                    .unwrap_or_else(|| panic!("missing control {label}"))
+            })
+        })
+    };
+    for width in [1168., 800., 740.] {
+        h.test
+            .simulate_window_resize(h.window, size(px(width), px(950.)));
+        h.draw();
+        let [group, asset, button] = bounds(&mut h);
+        assert!(group.right() + px(96.) < button.left());
+        assert!(asset.right() + px(96.) < button.left());
+        assert!(group.bottom() <= asset.top());
+        let between = point((asset.right() + button.left()) / 2., asset.center().y);
+        assert_eq!(h.cursor_at(between), gpui_kit::CursorStyle::Arrow);
+        assert_eq!(
+            h.cursor_at(button.center()),
+            gpui_kit::CursorStyle::PointingHand
+        );
+        assert_eq!(bounds(&mut h), [group, asset, button]);
+    }
+    h.click(&action);
+    await_frame(&mut h, &format!("恢复继承 {name}"));
+    assert!(h.has_accessibility_text(&expand));
+    assert!(!profile.path.join("native-mcp-scope.json").exists());
+}
+
+#[test]
 fn mcp_scope_tree_preserves_sidebar_scroll_and_orders_direct_assets_before_subgroups() {
     let profile = Profile::new();
     let mut h = Harness::open(&profile);
